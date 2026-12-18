@@ -2,11 +2,26 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
-use glyphon::{Cache, Color as GlyphonColor, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
+use glyphon::{
+	Cache,
+	Color as GlyphonColor,
+	Resolution,
+	TextArea,
+	TextAtlas,
+	TextBounds,
+	TextRenderer,
+	Viewport,
+};
 use lyon::math::point;
 use lyon::path::Path;
 use lyon::tessellation::{
-	BuffersBuilder, LineCap, LineJoin, StrokeOptions, StrokeTessellator, StrokeVertex, VertexBuffers,
+	BuffersBuilder,
+	LineCap,
+	LineJoin,
+	StrokeOptions,
+	StrokeTessellator,
+	StrokeVertex,
+	VertexBuffers,
 };
 
 const MAX_TEXT_WIDTH: f32 = 1_000_000.0;
@@ -38,11 +53,21 @@ impl Rect {
 	}
 
 	pub fn inset(&self, by: f32) -> Self {
-		Self::new(self.x + by, self.y + by, (self.w - by * 2.0).max(0.0), (self.h - by * 2.0).max(0.0))
+		Self::new(
+			self.x + by,
+			self.y + by,
+			(self.w - by * 2.0).max(0.0),
+			(self.h - by * 2.0).max(0.0),
+		)
 	}
 
 	pub fn inset_xy(&self, x_by: f32, y_by: f32) -> Self {
-		Self::new(self.x + x_by, self.y + y_by, (self.w - x_by * 2.0).max(0.0), (self.h - y_by * 2.0).max(0.0))
+		Self::new(
+			self.x + x_by,
+			self.y + y_by,
+			(self.w - x_by * 2.0).max(0.0),
+			(self.h - y_by * 2.0).max(0.0),
+		)
 	}
 
 	pub fn intersect(&self, other: &Rect) -> Rect {
@@ -397,7 +422,12 @@ impl Painter {
 		let cache = Cache::new(device);
 		let text_viewport = Viewport::new(device, &cache);
 		let mut atlas = TextAtlas::new(device, queue, &cache, format);
-		let text_renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+		let text_renderer = TextRenderer::new(
+			&mut atlas,
+			device,
+			wgpu::MultisampleState::default(),
+			None,
+		);
 
 		Self {
 			format,
@@ -490,7 +520,9 @@ impl Painter {
 	}
 
 	fn current_clip(&self) -> Rect {
-		self.clip_stack.last().copied().unwrap_or(Rect::new(0.0, 0.0, self.viewport_width, self.viewport_height))
+		self.clip_stack.last().copied().unwrap_or(
+			Rect::new(0.0, 0.0, self.viewport_width, self.viewport_height),
+		)
 	}
 
 	pub fn clip_rect(&self) -> Rect {
@@ -507,7 +539,14 @@ impl Painter {
 		index
 	}
 
-	fn push_triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: Color, clip: [f32; 4]) {
+	fn push_triangle(
+		&mut self,
+		a: (f32, f32),
+		b: (f32, f32),
+		c: (f32, f32),
+		color: Color,
+		clip: [f32; 4],
+	) {
 		let base = self.vertices.len() as u32;
 		self.push_vertex(a.0, a.1, color, clip);
 		self.push_vertex(b.0, b.1, color, clip);
@@ -525,8 +564,20 @@ impl Painter {
 			return;
 		}
 		let clip = self.clip_array();
-		self.push_triangle((rect.x, rect.y), (rect.right(), rect.y), (rect.right(), rect.bottom()), color, clip);
-		self.push_triangle((rect.x, rect.y), (rect.right(), rect.bottom()), (rect.x, rect.bottom()), color, clip);
+		self.push_triangle(
+			(rect.x, rect.y),
+			(rect.right(), rect.y),
+			(rect.right(), rect.bottom()),
+			color,
+			clip,
+		);
+		self.push_triangle(
+			(rect.x, rect.y),
+			(rect.right(), rect.bottom()),
+			(rect.x, rect.bottom()),
+			color,
+			clip,
+		);
 	}
 
 	pub fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
@@ -558,10 +609,30 @@ impl Painter {
 		}
 		let segments = if radius >= 18.0 { 12 } else { 8 };
 		let corners = [
-			(rect.x + radius, rect.y + radius, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
-			(rect.right() - radius, rect.y + radius, 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
-			(rect.right() - radius, rect.bottom() - radius, 0.0, 0.5 * std::f32::consts::PI),
-			(rect.x + radius, rect.bottom() - radius, 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+			(
+				rect.x + radius,
+				rect.y + radius,
+				std::f32::consts::PI,
+				1.5 * std::f32::consts::PI,
+			),
+			(
+				rect.right() - radius,
+				rect.y + radius,
+				1.5 * std::f32::consts::PI,
+				2.0 * std::f32::consts::PI,
+			),
+			(
+				rect.right() - radius,
+				rect.bottom() - radius,
+				0.0,
+				0.5 * std::f32::consts::PI,
+			),
+			(
+				rect.x + radius,
+				rect.bottom() - radius,
+				0.5 * std::f32::consts::PI,
+				std::f32::consts::PI,
+			),
 		];
 		let mut perimeter: Vec<(f32, f32)> = Vec::with_capacity(segments * 4);
 		for (cx, cy, start, end) in corners {
@@ -581,20 +652,31 @@ impl Painter {
 			let t = ((y - rect.y) / rect.h).clamp(0.0, 1.0);
 			top.mix(bottom, t)
 		};
-		let center_index = self.push_vertex(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, center, clip);
+		let center_index = self.push_vertex(
+			rect.x + rect.w * 0.5,
+			rect.y + rect.h * 0.5,
+			center,
+			clip,
+		);
 		let start_index = self.vertices.len() as u32;
 		for (x, y) in &perimeter {
 			self.push_vertex(*x, *y, color_at(*y), clip);
 		}
 		for index in 0..perimeter.len() - 1 {
-			self.indices.extend_from_slice(&[center_index, start_index + index as u32, start_index + index as u32 + 1]);
+			self.indices.extend_from_slice(
+				&[center_index, start_index + index as u32, start_index + index as u32 + 1],
+			);
 		}
 		let last = start_index + perimeter.len() as u32 - 1;
 		self.indices.extend_from_slice(&[center_index, last, start_index]);
 	}
 
 	pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
-		self.rounded_rect(Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius, color);
+		self.rounded_rect(
+			Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+			radius,
+			color,
+		);
 	}
 
 	pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
@@ -663,8 +745,16 @@ impl Painter {
 	}
 
 	pub fn shadow(&mut self, rect: Rect, radius: f32) {
-		self.rounded_rect(Rect::new(rect.x - 2.0, rect.y + 5.0, rect.w + 4.0, rect.h + 4.0), radius + 3.0, Color::alpha(0x000000, 0.10));
-		self.rounded_rect(Rect::new(rect.x - 1.0, rect.y + 2.0, rect.w + 2.0, rect.h + 3.0), radius + 2.0, Color::alpha(0x000000, 0.16));
+		self.rounded_rect(
+			Rect::new(rect.x - 2.0, rect.y + 5.0, rect.w + 4.0, rect.h + 4.0),
+			radius + 3.0,
+			Color::alpha(0x000000, 0.10),
+		);
+		self.rounded_rect(
+			Rect::new(rect.x - 1.0, rect.y + 2.0, rect.w + 2.0, rect.h + 3.0),
+			radius + 2.0,
+			Color::alpha(0x000000, 0.16),
+		);
 	}
 
 	fn shape_temp(&mut self, text: &str, size: f32, weight: u16) -> (Buffer, f32) {
@@ -691,16 +781,22 @@ impl Painter {
 		width
 	}
 
-	fn ellipsize(&mut self, text: &str, size: f32, weight: u16, max_width: f32, full_width: f32) -> (String, f32) {
+	fn ellipsize(
+		&mut self,
+		text: &str,
+		size: f32,
+		weight: u16,
+		max_width: f32,
+		full_width: f32,
+	) -> (String, f32) {
 		if full_width <= max_width || max_width <= 0.0 {
 			return (text.to_string(), full_width);
 		}
 		let ellipsis_width = self.measure_text("…", size, weight);
 		let available = (max_width - ellipsis_width).max(0.0);
 		let chars: Vec<char> = text.chars().collect();
-		let approximate = (
-			(available / full_width.max(1.0)) * chars.len() as f32
-		).floor() as usize;
+		let ratio = available / full_width.max(1.0);
+		let approximate = (ratio * chars.len() as f32).floor() as usize;
 		let mut count = approximate.min(chars.len());
 		if count == 0 && available > 0.0 && !chars.is_empty() {
 			count = 1;
@@ -713,9 +809,8 @@ impl Painter {
 				return (candidate, width);
 			}
 			let excess_ratio = (width - max_width) / width.max(1.0);
-			let next = (
-				(count as f32 * (1.0 - excess_ratio)).floor() as usize
-			).min(count - 1);
+			let scaled = (count as f32 * (1.0 - excess_ratio)).floor() as usize;
+			let next = scaled.min(count - 1);
 			count = next;
 			if count == 0 {
 				let mut only = String::new();
@@ -726,7 +821,15 @@ impl Painter {
 		}
 	}
 
-	fn queue_line(&mut self, x: f32, y: f32, text: &str, style: TextStyle, max_width: Option<f32>, align: Align) -> f32 {
+	fn queue_line(
+		&mut self,
+		x: f32,
+		y: f32,
+		text: &str,
+		style: TextStyle,
+		max_width: Option<f32>,
+		align: Align,
+	) -> f32 {
 		if text.is_empty() {
 			return 0.0;
 		}
@@ -741,7 +844,11 @@ impl Painter {
 			Align::Right => x - width,
 		};
 		let (buffer, shaped_width) = self.shape_temp(&final_text, style.size, style.weight);
-		let width = if max_width.is_some() { shaped_width.min(full_width.max(width)) } else { shaped_width };
+		let width = if max_width.is_some() {
+			shaped_width.min(full_width.max(width))
+		} else {
+			shaped_width
+		};
 		let draw_left = match align {
 			Align::Left => left,
 			Align::Center => x - width * 0.5,
@@ -757,7 +864,11 @@ impl Painter {
 				bottom: (clip.bottom() * scale).ceil() as i32,
 			}
 		};
-		let occluders = if self.text_layer == TextLayer::Base { self.text_occluders.clone() } else { Vec::new() };
+		let occluders = if self.text_layer == TextLayer::Base {
+			self.text_occluders.clone()
+		} else {
+			Vec::new()
+		};
 		let buffer_index = self.text_buffers.len();
 		let (r, g, b, a) = style.color.byte_channels();
 		let color = GlyphonColor::rgba(r, g, b, a);
@@ -835,7 +946,16 @@ impl Painter {
 	}
 
 	fn ensure_msaa(&mut self, device: &wgpu::Device) -> &wgpu::TextureView {
-		let needs_new = self.msaa.as_ref().map(|(_, width, height)| *width != self.physical_width || *height != self.physical_height).unwrap_or(true);
+		let needs_new = (
+			self
+			. msaa
+			. as_ref()
+			. map(|(_, width, height)| {
+				*width != self.physical_width
+				|| *height != self.physical_height
+			})
+			. unwrap_or(true)
+		);
 		if needs_new {
 			let texture = device.create_texture(&wgpu::TextureDescriptor {
 				label: Some("legato msaa target"),
@@ -851,13 +971,17 @@ impl Painter {
 				usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
 				view_formats: &[],
 			});
-			self.msaa = Some((texture.create_view(&wgpu::TextureViewDescriptor::default()), self.physical_width, self.physical_height));
+			self.msaa = Some(
+				(texture.create_view(
+					&wgpu::TextureViewDescriptor::default(),
+				), self.physical_width, self.physical_height),
+			);
 		}
 		&self
 		. msaa
 		. as_ref()
 		. map(|(view, _, _)| view)
-		.expect("msaa view")
+		. expect("msaa view")
 	}
 
 	pub fn paint(
@@ -887,7 +1011,7 @@ impl Painter {
 			let areas: Vec<TextArea<'_>> = (
 				text_draws
 				. iter()
-				.map(|draw| TextArea {
+				. map(|draw| TextArea {
 					buffer: &text_buffers[draw.buffer_index],
 					left: draw.left,
 					top: draw.top,
@@ -896,9 +1020,17 @@ impl Painter {
 					default_color: draw.color,
 					custom_glyphs: &[],
 				})
-				.collect()
+				. collect()
 			);
-			if let Err(error) = text_renderer.prepare(device, queue, font_system, atlas, text_viewport, areas, swash_cache) {
+			if let Err(error) = text_renderer.prepare(
+				device,
+				queue,
+				font_system,
+				atlas,
+				text_viewport,
+				areas,
+				swash_cache,
+			) {
 				log::warn!("could not prepare UI text: {error}");
 			}
 		}
@@ -947,7 +1079,11 @@ impl Painter {
 				timestamp_writes: None,
 				occlusion_query_set: None,
 			});
-			if let Err(error) = self.text_renderer.render(&self.atlas, &self.text_viewport, &mut pass) {
+			if let Err(error) = self.text_renderer.render(
+				&self.atlas,
+				&self.text_viewport,
+				&mut pass,
+			) {
 				log::warn!("could not render UI text: {error}");
 			}
 		}
@@ -965,7 +1101,9 @@ mod tests {
 
 	fn assert_spans(actual: Vec<(f32, f32)>, expected: &[(f32, f32)]) {
 		assert_eq!(actual.len(), expected.len(), "spans were {actual:?}");
-		for ((actual_left, actual_right), (expected_left, expected_right)) in actual.iter().zip(expected.iter()) {
+		for ((actual_left, actual_right), (expected_left, expected_right)) in actual.iter().zip(
+			expected.iter(),
+		) {
 			assert!((actual_left - expected_left).abs() < 0.01, "spans were {actual:?}");
 			assert!((actual_right - expected_right).abs() < 0.01, "spans were {actual:?}");
 		}
@@ -1003,12 +1141,24 @@ mod tests {
 		let clip = rect(0.0, 0.0, 300.0, 600.0);
 		let line = rect(100.0, 20.0, 300.0, 18.0);
 		// Above the line: no interference.
-		assert_spans(visible_text_spans(clip, line, &[rect(180.0, 0.0, 50.0, 10.0)]), &[(100.0, 300.0)]);
+		assert_spans(
+			visible_text_spans(clip, line, &[rect(180.0, 0.0, 50.0, 10.0)]),
+			&[(100.0, 300.0)],
+		);
 		// Below the line: no interference.
-		assert_spans(visible_text_spans(clip, line, &[rect(180.0, 50.0, 50.0, 10.0)]), &[(100.0, 300.0)]);
+		assert_spans(
+			visible_text_spans(clip, line, &[rect(180.0, 50.0, 50.0, 10.0)]),
+			&[(100.0, 300.0)],
+		);
 		// To the right of the line's visible range: no interference.
-		assert_spans(visible_text_spans(clip, line, &[rect(500.0, 0.0, 50.0, 100.0)]), &[(100.0, 300.0)]);
+		assert_spans(
+			visible_text_spans(clip, line, &[rect(500.0, 0.0, 50.0, 100.0)]),
+			&[(100.0, 300.0)],
+		);
 		// Overlay crosses the clip boundary and cuts the clipped line.
-		assert_spans(visible_text_spans(clip, line, &[rect(250.0, 0.0, 100.0, 100.0)]), &[(100.0, 250.0)]);
+		assert_spans(
+			visible_text_spans(clip, line, &[rect(250.0, 0.0, 100.0, 100.0)]),
+			&[(100.0, 250.0)],
+		);
 	}
 }

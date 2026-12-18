@@ -33,7 +33,9 @@ pub(crate) struct PlanItem {
 
 impl PlanItem {
 	pub fn same_source(&self, other: &PlanItem) -> bool {
-		((self.queue_id == other.queue_id) && (self.track.id == other.track.id) && (self.source == other.source))
+		(self.queue_id == other.queue_id)
+		&& (self.track.id == other.track.id)
+		&& (self.source == other.source)
 	}
 }
 

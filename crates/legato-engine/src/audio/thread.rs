@@ -6,19 +6,39 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig};
+use cpal::{
+	Device,
+	FromSample,
+	SampleFormat,
+	SizedSample,
+	Stream,
+	StreamConfig,
+	SupportedStreamConfig,
+};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use super::decoder::{MediaInput, TrackDecoder};
 use super::resampler::CubicResampler;
-use super::{AudioCommand, AudioHandle, AudioPlan, AudioSignal, AudioSignalSink, PlanItem, SharedControl, StreamSource};
+use super::{
+	AudioCommand,
+	AudioHandle,
+	AudioPlan,
+	AudioSignal,
+	AudioSignalSink,
+	PlanItem,
+	SharedControl,
+	StreamSource,
+};
 
 const DECODE_TARGET_FRAMES: usize = 4096;
 const SERVICE_INTERVAL: Duration = Duration::from_millis(4);
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(crate) fn spawn_audio_thread(sink: AudioSignalSink, initial_device: Option<String>) -> AudioHandle {
+pub(crate) fn spawn_audio_thread(
+	sink: AudioSignalSink,
+	initial_device: Option<String>,
+) -> AudioHandle {
 	let shared = Arc::new(SharedControl::new());
 	let (command_tx, command_rx) = channel();
 	let thread_shared = shared.clone();
@@ -378,7 +398,9 @@ impl AudioRuntime {
 	}
 
 	fn has_future_audio(&self) -> bool {
-		self.prefetched.is_some() || !self.upcoming.is_empty() || (self.cycle && !self.cycle_template.is_empty())
+		self.prefetched.is_some()
+		|| !self.upcoming.is_empty()
+		|| (self.cycle && !self.cycle_template.is_empty())
 	}
 
 	fn service_playback(&mut self) {
@@ -504,7 +526,12 @@ impl AudioRuntime {
 		self.output_rate = 48_000;
 
 		let host = cpal::default_host();
-		let enumerated: Vec<Device> = host.output_devices().map(|devices| devices.collect()).unwrap_or_default();
+		let enumerated: Vec<Device> = (
+			host
+			. output_devices()
+			. map(|devices| devices.collect())
+			. unwrap_or_default()
+		);
 		let mut names: Vec<String> = enumerated.iter().map(device_name).collect();
 		names.sort_by_key(|name| name.to_lowercase());
 		names.dedup();
@@ -532,7 +559,10 @@ impl AudioRuntime {
 		let supported = match device.default_output_config() {
 			Ok(supported) => supported,
 			Err(error) => {
-				self.emit_device_signal(device_changed, Some(format!("Could not read the output device configuration: {error}")));
+				self.emit_device_signal(
+					device_changed,
+					Some(format!("Could not read the output device configuration: {error}")),
+				);
 				return;
 			}
 		};
@@ -667,11 +697,14 @@ where T: SizedSample + FromSample<f32>,
 			shared.played_frames.fetch_add(played_frames, Ordering::AcqRel);
 		}
 	};
-	(
-		device
-		. build_output_stream(config, callback, |error| log::warn!("audio output stream error: {error}"), None)
-		. map_err(|error| format!("could not open audio output: {error}"))
+	device
+	. build_output_stream(
+		config,
+		callback,
+		|error| log::warn!("audio output stream error: {error}"),
+		None,
 	)
+	. map_err(|error| format!("could not open audio output: {error}"))
 }
 
 #[cfg(test)]
@@ -705,7 +738,9 @@ mod tests {
 		})
 	}
 
-	fn setup_test_runtime(capacity: usize) -> (AudioRuntime, StdReceiver<AudioSignal>, HeapCons<f32>) {
+	fn setup_test_runtime(
+		capacity: usize,
+	) -> (AudioRuntime, StdReceiver<AudioSignal>, HeapCons<f32>) {
 		let (signal_tx, signal_rx) = std_channel();
 		let sink: AudioSignalSink = Arc::new(move |signal| {
 			let _ = signal_tx.send(signal);
@@ -731,10 +766,16 @@ mod tests {
 		frames
 	}
 
-	fn collect_signals(signals: &StdReceiver<AudioSignal>, started: &mut Vec<(u64, u64)>, ended: &mut bool) {
+	fn collect_signals(
+		signals: &StdReceiver<AudioSignal>,
+		started: &mut Vec<(u64, u64)>,
+		ended: &mut bool,
+	) {
 		while let Ok(signal) = signals.try_recv() {
 			match signal {
-				AudioSignal::TrackStarted { queue_id, start_frame, .. } => started.push((queue_id, start_frame)),
+				AudioSignal::TrackStarted { queue_id, start_frame, .. } => {
+					started.push((queue_id, start_frame));
+				}
 				AudioSignal::Ended { .. } => *ended = true,
 				AudioSignal::TrackError { message, .. } => panic!("unexpected audio error: {message}"),
 				_ => {}

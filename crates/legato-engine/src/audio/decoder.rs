@@ -36,7 +36,9 @@ impl TrackDecoder {
 					File::open(path)
 					. map_err(|error| format!("could not open {}: {error}", path.display()))?
 				);
-				(Box::new(file), extension_of(name_hint).or_else(|| extension_of(&path.to_string_lossy())))
+				(Box::new(
+					file,
+				), extension_of(name_hint).or_else(|| extension_of(&path.to_string_lossy())))
 			}
 			MediaInput::Http { url, username, password } => {
 				let source = HttpRangeSource::new(url, username.as_deref(), password.as_deref())?;
@@ -56,11 +58,15 @@ impl TrackDecoder {
 			. format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
 			. map_err(|error| format!("unsupported or damaged audio file: {error}"))?
 		);
-		let track = format.default_track().ok_or_else(|| "the file has no audio track".to_string())?;
+		let track = format.default_track().ok_or_else(
+			|| "the file has no audio track".to_string(),
+		)?;
 		let track_id = track.id;
 		let params = track.codec_params.clone();
 		let time_base = params.time_base;
-		let sample_rate = params.sample_rate.ok_or_else(|| "the audio track has no sample rate".to_string())?;
+		let sample_rate = params.sample_rate.ok_or_else(
+			|| "the audio track has no sample rate".to_string(),
+		)?;
 		let decoder = (
 			symphonia::default::get_codecs()
 			. make(&params, &DecoderOptions::default())
@@ -181,16 +187,19 @@ impl TrackDecoder {
 
 fn extension_of(value: &str) -> Option<String> {
 	let trimmed = value.split(['?', '#']).next().unwrap_or(value);
-	(
-		std::path::Path::new(trimmed)
-		. extension()
-		. and_then(|extension| extension.to_str())
-		. map(|extension| extension.to_ascii_lowercase())
-	)
+	std::path::Path::new(trimmed)
+	. extension()
+	. and_then(|extension| extension.to_str())
+	. map(|extension| extension.to_ascii_lowercase())
 }
 
 #[cfg(test)]
-pub(crate) fn write_test_wav(path: &std::path::Path, sample_rate: u32, left: &[f32], right: &[f32]) {
+pub(crate) fn write_test_wav(
+	path: &std::path::Path,
+	sample_rate: u32,
+	left: &[f32],
+	right: &[f32],
+) {
 	let frames = left.len().min(right.len());
 	let data_len = (frames * 4) as u32;
 	let mut bytes = Vec::with_capacity(44 + data_len as usize);

@@ -24,16 +24,40 @@ impl Ui {
 		// ----- Left: now playing -----
 		let artwork = Rect::new(22.0, bottom.y + 22.0, 72.0, 72.0);
 		if current.is_some() {
-			self.painter.rounded_rect_gradient(artwork, 16.0, Color::hex(0x4a4030), Color::hex(0x29251f));
+			self.painter.rounded_rect_gradient(
+				artwork,
+				16.0,
+				Color::hex(0x4a4030),
+				Color::hex(0x29251f),
+			);
 			self.painter.rounded_rect(artwork.inset(1.0), 15.0, Color::alpha(0xffffff, 0.0));
-			icons::draw(&mut self.painter, artwork.x + 36.0, artwork.y + 36.0, Icon::MusicNote, 32.0, theme::ACCENT);
+			icons::draw(
+				&mut self.painter,
+				artwork.x + 36.0,
+				artwork.y + 36.0,
+				Icon::MusicNote,
+				32.0,
+				theme::ACCENT,
+			);
 		} else {
 			self.painter.rounded_rect(artwork, 16.0, theme::ELEVATED);
-			icons::draw(&mut self.painter, artwork.x + 36.0, artwork.y + 36.0, Icon::MusicNote, 30.0, theme::TEXT_FAINT);
+			icons::draw(
+				&mut self.painter,
+				artwork.x + 36.0,
+				artwork.y + 36.0,
+				Icon::MusicNote,
+				30.0,
+				theme::TEXT_FAINT,
+			);
 		}
 		let text_x = 108.0;
 		let text_width = 138.0;
-		self.painter.circle(text_x + 4.0, bottom.y + 31.0, 3.0, if status == PlaybackStatus::Playing { theme::ACCENT } else { theme::TEXT_FAINT });
+		self.painter.circle(
+			text_x + 4.0,
+			bottom.y + 31.0,
+			3.0,
+			if status == PlaybackStatus::Playing { theme::ACCENT } else { theme::TEXT_FAINT },
+		);
 		let now_label = if status == PlaybackStatus::Paused { "PAUSED" } else { "NOW PLAYING" };
 		self.painter.text_in(
 			Rect::new(text_x + 13.0, bottom.y + 20.0, text_width, 20.0),
@@ -42,13 +66,20 @@ impl Ui {
 			Align::Left,
 		);
 		let (title, subtitle) = match current {
-			Some(entry) => (entry.track.display_title().to_string(), entry.track.display_subtitle().to_string()),
+			Some(entry) => (
+				entry.track.display_title().to_string(),
+				entry.track.display_subtitle().to_string(),
+			),
 			None => ("Nothing playing".to_string(), "Pick a track to begin".to_string()),
 		};
 		self.painter.text_in(
 			Rect::new(text_x, bottom.y + 42.0, text_width, 24.0),
 			&title,
-			style(15.0, w600(), if current.is_some() { theme::TEXT } else { theme::TEXT_SECONDARY }),
+			style(
+				15.0,
+				w600(),
+				if current.is_some() { theme::TEXT } else { theme::TEXT_SECONDARY },
+			),
 			Align::Left,
 		);
 		self.painter.text_in(
@@ -64,9 +95,23 @@ impl Ui {
 		let shuffle_active = snapshot.queue.shuffle;
 		let repeat_mode = snapshot.queue.repeat;
 		let repeat_active = repeat_mode != RepeatMode::Off;
-		self.transport_button(center_x - 86.0, controls_y, Icon::Shuffle, shuffle_active, shuffle_active, Some(Action::ToggleShuffle));
+		self.transport_button(
+			center_x - 86.0,
+			controls_y,
+			Icon::Shuffle,
+			shuffle_active,
+			shuffle_active,
+			Some(Action::ToggleShuffle),
+		);
 		let has_previous = current.is_some();
-		self.transport_button(center_x - 44.0, controls_y, Icon::Previous, false, has_previous, has_previous.then_some(Action::TransportPrevious));
+		self.transport_button(
+			center_x - 44.0,
+			controls_y,
+			Icon::Previous,
+			false,
+			has_previous,
+			has_previous.then_some(Action::TransportPrevious),
+		);
 
 		// Play / pause
 		{
@@ -82,20 +127,48 @@ impl Ui {
 				(theme::ACCENT, theme::ACCENT_DARK)
 			};
 			if hovered {
-				self.painter.circle(center_x, controls_y, radius + 3.0, theme::ACCENT.with_alpha(0.16));
+				self.painter.circle(
+					center_x,
+					controls_y,
+					radius + 3.0,
+					theme::ACCENT.with_alpha(0.16),
+				);
 			}
 			self.painter.circle(center_x, controls_y, radius, fill);
 			let icon = if status == PlaybackStatus::Playing { Icon::Pause } else { Icon::Play };
 			let offset = if icon == Icon::Play { 1.5 } else { 0.0 };
 			icons::draw(&mut self.painter, center_x + offset, controls_y, icon, 19.0, icon_color);
-			let hit = Rect::new(center_x - radius - 2.0, controls_y - radius - 2.0, radius * 2.0 + 4.0, radius * 2.0 + 4.0);
+			let hit = Rect::new(
+				center_x - radius - 2.0,
+				controls_y - radius - 2.0,
+				radius * 2.0 + 4.0,
+				radius * 2.0 + 4.0,
+			);
 			self.push_hotspot(id, hit, Action::TransportPlayPause, CursorKind::PointingHand);
 		}
 
 		let has_next = snapshot.queue.next().is_some();
-		self.transport_button(center_x + 44.0, controls_y, Icon::Next, false, has_next, has_next.then_some(Action::TransportNext));
-		let repeat_icon = if repeat_mode == RepeatMode::One { Icon::RepeatOne } else { Icon::Repeat };
-		self.transport_button(center_x + 86.0, controls_y, repeat_icon, repeat_active, true, Some(Action::CycleRepeat));
+		self.transport_button(
+			center_x + 44.0,
+			controls_y,
+			Icon::Next,
+			false,
+			has_next,
+			has_next.then_some(Action::TransportNext),
+		);
+		let repeat_icon = if repeat_mode == RepeatMode::One {
+			Icon::RepeatOne
+		} else {
+			Icon::Repeat
+		};
+		self.transport_button(
+			center_x + 86.0,
+			controls_y,
+			repeat_icon,
+			repeat_active,
+			true,
+			Some(Action::CycleRepeat),
+		);
 
 		// Seek row
 		let seek_y = bottom.y + 87.0;
@@ -112,13 +185,21 @@ impl Ui {
 				None => {
 					let mut position = snapshot.playback.position_ms;
 					if status == PlaybackStatus::Playing && duration > 0 {
-						let elapsed = Instant::now().duration_since(self.snapshot_received_at).as_millis() as u64;
+						let elapsed = (
+							Instant::now()
+							. duration_since(self.snapshot_received_at)
+							. as_millis() as u64
+						);
 						position = position.saturating_add(elapsed).min(duration);
 					}
 					position
 				}
 			};
-			let elapsed_style = style(12.0, w500(), if active_preview.is_some() { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY });
+			let elapsed_style = style(
+				12.0,
+				w500(),
+				if active_preview.is_some() { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY },
+			);
 			self.painter.text_in(
 				Rect::new(region_left, seek_y - 9.0, TIME_LABEL_WIDTH, 18.0),
 				&format_duration(display_position),
@@ -134,12 +215,28 @@ impl Ui {
 			self.seek_rect = if duration > 0 { track } else { Rect::default() };
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id) && duration > 0;
-			let ratio = if duration > 0 { (display_position as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
-			let track_color = if duration > 0 { Color::alpha(0xffffff, 0.14) } else { Color::alpha(0xffffff, 0.06) };
+			let ratio = if duration > 0 {
+				(display_position as f32 / duration as f32).clamp(0.0, 1.0)
+			} else {
+				0.0
+			};
+			let track_color = if duration > 0 {
+				Color::alpha(0xffffff, 0.14)
+			} else {
+				Color::alpha(0xffffff, 0.06)
+			};
 			self.painter.rounded_rect(track, 2.0, track_color);
 			if duration > 0 && ratio > 0.0 {
 				let fill_rect = Rect::new(track.x, track.y, (track.w * ratio).max(4.0), track.h);
-				self.painter.rounded_rect(fill_rect, 2.0, if hovered || active_preview.is_some() { theme::ACCENT_BRIGHT } else { theme::ACCENT });
+				self.painter.rounded_rect(
+					fill_rect,
+					2.0,
+					if hovered || active_preview.is_some() {
+						theme::ACCENT_BRIGHT
+					} else {
+						theme::ACCENT
+					},
+				);
 			}
 			if duration > 0 {
 				let knob_x = track.x + track.w * ratio;
@@ -203,7 +300,11 @@ impl Ui {
 			_ => None,
 		};
 		let muted = snapshot.playback.muted;
-		let effective = drag_value.unwrap_or(if muted { 0.0 } else { snapshot.playback.volume }).clamp(0.0, 1.0);
+		let effective = (
+			drag_value
+			. unwrap_or(if muted { 0.0 } else { snapshot.playback.volume })
+			. clamp(0.0, 1.0)
+		);
 		{
 			let mute_rect = Rect::new(right_x - 2.0, volume_y - 15.0, 30.0, 30.0);
 			let id = self.reserve_id();
@@ -212,7 +313,14 @@ impl Ui {
 				self.painter.rounded_rect(mute_rect, 8.0, theme::HOVER);
 			}
 			let icon = if muted || effective <= 0.001 { Icon::VolumeMute } else { Icon::Volume };
-			icons::draw(&mut self.painter, mute_rect.x + 15.0, volume_y, icon, 17.0, if hovered { theme::TEXT } else { theme::TEXT_SECONDARY });
+			icons::draw(
+				&mut self.painter,
+				mute_rect.x + 15.0,
+				volume_y,
+				icon,
+				17.0,
+				if hovered { theme::TEXT } else { theme::TEXT_SECONDARY },
+			);
 			self.push_hotspot(id, mute_rect, Action::ToggleMute, CursorKind::PointingHand);
 		}
 		let track = Rect::new(right_x + 36.0, volume_y - 2.0, 130.0, 4.0);
@@ -222,10 +330,19 @@ impl Ui {
 		self.painter.rounded_rect(track, 2.0, Color::alpha(0xffffff, 0.14));
 		if effective > 0.0 {
 			let fill = Rect::new(track.x, track.y, (track.w * effective).max(4.0), track.h);
-			self.painter.rounded_rect(fill, 2.0, if volume_hovered { theme::ACCENT_BRIGHT } else { theme::ACCENT });
+			self.painter.rounded_rect(
+				fill,
+				2.0,
+				if volume_hovered { theme::ACCENT_BRIGHT } else { theme::ACCENT },
+			);
 		}
 		let knob_x = track.x + track.w * effective;
-		self.painter.circle(knob_x, volume_y, if volume_hovered { 6.0 } else { 4.5 }, if muted { theme::TEXT_MUTED } else { theme::TEXT });
+		self.painter.circle(
+			knob_x,
+			volume_y,
+			if volume_hovered { 6.0 } else { 4.5 },
+			if muted { theme::TEXT_MUTED } else { theme::TEXT },
+		);
 		self.push_hotspot(
 			volume_id,
 			Rect::new(track.x - 8.0, volume_y - 14.0, track.w + 16.0, 28.0),
@@ -241,7 +358,15 @@ impl Ui {
 		);
 	}
 
-	fn transport_button(&mut self, cx: f32, cy: f32, icon: Icon, active: bool, enabled: bool, action: Option<Action>) {
+	fn transport_button(
+		&mut self,
+		cx: f32,
+		cy: f32,
+		icon: Icon,
+		active: bool,
+		enabled: bool,
+		action: Option<Action>,
+	) {
 		let id = self.reserve_id();
 		let hovered = enabled && self.is_hovered(id);
 		let radius = 17.0;

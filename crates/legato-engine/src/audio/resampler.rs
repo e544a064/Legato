@@ -43,7 +43,9 @@ impl CubicResampler {
 					break;
 				}
 			} else {
-				let needed = ((self.next_out as u128 * self.src_rate as u128) / self.dst_rate as u128) as u64;
+				let needed = (
+					(self.next_out as u128 * self.src_rate as u128) / self.dst_rate as u128
+				) as u64;
 				if needed + 2 >= self.total_in {
 					break;
 				}
@@ -51,7 +53,9 @@ impl CubicResampler {
 			out.push(self.interpolate(self.next_out));
 			self.next_out += 1;
 
-			let next_input = ((self.next_out as u128 * self.src_rate as u128) / self.dst_rate as u128) as u64;
+			let next_input = (
+				(self.next_out as u128 * self.src_rate as u128) / self.dst_rate as u128
+			) as u64;
 			let keep_from = next_input.saturating_sub(1);
 			while self.base < keep_from && !self.buffer.is_empty() {
 				self.buffer.pop_front();
@@ -70,13 +74,11 @@ impl CubicResampler {
 			if index < self.base {
 				return self.buffer.front().copied().unwrap_or([0.0, 0.0]);
 			}
-			(
-				self.buffer
-				. get((index - self.base) as usize)
-				. copied()
-				. or_else(|| self.buffer.back().copied())
-				. unwrap_or([0.0, 0.0])
-			)
+			self.buffer
+			. get((index - self.base) as usize)
+			. copied()
+			. or_else(|| self.buffer.back().copied())
+			. unwrap_or([0.0, 0.0])
 		};
 		let p0 = fetch(-1);
 		let p1 = fetch(0);
@@ -111,12 +113,19 @@ mod tests {
 
 	#[test]
 	fn produces_exact_output_frame_count() {
-		for (src, dst) in [(44_100_u32, 48_000_u32), (48_000, 44_100), (96_000, 48_000), (22_050, 48_000)] {
+		for (src, dst) in [
+			(44_100_u32, 48_000_u32),
+			(48_000, 44_100),
+			(96_000, 48_000),
+			(22_050, 48_000),
+		] {
 			for count in [1_usize, 2, 3, 17, 441, 4096, 5000] {
 				let mut resampler = CubicResampler::new(src, dst);
 				let mut out = Vec::new();
 				resampler.push(&input(count), true, &mut out);
-				let expected = ((count as u128 * dst as u128 + src as u128 / 2) / src as u128) as usize;
+				let expected = (
+					(count as u128 * dst as u128 + src as u128 / 2) / src as u128
+				) as usize;
 				assert_eq!(out.len(), expected, "count={count} src={src} dst={dst}");
 			}
 		}

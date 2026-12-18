@@ -9,6 +9,7 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 - GitHub Actions CI compiling and testing on Windows, Linux and macOS.
 - Local music folders: add/remove in Settings, listed under **Local**, browsable with breadcrumbs and back/forward/refresh.
 - WebDAV connections: add/edit/remove/test, Basic auth with app passwords, Koofr preset and editable endpoint, listed under **Remote**.
+- Optional WebDAV source folder: a connection can be scoped to a folder inside the server (typed relative path, validated by **Test connection**). Browsing, breadcrumbs, streaming and caching treat that folder as the remote root, with no navigation above it; blank keeps the whole server/URL scope. Existing connections without a folder keep working.
 - WebDAV browsing via initial `PROPFIND` listings, audio-file filtering, and clear auth/network/listing errors.
 - Streaming playback over HTTP range requests with read-ahead, plus a disk cache for played WebDAV tracks and a configurable cache folder/limit.
 - Credentials stored only in the OS credential store.
@@ -63,7 +64,7 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 - Auto-scroll the queue and explorer lists while dragging near the edges.
 - "Now playing" tap/click jumps to the current queue row; clear indication when the current row is scrolled out of view.
 - Queue context menu (remove, play now, move to top/next) and undo for Clear queue.
-- Source-aware breadcrumb roots when a WebDAV server URL includes a root path.
+- A **Browse…** button in WebDAV setup that lists server folders so the source folder can be picked instead of typed.
 
 ## Next: desktop integration
 

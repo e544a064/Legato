@@ -87,7 +87,11 @@ impl Queue {
 				self
 				. items
 				. iter()
-				. map(|item| PersistedQueueItem { id: item.id, seq: item.seq, track: item.track.clone() })
+				. map(|item| PersistedQueueItem {
+					id: item.id,
+					seq: item.seq,
+					track: item.track.clone(),
+				})
 				. collect()
 			),
 			current_id: self.current().map(|item| item.id),
@@ -163,7 +167,12 @@ impl Queue {
 		if unique.is_empty() {
 			return None;
 		}
-		let new_records: Vec<QueueRecord> = unique.into_iter().map(|track| self.allocate(track)).collect();
+		let new_records: Vec<QueueRecord> = (
+			unique
+			. into_iter()
+			. map(|track| self.allocate(track))
+			. collect()
+		);
 		let first_new_id = new_records[0].id;
 		match self.current {
 			Some(index) => {
@@ -186,7 +195,12 @@ impl Queue {
 		if unique.is_empty() {
 			return Vec::new();
 		}
-		let new_records: Vec<QueueRecord> = unique.into_iter().map(|track| self.allocate(track)).collect();
+		let new_records: Vec<QueueRecord> = (
+			unique
+			. into_iter()
+			. map(|track| self.allocate(track))
+			. collect()
+		);
 		let ids: Vec<u64> = new_records.iter().map(|record| record.id).collect();
 		match self.current {
 			Some(index) => {
@@ -208,7 +222,12 @@ impl Queue {
 		if unique.is_empty() {
 			return Vec::new();
 		}
-		let new_records: Vec<QueueRecord> = unique.into_iter().map(|track| self.allocate(track)).collect();
+		let new_records: Vec<QueueRecord> = (
+			unique
+			. into_iter()
+			. map(|track| self.allocate(track))
+			. collect()
+		);
 		let ids: Vec<u64> = new_records.iter().map(|record| record.id).collect();
 		self.items.extend(new_records);
 		if self.current.is_none() {
@@ -304,7 +323,11 @@ impl Queue {
 	}
 
 	pub fn previous_id(&self) -> Option<u64> {
-		self.current.and_then(|index| index.checked_sub(1)).and_then(|index| self.items.get(index)).map(|item| item.id)
+		self
+		. current
+		. and_then(|index| index.checked_sub(1))
+		. and_then(|index| self.items.get(index))
+		. map(|item| item.id)
 	}
 
 	pub fn first_id(&self) -> Option<u64> {
@@ -353,7 +376,12 @@ impl Queue {
 			),
 			RepeatMode::One => (vec![self.items[current].entry()], true),
 			RepeatMode::All => {
-				let mut entries: Vec<QueueEntry> = self.items[current + 1..].iter().map(QueueRecord::entry).collect();
+				let mut entries: Vec<QueueEntry> = (
+					self.items[current + 1..]
+					. iter()
+					. map(QueueRecord::entry)
+					. collect()
+				);
 				entries.extend(self.items[..=current].iter().map(QueueRecord::entry));
 				(entries, true)
 			}
@@ -388,7 +416,9 @@ mod tests {
 	use crate::model::Track;
 
 	fn tracks(count: usize) -> Vec<Track> {
-		(0..count).map(|index| Track::local(std::path::Path::new(&format!("C:/music/{index}.wav")))).collect()
+		(0..count)
+		. map(|index| Track::local(std::path::Path::new(&format!("C:/music/{index}.wav"))))
+		. collect()
 	}
 
 	fn labels(queue: &Queue) -> Vec<String> {
@@ -518,7 +548,10 @@ mod tests {
 		queue.add_to_queue(&tracks);
 		queue.jump_to(queue.snapshot().items[1].id);
 		let (upcoming, cycle) = queue.upcoming_plan();
-		assert_eq!(upcoming.iter().map(|entry| entry.track.name.as_str()).collect::<Vec<_>>(), vec!["2.wav"]);
+		assert_eq!(
+			upcoming.iter().map(|entry| entry.track.name.as_str()).collect::<Vec<_>>(),
+			vec!["2.wav"],
+		);
 		assert!(!cycle);
 
 		queue.cycle_repeat();
@@ -552,7 +585,10 @@ mod tests {
 		let mut shuffled = labels(&queue);
 		assert_ne!(shuffled, before);
 		shuffled.sort();
-		assert_eq!(shuffled, vec!["0.wav", "1.wav", "2.wav", "3.wav", "4.wav", "5.wav", "6.wav", "7.wav"]);
+		assert_eq!(
+			shuffled,
+			vec!["0.wav", "1.wav", "2.wav", "3.wav", "4.wav", "5.wav", "6.wav", "7.wav"],
+		);
 		queue.set_shuffle(false, 0);
 		assert_eq!(labels(&queue), before);
 		assert_eq!(queue.current_id(), current);

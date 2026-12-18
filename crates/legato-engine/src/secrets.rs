@@ -20,10 +20,8 @@ impl KeyringStore {
 	}
 
 	fn entry(&self, key: &str) -> Result<keyring::Entry, String> {
-		(
-			keyring::Entry::new(&self.service, key)
-			. map_err(|error| format!("credential store unavailable: {error}"))
-		)
+		keyring::Entry::new(&self.service, key)
+		. map_err(|error| format!("credential store unavailable: {error}"))
 	}
 }
 
@@ -37,7 +35,10 @@ impl SecretStore for KeyringStore {
 	}
 
 	fn set(&self, key: &str, value: &str) -> Result<(), String> {
-		self.entry(key)?.set_password(value).map_err(|error| format!("could not save to the credential store: {error}"))
+		self
+		. entry(key)?
+		. set_password(value)
+		. map_err(|error| format!("could not save to the credential store: {error}"))
 	}
 
 	fn delete(&self, key: &str) -> Result<(), String> {

@@ -6,13 +6,38 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::audio::{
-	AudioBackend, AudioCommand, AudioPlan, AudioSignal, AudioSignalSink, PlanItem, StreamSource, spawn_audio_thread,
+	AudioBackend,
+	AudioCommand,
+	AudioPlan,
+	AudioSignal,
+	AudioSignalSink,
+	PlanItem,
+	StreamSource,
+	spawn_audio_thread,
 };
 use crate::cache::{CacheManager, MAX_CACHE_LIMIT_MB, MIN_CACHE_LIMIT_MB, download_to_cache};
 use crate::model::{
-	APP_VERSION, AppSnapshot, Breadcrumb, CacheInfo, Command, Crumb, ExplorerEntry, ExplorerEntryKind, ExplorerLocation,
-	ExplorerSnapshot, LocalRoot, Notice, NoticeKind, PlaybackState, PlaybackStatus, QueueEntry, RemoteConfig, Settings, Track,
-	TrackLocator, is_audio_file,
+	APP_VERSION,
+	AppSnapshot,
+	Breadcrumb,
+	CacheInfo,
+	Command,
+	Crumb,
+	ExplorerEntry,
+	ExplorerEntryKind,
+	ExplorerLocation,
+	ExplorerSnapshot,
+	LocalRoot,
+	Notice,
+	NoticeKind,
+	PlaybackState,
+	PlaybackStatus,
+	QueueEntry,
+	RemoteConfig,
+	Settings,
+	Track,
+	TrackLocator,
+	is_audio_file,
 };
 use crate::queue::Queue;
 use crate::secrets::{KeyringStore, SecretStore, remote_secret_key};
@@ -34,8 +59,16 @@ impl EngineConfig {
 		let base = directories::BaseDirs::new();
 		// Optional overrides make portable installs and isolated test profiles
 		// possible without touching the user's real Legato data.
-		let data_override = std::env::var_os("LEGATO_DATA_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
-		let cache_override = std::env::var_os("LEGATO_CACHE_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
+		let data_override = (
+			std::env::var_os("LEGATO_DATA_DIR")
+			. filter(|value| !value.is_empty())
+			. map(PathBuf::from)
+		);
+		let cache_override = (
+			std::env::var_os("LEGATO_CACHE_DIR")
+			. filter(|value| !value.is_empty())
+			. map(PathBuf::from)
+		);
 		let default_data_dir = (
 			base
 			. as_ref()
@@ -59,7 +92,11 @@ impl EngineConfig {
 		}
 	}
 
-	pub fn for_tests(data_dir: PathBuf, cache_dir: PathBuf, secret_store: Arc<dyn SecretStore>) -> Self {
+	pub fn for_tests(
+		data_dir: PathBuf,
+		cache_dir: PathBuf,
+		secret_store: Arc<dyn SecretStore>,
+	) -> Self {
 		Self {
 			data_dir,
 			cache_dir,
@@ -134,7 +171,16 @@ fn spawn_with_channel(
 				}
 			};
 			runtime.block_on(async move {
-				let mut engine = Engine::new(config, signal_tx, callback, latest, audio_override).await;
+				let mut engine = (
+					Engine::new(
+						config,
+						signal_tx,
+						callback,
+						latest,
+						audio_override,
+					)
+					. await
+				);
 				engine.emit();
 				engine.run(command_rx, signal_rx).await;
 				engine.shutdown();
@@ -265,7 +311,9 @@ impl Engine {
 			Ok(Some(persisted)) => Queue::from_persisted(persisted),
 			Ok(None) => Queue::default(),
 			Err(error) => {
-				startup_warning.get_or_insert_with(|| format!("Could not read queue.json: {error}"));
+				startup_warning.get_or_insert_with(
+					|| format!("Could not read queue.json: {error}"),
+				);
 				Queue::default()
 			}
 		};
@@ -283,7 +331,9 @@ impl Engine {
 				}
 				Ok(None) => {}
 				Err(error) => {
-					startup_warning.get_or_insert(format!("Could not read the stored password for {}: {error}", remote.name));
+					startup_warning.get_or_insert(
+						format!("Could not read the stored password for {}: {error}", remote.name),
+					);
 				}
 			}
 		}
@@ -355,7 +405,11 @@ impl Engine {
 		self.audio.shutdown();
 	}
 
-	async fn run(&mut self, mut commands: UnboundedReceiver<Command>, mut signals: UnboundedReceiver<Signal>) {
+	async fn run(
+		&mut self,
+		mut commands: UnboundedReceiver<Command>,
+		mut signals: UnboundedReceiver<Signal>,
+	) {
 		let mut ticker = tokio::time::interval(TICK_INTERVAL);
 		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {
@@ -433,7 +487,11 @@ impl Engine {
 	}
 
 	fn tick_position(&mut self) {
-		if self.playback.status != PlaybackStatus::Playing || self.awaiting_start || self.active_audio_session.is_none() {
+		if (
+			self.playback.status != PlaybackStatus::Playing
+			|| self.awaiting_start
+			|| self.active_audio_session.is_none()
+		) {
 			return;
 		}
 		let rate = self.audio.sample_rate().max(1) as u64;
@@ -459,7 +517,9 @@ impl Engine {
 		}
 		if (
 			self.playback.status == PlaybackStatus::Playing
-			&& self.playback.position_ms.abs_diff(self.last_emitted_position_ms) >= POSITION_EMIT_STEP_MS
+			&& self.playback.position_ms.abs_diff(
+				self.last_emitted_position_ms,
+			) >= POSITION_EMIT_STEP_MS
 			&& self.playback.position_ms != previous_position
 		) {
 			changed = true;
@@ -494,9 +554,24 @@ impl Engine {
 			return;
 		};
 		if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-			track.title = tag.title().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
-			track.artist = tag.artist().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
-			track.album = tag.album().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+			track.title = (
+				tag
+				. title()
+				. map(|value| value.trim().to_string())
+				. filter(|value| !value.is_empty())
+			);
+			track.artist = (
+				tag
+				. artist()
+				. map(|value| value.trim().to_string())
+				. filter(|value| !value.is_empty())
+			);
+			track.album = (
+				tag
+				. album()
+				. map(|value| value.trim().to_string())
+				. filter(|value| !value.is_empty())
+			);
 		}
 		let millis = tagged.properties().duration().as_millis();
 		if millis > 0 {
@@ -609,7 +684,9 @@ impl Engine {
 		if !self.cache_jobs.insert(key.clone()) {
 			return;
 		}
-		let Some(remote) = self.settings.remotes.iter().find(|remote| &remote.id == server_id).cloned() else {
+		let Some(
+			remote,
+		) = self.settings.remotes.iter().find(|remote| &remote.id == server_id).cloned() else {
 			self.cache_jobs.remove(&key);
 			return;
 		};
@@ -744,14 +821,14 @@ impl Engine {
 			Command::RemoveLocalRoot { id } => {
 				self.remove_local_root(&id);
 			}
-			Command::SaveRemote { id, name, url, username, password } => {
-				self.save_remote(id, name, url, username, password);
+			Command::SaveRemote { id, name, url, folder, username, password } => {
+				self.save_remote(id, name, url, folder, username, password);
 			}
 			Command::RemoveRemote { id } => {
 				self.remove_remote(&id);
 			}
-			Command::TestRemote { id, name, url, username, password } => {
-				self.test_remote(id, name, url, username, password);
+			Command::TestRemote { id, name, url, folder, username, password } => {
+				self.test_remote(id, name, url, folder, username, password);
 			}
 			Command::SetOutputDevice { name } => {
 				self.settings.output_device = Some(name.clone());
@@ -839,7 +916,10 @@ impl Engine {
 					}
 				}
 				if self.queue.current().is_none() {
-					self.notify(NoticeKind::Info, "The queue is empty. Add a track from a folder first.");
+					self.notify(
+						NoticeKind::Info,
+						"The queue is empty. Add a track from a folder first.",
+					);
 					self.emit();
 					return;
 				}
@@ -884,7 +964,13 @@ impl Engine {
 			match status {
 				PlaybackStatus::Stopped => {
 					self.playback.position_ms = 0;
-					self.playback.duration_ms = self.queue.current().and_then(|entry| entry.track.duration_ms).unwrap_or(0);
+					self.playback.duration_ms = (
+						self
+						. queue
+						. current()
+						. and_then(|entry| entry.track.duration_ms)
+						. unwrap_or(0)
+					);
 				}
 				_ => {
 					self.load_current(0, status);
@@ -904,7 +990,11 @@ impl Engine {
 		if self.queue.current().is_none() {
 			return;
 		}
-		let target = if self.playback.duration_ms > 0 { position_ms.min(self.playback.duration_ms) } else { position_ms };
+		let target = if self.playback.duration_ms > 0 {
+			position_ms.min(self.playback.duration_ms)
+		} else {
+			position_ms
+		};
 		self.playback.position_ms = target;
 		match self.playback.status {
 			PlaybackStatus::Stopped => {
@@ -957,10 +1047,10 @@ impl Engine {
 		}
 		let name = (
 			path
-			.file_name()
+			. file_name()
 			. map(|value| value.to_string_lossy().into_owned())
-			.filter(|value| !value.is_empty())
-			.unwrap_or_else(|| path.to_string_lossy().into_owned())
+			. filter(|value| !value.is_empty())
+			. unwrap_or_else(|| path.to_string_lossy().into_owned())
 		);
 		self.settings.local_roots.push(LocalRoot {
 			id: uuid::Uuid::new_v4().to_string(),
@@ -988,7 +1078,15 @@ impl Engine {
 		self.emit();
 	}
 
-	fn save_remote(&mut self, id: Option<String>, name: String, url: String, username: String, password: String) {
+	fn save_remote(
+		&mut self,
+		id: Option<String>,
+		name: String,
+		url: String,
+		folder: String,
+		username: String,
+		password: String,
+	) {
 		let normalized = match webdav::normalize_remote_url(&url) {
 			Ok(url) => url,
 			Err(error) => {
@@ -997,16 +1095,47 @@ impl Engine {
 				return;
 			}
 		};
-		let existing = id.and_then(|id| self.settings.remotes.iter().find(|remote| remote.id == id).cloned());
-		let remote_id = existing.as_ref().map(|remote| remote.id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+		let normalized_folder = match webdav::normalize_remote_folder(&folder) {
+			Ok(folder) => folder,
+			Err(error) => {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+				return;
+			}
+		};
+		if let Err(error) = webdav::resolve_remote_root(&normalized, &normalized_folder) {
+			self.notify(NoticeKind::Error, error);
+			self.emit();
+			return;
+		}
+		let existing = id.and_then(
+			|id| self.settings.remotes.iter().find(|remote| remote.id == id).cloned(),
+		);
+		let remote_id = (
+			existing
+			. as_ref()
+			. map(|remote| remote.id.clone())
+			. unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+		);
 		let fallback_name = (
-			url::Url::parse(&normalized)
-			. ok()
-			. and_then(|parsed| parsed.host_str().map(str::to_string))
+			normalized_folder
+			. rsplit('/')
+			. next()
+			. filter(|value| !value.is_empty())
+			. map(str::to_string)
+			. or_else(|| {
+				url::Url::parse(&normalized)
+				. ok()
+				. and_then(|parsed| parsed.host_str().map(str::to_string))
+			})
 			. unwrap_or_else(|| "WebDAV".to_string())
 		);
 		let trimmed_name = name.trim();
-		let display_name = if trimmed_name.is_empty() { fallback_name } else { trimmed_name.to_string() };
+		let display_name = if trimmed_name.is_empty() {
+			fallback_name
+		} else {
+			trimmed_name.to_string()
+		};
 		let trimmed_username = username.trim().to_string();
 		let secret_key = remote_secret_key(&remote_id);
 
@@ -1027,6 +1156,7 @@ impl Engine {
 			id: remote_id.clone(),
 			name: display_name.clone(),
 			url: normalized,
+			folder: normalized_folder,
 			username: trimmed_username,
 		};
 		match self.settings.remotes.iter_mut().find(|remote| remote.id == remote_id) {
@@ -1050,7 +1180,13 @@ impl Engine {
 		}
 		self.back_stack.retain(|location| location.webdav_server_id() != Some(id));
 		self.forward_stack.retain(|location| location.webdav_server_id() != Some(id));
-		if self.explorer_location.as_ref().and_then(ExplorerLocation::webdav_server_id) == Some(id) {
+		if (
+			self
+			. explorer_location
+			. as_ref()
+			. and_then(ExplorerLocation::webdav_server_id)
+			== Some(id)
+		) {
 			self.reset_explorer();
 		}
 		self.save_settings();
@@ -1058,9 +1194,25 @@ impl Engine {
 		self.emit();
 	}
 
-	fn test_remote(&mut self, id: Option<String>, name: String, url: String, username: String, password: String) {
+	fn test_remote(
+		&mut self,
+		id: Option<String>,
+		name: String,
+		url: String,
+		folder: String,
+		username: String,
+		password: String,
+	) {
 		let normalized = match webdav::normalize_remote_url(&url) {
 			Ok(url) => url,
+			Err(error) => {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+				return;
+			}
+		};
+		let normalized_folder = match webdav::normalize_remote_folder(&folder) {
+			Ok(folder) => folder,
 			Err(error) => {
 				self.notify(NoticeKind::Error, error);
 				self.emit();
@@ -1075,12 +1227,17 @@ impl Engine {
 			String::new()
 		};
 		let label = if name.trim().is_empty() {
-			(
+			normalized_folder
+			. rsplit('/')
+			. next()
+			. filter(|value| !value.is_empty())
+			. map(str::to_string)
+			. or_else(|| {
 				url::Url::parse(&normalized)
 				. ok()
 				. and_then(|parsed| parsed.host_str().map(str::to_string))
-				.unwrap_or_else(|| "WebDAV".to_string())
-			)
+			})
+			. unwrap_or_else(|| "WebDAV".to_string())
 		} else {
 			name.trim().to_string()
 		};
@@ -1088,7 +1245,15 @@ impl Engine {
 		let username = username.trim().to_string();
 		let test_label = label.clone();
 		tokio::spawn(async move {
-			let result = webdav::test_connection(&normalized, &username, &effective_password).await;
+			let result = (
+				webdav::test_connection(
+					&normalized,
+					&normalized_folder,
+					&username,
+					&effective_password,
+				)
+				. await
+			);
 			let _ = signal_tx.send(Signal::RemoteTested {
 				label: test_label,
 				result,
@@ -1118,9 +1283,15 @@ impl Engine {
 		let new_dir = match input {
 			Some(raw) if !raw.trim().trim_matches('"').trim().is_empty() => {
 				let trimmed = raw.trim().trim_matches('"').trim();
-				let path = std::path::absolute(PathBuf::from(trimmed)).unwrap_or_else(|_| PathBuf::from(trimmed));
+				let path = (
+					std::path::absolute(PathBuf::from(trimmed))
+					. unwrap_or_else(|_| PathBuf::from(trimmed))
+				);
 				if let Err(error) = std::fs::create_dir_all(&path) {
-					self.notify(NoticeKind::Error, format!("Could not use that cache folder: {error}"));
+					self.notify(
+						NoticeKind::Error,
+						format!("Could not use that cache folder: {error}"),
+					);
 					self.emit();
 					return;
 				}
@@ -1139,7 +1310,10 @@ impl Engine {
 		self.cache.cleanup_partials();
 		self.save_settings();
 		self.refresh_cache_info();
-		self.notify(NoticeKind::Info, "Cache folder updated. Existing cached files stay in the old folder.");
+		self.notify(
+			NoticeKind::Info,
+			"Cache folder updated. Existing cached files stay in the old folder.",
+		);
 		self.emit();
 	}
 
@@ -1171,11 +1345,15 @@ impl Engine {
 	fn describe_location(&self, location: &ExplorerLocation) -> LocationDescription {
 		match location {
 			ExplorerLocation::Local { root_id, relative } => {
-				let Some(root) = self.settings.local_roots.iter().find(|root| &root.id == root_id) else {
+				let Some(
+					root,
+				) = self.settings.local_roots.iter().find(|root| &root.id == root_id) else {
 					return LocationDescription {
 						title: "Local".to_string(),
 						breadcrumbs: Vec::new(),
-						prepared: Err("This folder is no longer in Local. Add it again in Settings.".to_string()),
+						prepared: Err(
+							"This folder is no longer in Local. Add it again in Settings.".to_string(),
+						),
 					};
 				};
 				let mut breadcrumbs = vec![Breadcrumb {
@@ -1213,25 +1391,39 @@ impl Engine {
 				}
 			}
 			ExplorerLocation::WebDav { server_id, url, crumbs } => {
-				let Some(server) = self.settings.remotes.iter().find(|remote| &remote.id == server_id) else {
+				let Some(
+					server,
+				) = self.settings.remotes.iter().find(|remote| &remote.id == server_id) else {
 					return LocationDescription {
 						title: "Remote".to_string(),
 						breadcrumbs: Vec::new(),
-						prepared: Err("This WebDAV connection is no longer configured.".to_string()),
+						prepared: Err(
+							"This WebDAV connection is no longer configured.".to_string(),
+						),
 					};
 				};
 				let mut breadcrumbs = Vec::new();
 				let mut initial_crumbs = crumbs.clone();
-				if initial_crumbs.first().map(|crumb| crumb.url.as_str()) != Some(server.url.as_str()) {
+				let server_root = server.root_url().unwrap_or_else(|_| server.url.clone());
+				if (
+					initial_crumbs
+					. first()
+					. map(|crumb| crumb.url.as_str())
+					!= Some(server_root.as_str())
+				) {
 					initial_crumbs.insert(0, Crumb {
 						name: server.name.clone(),
-						url: server.url.clone(),
+						url: server_root.clone(),
 					});
 				}
 				for index in 0..initial_crumbs.len() {
 					let prefix = initial_crumbs[..=index].to_vec();
-					let is_server_root = initial_crumbs[index].url == server.url;
-					let name = if is_server_root { server.name.clone() } else { initial_crumbs[index].name.clone() };
+					let is_server_root = initial_crumbs[index].url == server_root;
+					let name = if is_server_root {
+						server.name.clone()
+					} else {
+						initial_crumbs[index].name.clone()
+					};
 					breadcrumbs.push(Breadcrumb {
 						name,
 						location: Some(ExplorerLocation::WebDav {
@@ -1241,7 +1433,12 @@ impl Engine {
 						}),
 					});
 				}
-				let title = breadcrumbs.last().map(|crumb| crumb.name.clone()).unwrap_or_else(|| server.name.clone());
+				let title = (
+					breadcrumbs
+					. last()
+					. map(|crumb| crumb.name.clone())
+					. unwrap_or_else(|| server.name.clone())
+				);
 				let request = ListRequest::WebDav {
 					server_id: server_id.clone(),
 					url: url.clone(),
@@ -1353,7 +1550,10 @@ impl Engine {
 					self.notify(NoticeKind::Error, error);
 					self.stop_transport();
 					self.playback.duration_ms = 0;
-				} else if self.playback.status != PlaybackStatus::Stopped && self.queue.current().is_some() {
+				} else if (
+					self.playback.status != PlaybackStatus::Stopped
+					&& self.queue.current().is_some()
+				) {
 					let position = self.playback.position_ms;
 					let status = self.playback.status;
 					self.active_audio_session = None;
@@ -1423,7 +1623,7 @@ impl Engine {
 						. queue
 						. item(queue_id)
 						. map(|entry| entry.track.display_title().to_string())
-						.unwrap_or_else(|| "this track".to_string())
+						. unwrap_or_else(|| "this track".to_string())
 					);
 					self.notify(NoticeKind::Error, format!("Could not play “{label}”: {message}"));
 					self.emit();
@@ -1451,7 +1651,7 @@ async fn run_listing(request: ListRequest) -> Result<Vec<ExplorerEntry>, String>
 		} => {
 			tokio::task::spawn_blocking(move || list_local_entries(&root_id, &root_path, &relative))
 			. await
-			.map_err(|error| format!("folder listing task failed: {error}"))?
+			. map_err(|error| format!("folder listing task failed: {error}"))?
 		}
 		ListRequest::WebDav {
 			server_id,
@@ -1476,9 +1676,13 @@ async fn run_listing(request: ListRequest) -> Result<Vec<ExplorerEntry>, String>
 					};
 					entries.push(ExplorerEntry::folder(raw.name, location));
 				} else {
-					let audio_content_type = raw.content_type.as_deref().is_some_and(|value| value.to_ascii_lowercase().starts_with("audio/"));
+					let audio_content_type = raw.content_type.as_deref().is_some_and(
+						|value| value.to_ascii_lowercase().starts_with("audio/"),
+					);
 					if is_audio_file(&raw.name) || audio_content_type {
-						entries.push(ExplorerEntry::track(Track::webdav(&server_id, &raw.url, &raw.name)));
+						entries.push(
+							ExplorerEntry::track(Track::webdav(&server_id, &raw.url, &raw.name)),
+						);
 					}
 				}
 			}
@@ -1494,7 +1698,11 @@ async fn run_listing(request: ListRequest) -> Result<Vec<ExplorerEntry>, String>
 	}
 }
 
-fn list_local_entries(root_id: &str, root_path: &Path, relative: &str) -> Result<Vec<ExplorerEntry>, String> {
+fn list_local_entries(
+	root_id: &str,
+	root_path: &Path,
+	relative: &str,
+) -> Result<Vec<ExplorerEntry>, String> {
 	let mut current_path = root_path.to_path_buf();
 	for part in relative.split('/').filter(|part| !part.is_empty()) {
 		if part == "." || part == ".." {
@@ -1505,7 +1713,10 @@ fn list_local_entries(root_id: &str, root_path: &Path, relative: &str) -> Result
 	if !current_path.is_dir() {
 		return Err(format!("Folder not found: {}", current_path.display()));
 	}
-	let read_dir = std::fs::read_dir(&current_path).map_err(|error| format!("Could not open {}: {error}", current_path.display()))?;
+	let read_dir = (
+		std::fs::read_dir(&current_path)
+		. map_err(|error| format!("Could not open {}: {error}", current_path.display()))?
+	);
 	let mut entries = Vec::new();
 	for entry in read_dir {
 		let Ok(entry) = entry else {
@@ -1541,7 +1752,11 @@ fn list_local_entries(root_id: &str, root_path: &Path, relative: &str) -> Result
 
 fn path_key(path: &Path) -> String {
 	let text = path.to_string_lossy().replace('\\', "/");
-	if cfg!(windows) { text.to_lowercase().trim_end_matches('/').to_string() } else { text.trim_end_matches('/').to_string() }
+	if cfg!(windows) {
+		text.to_lowercase().trim_end_matches('/').to_string()
+	} else {
+		text.trim_end_matches('/').to_string()
+	}
 }
 
 fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -1564,7 +1779,8 @@ fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String>
 	if let Err(first_error) = std::fs::rename(&temp, path) {
 		if path.exists() {
 			std::fs::remove_file(path).map_err(|error| error.to_string())?;
-			std::fs::rename(&temp, path).map_err(|error| format!("{first_error}; retry failed: {error}"))?;
+			std::fs::rename(&temp, path)
+			. map_err(|error| format!("{first_error}; retry failed: {error}"))?;
 		} else {
 			return Err(first_error.to_string());
 		}

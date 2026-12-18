@@ -59,7 +59,10 @@ impl HttpRangeSource {
 		Ok(source)
 	}
 
-	fn authorized(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+	fn authorized(
+		&self,
+		request: reqwest::blocking::RequestBuilder,
+	) -> reqwest::blocking::RequestBuilder {
 		match self.username.as_deref() {
 			Some(username) => request.basic_auth(username, self.password.as_deref()),
 			None => request,
@@ -81,11 +84,20 @@ impl HttpRangeSource {
 			. map_err(|error| format!("could not reach the server: {error}"))?
 		);
 		if head.status().is_success() {
-			if let Some(length) = head.headers().get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok()) {
+			if let Some(length) = (
+				head
+				. headers()
+				. get(CONTENT_LENGTH)
+				. and_then(|value| value.to_str().ok())
+				. and_then(|value| value.parse::<u64>().ok())
+			) {
 				self.len = length;
 				return Ok(());
 			}
-		} else if head.status() == StatusCode::UNAUTHORIZED || head.status() == StatusCode::FORBIDDEN {
+		} else if (
+			head.status() == StatusCode::UNAUTHORIZED
+			|| head.status() == StatusCode::FORBIDDEN
+		) {
 			return Err(self.status_error(head.status()));
 		}
 
@@ -104,7 +116,9 @@ impl HttpRangeSource {
 					. and_then(|value| value.to_str().ok())
 					. and_then(parse_content_range_total)
 				);
-				self.len = total.ok_or_else(|| "the server did not report the file size".to_string())?;
+				self.len = total.ok_or_else(
+					|| "the server did not report the file size".to_string(),
+				)?;
 				Ok(())
 			}
 			StatusCode::OK => {
@@ -133,7 +147,12 @@ impl HttpRangeSource {
 			self.authorized(self.client.get(&self.url))
 			. header(RANGE, format!("bytes={position}-{end}"))
 			. send()
-			. map_err(|error| io::Error::new(io::ErrorKind::Other, format!("remote read failed: {error}")))?
+			. map_err(
+				|error| io::Error::new(
+					io::ErrorKind::Other,
+					format!("remote read failed: {error}"),
+				),
+			)?
 		);
 		let status = response.status();
 		if status == StatusCode::PARTIAL_CONTENT {
@@ -150,7 +169,12 @@ impl HttpRangeSource {
 			let body = (
 				response
 				. bytes()
-				. map_err(|error| io::Error::new(io::ErrorKind::Other, format!("remote read failed: {error}")))?
+				. map_err(
+					|error| io::Error::new(
+						io::ErrorKind::Other,
+						format!("remote read failed: {error}"),
+					),
+				)?
 			);
 			self.window_start = position;
 			self.window = body.to_vec();
@@ -163,7 +187,12 @@ impl HttpRangeSource {
 			let body = (
 				response
 				. bytes()
-				. map_err(|error| io::Error::new(io::ErrorKind::Other, format!("remote read failed: {error}")))?
+				. map_err(
+					|error| io::Error::new(
+						io::ErrorKind::Other,
+						format!("remote read failed: {error}"),
+					),
+				)?
 			);
 			self.len = body.len() as u64;
 			self.window_start = 0;
@@ -230,7 +259,9 @@ impl Seek for HttpRangeSource {
 			SeekFrom::Current(offset) => self.pos as i128 + offset as i128,
 		};
 		if target < 0 {
-			return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before start of remote file"));
+			return Err(
+				io::Error::new(io::ErrorKind::InvalidInput, "seek before start of remote file"),
+			);
 		}
 		self.pos = (target.min(self.len as i128)) as u64;
 		Ok(self.pos)

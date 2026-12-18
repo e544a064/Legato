@@ -4,7 +4,17 @@ use std::time::Instant;
 use legato_engine::model::{AppSnapshot, ExplorerLocation, Notice, NoticeKind};
 
 use super::{
-	Action, ActiveInteraction, Align, ContextMenu, CursorKind, Hotspot, Layout, MainView, Rect, ScrollArea, ScrollTarget,
+	Action,
+	ActiveInteraction,
+	Align,
+	ContextMenu,
+	CursorKind,
+	Hotspot,
+	Layout,
+	MainView,
+	Rect,
+	ScrollArea,
+	ScrollTarget,
 	Ui,
 };
 use crate::icons::{self, Icon};
@@ -45,7 +55,12 @@ impl Ui {
 			width,
 			height,
 			sidebar: Rect::new(0.0, 0.0, theme::SIDEBAR_WIDTH, content_height),
-			main: Rect::new(theme::SIDEBAR_WIDTH, 0.0, (width - theme::SIDEBAR_WIDTH).max(0.0), content_height),
+			main: Rect::new(
+				theme::SIDEBAR_WIDTH,
+				0.0,
+				(width - theme::SIDEBAR_WIDTH).max(0.0),
+				content_height,
+			),
 			bottom: Rect::new(0.0, content_height, width, theme::BOTTOM_HEIGHT.min(height)),
 		};
 		self.layout = layout;
@@ -90,9 +105,9 @@ impl Ui {
 		self
 		. hotspots
 		. iter()
-		.rev()
-		.find(|hotspot| hotspot.rect.contains(x, y))
-		.map(|hotspot| hotspot.id)
+		. rev()
+		. find(|hotspot| hotspot.rect.contains(x, y))
+		. map(|hotspot| hotspot.id)
 	}
 
 	pub(super) fn reserve_id(&mut self) -> u64 {
@@ -132,7 +147,13 @@ impl Ui {
 		});
 	}
 
-	pub(super) fn draw_scrollbar(&mut self, track: Rect, viewport_height: f32, scroll: f32, max_scroll: f32) {
+	pub(super) fn draw_scrollbar(
+		&mut self,
+		track: Rect,
+		viewport_height: f32,
+		scroll: f32,
+		max_scroll: f32,
+	) {
 		if max_scroll <= 0.5 || viewport_height <= 1.0 || track.h <= 1.0 {
 			return;
 		}
@@ -141,10 +162,19 @@ impl Ui {
 		let travel = (track.h - thumb_height).max(0.0);
 		let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
 		let y = track.y + travel * ratio;
-		self.painter.rounded_rect(Rect::new(track.x, y, track.w, thumb_height), track.w * 0.5, Color::alpha(0xffffff, 0.16));
+		self.painter.rounded_rect(
+			Rect::new(track.x, y, track.w, thumb_height),
+			track.w * 0.5,
+			Color::alpha(0xffffff, 0.16),
+		);
 	}
 
-	pub(super) fn wrap_lines(&mut self, text: &str, text_style: TextStyle, max_width: f32) -> Vec<String> {
+	pub(super) fn wrap_lines(
+		&mut self,
+		text: &str,
+		text_style: TextStyle,
+		max_width: f32,
+	) -> Vec<String> {
 		let mut lines: Vec<String> = Vec::new();
 		let mut current = String::new();
 		for word in text.split_whitespace() {
@@ -201,7 +231,14 @@ impl Ui {
 		let total = icon_width + gap + label_width;
 		let start_x = rect.x + (rect.w - total) * 0.5;
 		if let Some(icon) = icon {
-			icons::draw(&mut self.painter, start_x + 8.0, rect.y + rect.h * 0.5, icon, 15.0, theme::ACCENT_DARK);
+			icons::draw(
+				&mut self.painter,
+				start_x + 8.0,
+				rect.y + rect.h * 0.5,
+				icon,
+				15.0,
+				theme::ACCENT_DARK,
+			);
 		}
 		self.painter.text_in(
 			Rect::new(start_x + icon_width + gap, rect.y, label_width + 2.0, rect.h),
@@ -274,7 +311,10 @@ impl Ui {
 	fn draw_sidebar(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
 		let sidebar = layout.sidebar;
 		self.painter.rect(sidebar, theme::SIDEBAR_BG);
-		self.painter.rect(Rect::new(sidebar.right() - 1.0, 0.0, 1.0, sidebar.h), theme::BORDER_SOFT);
+		self.painter.rect(
+			Rect::new(sidebar.right() - 1.0, 0.0, 1.0, sidebar.h),
+			theme::BORDER_SOFT,
+		);
 
 		// Brand mark
 		let brand_rect = Rect::new(22.0, 22.0, 30.0, 30.0);
@@ -293,20 +333,53 @@ impl Ui {
 			let hovered = self.is_hovered(id);
 			if selected {
 				self.painter.rounded_rect(rect, 10.0, theme::ACCENT_SOFT);
-				self.painter.rounded_rect(Rect::new(rect.x, rect.y + 11.0, 3.0, 20.0), 1.5, theme::ACCENT);
+				self.painter.rounded_rect(
+					Rect::new(rect.x, rect.y + 11.0, 3.0, 20.0),
+					1.5,
+					theme::ACCENT,
+				);
 			} else if hovered {
 				self.painter.rounded_rect(rect, 10.0, theme::HOVER);
 			}
 			let color = if selected { theme::TEXT } else { theme::TEXT_SECONDARY };
-			icons::draw(&mut self.painter, rect.x + 22.0, rect.y + 21.0, Icon::Queue, 18.0, if selected { theme::ACCENT } else { color });
-			self.painter.text_in(Rect::new(rect.x + 42.0, rect.y, 120.0, rect.h), "Queue", style(14.5, if selected { w600() } else { w500() }, color), Align::Left);
+			icons::draw(
+				&mut self.painter,
+				rect.x + 22.0,
+				rect.y + 21.0,
+				Icon::Queue,
+				18.0,
+				if selected { theme::ACCENT } else { color },
+			);
+			self.painter.text_in(
+				Rect::new(rect.x + 42.0, rect.y, 120.0, rect.h),
+				"Queue",
+				style(14.5, if selected { w600() } else { w500() }, color),
+				Align::Left,
+			);
 			if !snapshot.queue.items.is_empty() {
 				let count = snapshot.queue.items.len();
 				let badge = format!("{count}");
 				let width = self.painter.measure_text(&badge, 11.5, w600()) + 14.0;
 				let badge_rect = Rect::new(rect.right() - width - 10.0, rect.y + 12.0, width, 18.0);
-				self.painter.rounded_rect(badge_rect, 9.0, if selected { Color::alpha(0xe3b15f, 0.18) } else { theme::ELEVATED });
-				self.painter.text_in(badge_rect, &badge, style(11.5, w600(), if selected { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY }), Align::Center);
+				self.painter.rounded_rect(
+					badge_rect,
+					9.0,
+					if selected { Color::alpha(0xe3b15f, 0.18) } else { theme::ELEVATED },
+				);
+				self.painter.text_in(
+					badge_rect,
+					&badge,
+					style(
+						11.5,
+						w600(),
+						if selected {
+							theme::ACCENT_BRIGHT
+						} else {
+							theme::TEXT_SECONDARY
+						},
+					),
+					Align::Center,
+				);
 			}
 			self.push_hotspot(id, rect, Action::ShowQueue, CursorKind::PointingHand);
 		}
@@ -314,11 +387,28 @@ impl Ui {
 		// Library (disabled placeholder)
 		{
 			let rect = Rect::new(row_x, nav_y, row_w, 42.0);
-			icons::draw(&mut self.painter, rect.x + 22.0, rect.y + 21.0, Icon::Library, 18.0, theme::TEXT_FAINT);
-			self.painter.text_in(Rect::new(rect.x + 42.0, rect.y, 130.0, rect.h), "Library", style(14.5, w500(), theme::TEXT_MUTED), Align::Left);
+			icons::draw(
+				&mut self.painter,
+				rect.x + 22.0,
+				rect.y + 21.0,
+				Icon::Library,
+				18.0,
+				theme::TEXT_FAINT,
+			);
+			self.painter.text_in(
+				Rect::new(rect.x + 42.0, rect.y, 130.0, rect.h),
+				"Library",
+				style(14.5, w500(), theme::TEXT_MUTED),
+				Align::Left,
+			);
 			let pill = Rect::new(rect.right() - 56.0, rect.y + 12.0, 46.0, 18.0);
 			self.painter.rounded_rect(pill, 9.0, Color::alpha(0xffffff, 0.035));
-			self.painter.text_in(pill, "SOON", style(9.5, w600(), theme::TEXT_MUTED), Align::Center);
+			self.painter.text_in(
+				pill,
+				"SOON",
+				style(9.5, w600(), theme::TEXT_MUTED),
+				Align::Center,
+			);
 		}
 		let divider_y = nav_y + 52.0;
 		self.painter.rect(Rect::new(22.0, divider_y, sidebar.w - 44.0, 1.0), theme::BORDER_SOFT);
@@ -329,7 +419,11 @@ impl Ui {
 		let roots = &snapshot.settings.local_roots;
 		let remotes = &snapshot.settings.remotes;
 		let local_height = 30.0 + if roots.is_empty() { 34.0 } else { roots.len() as f32 * 36.0 };
-		let remote_height = 30.0 + if remotes.is_empty() { 34.0 } else { remotes.len() as f32 * 36.0 };
+		let remote_height = 30.0 + if remotes.is_empty() {
+			34.0
+		} else {
+			remotes.len() as f32 * 36.0
+		};
 		let content_height = local_height + 18.0 + remote_height + 18.0;
 		let max_scroll = (content_height - viewport.h).max(0.0);
 		self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_scroll);
@@ -339,18 +433,33 @@ impl Ui {
 		let mut y = viewport.y + 4.0 - self.sidebar_scroll;
 		let active_explorer = self.view == MainView::Explorer;
 		let active_local = if active_explorer {
-			snapshot.explorer.location.as_ref().and_then(ExplorerLocation::local_root_id).map(str::to_string)
+			snapshot
+			. explorer
+			. location
+			. as_ref()
+			. and_then(ExplorerLocation::local_root_id)
+			. map(str::to_string)
 		} else {
 			None
 		};
 		let active_remote = if active_explorer {
-			snapshot.explorer.location.as_ref().and_then(ExplorerLocation::webdav_server_id).map(str::to_string)
+			snapshot
+			. explorer
+			. location
+			. as_ref()
+			. and_then(ExplorerLocation::webdav_server_id)
+			. map(str::to_string)
 		} else {
 			None
 		};
 
 		// Local section
-		self.painter.text_in(Rect::new(24.0, y, 100.0, 22.0), "LOCAL", style(10.5, w600(), theme::TEXT_MUTED), Align::Left);
+		self.painter.text_in(
+			Rect::new(24.0, y, 100.0, 22.0),
+			"LOCAL",
+			style(10.5, w600(), theme::TEXT_MUTED),
+			Align::Left,
+		);
 		{
 			let plus_rect = Rect::new(sidebar.w - 34.0, y - 2.0, 24.0, 24.0);
 			let id = self.reserve_id();
@@ -358,12 +467,24 @@ impl Ui {
 			if hovered {
 				self.painter.rounded_rect(plus_rect, 7.0, theme::HOVER_STRONG);
 			}
-			icons::draw(&mut self.painter, plus_rect.x + 12.0, plus_rect.y + 12.0, Icon::Plus, 14.0, if hovered { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY });
+			icons::draw(
+				&mut self.painter,
+				plus_rect.x + 12.0,
+				plus_rect.y + 12.0,
+				Icon::Plus,
+				14.0,
+				if hovered { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY },
+			);
 			self.push_hotspot(id, plus_rect, Action::SidebarAddLocal, CursorKind::PointingHand);
 		}
 		y += 28.0;
 		if roots.is_empty() {
-			self.painter.text_in(Rect::new(36.0, y, row_w - 24.0, 30.0), "No folders yet", style(13.0, w400(), theme::TEXT_FAINT), Align::Left);
+			self.painter.text_in(
+				Rect::new(36.0, y, row_w - 24.0, 30.0),
+				"No folders yet",
+				style(13.0, w400(), theme::TEXT_FAINT),
+				Align::Left,
+			);
 			y += 34.0;
 		} else {
 			for root in roots {
@@ -377,21 +498,42 @@ impl Ui {
 					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
 				}
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
-				icons::draw(&mut self.painter, rect.x + 20.0, rect.y + 17.0, Icon::Folder, 16.0, icon_color);
+				icons::draw(
+					&mut self.painter,
+					rect.x + 20.0,
+					rect.y + 17.0,
+					Icon::Folder,
+					16.0,
+					icon_color,
+				);
 				self.painter.text_in(
 					Rect::new(rect.x + 38.0, rect.y, rect.w - 48.0, rect.h),
 					&root.name,
-					style(14.0, if selected { w600() } else { w500() }, if selected { theme::TEXT } else { theme::TEXT_SECONDARY }),
+					style(
+						14.0,
+						if selected { w600() } else { w500() },
+						if selected { theme::TEXT } else { theme::TEXT_SECONDARY },
+					),
 					Align::Left,
 				);
-				self.push_hotspot(id, rect, Action::OpenLocalRoot { root_id: root.id.clone() }, CursorKind::PointingHand);
+				self.push_hotspot(
+					id,
+					rect,
+					Action::OpenLocalRoot { root_id: root.id.clone() },
+					CursorKind::PointingHand,
+				);
 				y += 36.0;
 			}
 		}
 		y += 18.0;
 
 		// Remote section
-		self.painter.text_in(Rect::new(24.0, y, 110.0, 22.0), "REMOTE", style(10.5, w600(), theme::TEXT_MUTED), Align::Left);
+		self.painter.text_in(
+			Rect::new(24.0, y, 110.0, 22.0),
+			"REMOTE",
+			style(10.5, w600(), theme::TEXT_MUTED),
+			Align::Left,
+		);
 		{
 			let plus_rect = Rect::new(sidebar.w - 34.0, y - 2.0, 24.0, 24.0);
 			let id = self.reserve_id();
@@ -399,12 +541,24 @@ impl Ui {
 			if hovered {
 				self.painter.rounded_rect(plus_rect, 7.0, theme::HOVER_STRONG);
 			}
-			icons::draw(&mut self.painter, plus_rect.x + 12.0, plus_rect.y + 12.0, Icon::Plus, 14.0, if hovered { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY });
+			icons::draw(
+				&mut self.painter,
+				plus_rect.x + 12.0,
+				plus_rect.y + 12.0,
+				Icon::Plus,
+				14.0,
+				if hovered { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY },
+			);
 			self.push_hotspot(id, plus_rect, Action::SidebarAddRemote, CursorKind::PointingHand);
 		}
 		y += 28.0;
 		if remotes.is_empty() {
-			self.painter.text_in(Rect::new(36.0, y, row_w - 24.0, 30.0), "No connections yet", style(13.0, w400(), theme::TEXT_FAINT), Align::Left);
+			self.painter.text_in(
+				Rect::new(36.0, y, row_w - 24.0, 30.0),
+				"No connections yet",
+				style(13.0, w400(), theme::TEXT_FAINT),
+				Align::Left,
+			);
 		} else {
 			for remote in remotes {
 				let selected = active_remote.as_deref() == Some(remote.id.as_str());
@@ -417,14 +571,30 @@ impl Ui {
 					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
 				}
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
-				icons::draw(&mut self.painter, rect.x + 20.0, rect.y + 17.0, Icon::Cloud, 17.0, icon_color);
+				icons::draw(
+					&mut self.painter,
+					rect.x + 20.0,
+					rect.y + 17.0,
+					Icon::Cloud,
+					17.0,
+					icon_color,
+				);
 				self.painter.text_in(
 					Rect::new(rect.x + 38.0, rect.y, rect.w - 48.0, rect.h),
 					&remote.name,
-					style(14.0, if selected { w600() } else { w500() }, if selected { theme::TEXT } else { theme::TEXT_SECONDARY }),
+					style(
+						14.0,
+						if selected { w600() } else { w500() },
+						if selected { theme::TEXT } else { theme::TEXT_SECONDARY },
+					),
 					Align::Left,
 				);
-				self.push_hotspot(id, rect, Action::OpenRemote { server_id: remote.id.clone() }, CursorKind::PointingHand);
+				self.push_hotspot(
+					id,
+					rect,
+					Action::OpenRemote { server_id: remote.id.clone() },
+					CursorKind::PointingHand,
+				);
 				y += 36.0;
 			}
 		}
@@ -436,7 +606,10 @@ impl Ui {
 
 		// Settings pinned to the bottom of the sidebar
 		let settings_separator_y = sidebar.bottom() - 52.0;
-		self.painter.rect(Rect::new(22.0, settings_separator_y, sidebar.w - 44.0, 1.0), theme::BORDER_SOFT);
+		self.painter.rect(
+			Rect::new(22.0, settings_separator_y, sidebar.w - 44.0, 1.0),
+			theme::BORDER_SOFT,
+		);
 		{
 			let rect = Rect::new(row_x, settings_separator_y + 8.0, row_w, 36.0);
 			let selected = self.view == MainView::Settings;
@@ -448,9 +621,26 @@ impl Ui {
 				self.painter.rounded_rect(rect, 10.0, theme::HOVER);
 			}
 			let color = if selected { theme::TEXT } else { theme::TEXT_SECONDARY };
-			icons::draw(&mut self.painter, rect.x + 22.0, rect.y + rect.h * 0.5, Icon::Settings, 17.0, if selected { theme::ACCENT } else { color });
-			self.painter.text_in(Rect::new(rect.x + 42.0, rect.y, 110.0, rect.h), "Settings", style(14.0, if selected { w600() } else { w500() }, color), Align::Left);
-			self.push_hotspot(id, rect, Action::ShowSettings { tab: self.settings_tab }, CursorKind::PointingHand);
+			icons::draw(
+				&mut self.painter,
+				rect.x + 22.0,
+				rect.y + rect.h * 0.5,
+				Icon::Settings,
+				17.0,
+				if selected { theme::ACCENT } else { color },
+			);
+			self.painter.text_in(
+				Rect::new(rect.x + 42.0, rect.y, 110.0, rect.h),
+				"Settings",
+				style(14.0, if selected { w600() } else { w500() }, color),
+				Align::Left,
+			);
+			self.push_hotspot(
+				id,
+				rect,
+				Action::ShowSettings { tab: self.settings_tab },
+				CursorKind::PointingHand,
+			);
 		}
 	}
 
@@ -463,10 +653,22 @@ impl Ui {
 		self.painter.rounded_rect_gradient(tile, 24.0, Color::hex(0x44392a), Color::hex(0x29251f));
 		icons::draw(&mut self.painter, center_x, y + 42.0, Icon::MusicNote, 40.0, theme::ACCENT);
 		y += 108.0;
-		self.painter.text_in(Rect::new(area.x + 24.0, y, area.w - 48.0, 34.0), "Your music, in one place", style(24.0, w700(), theme::TEXT), Align::Center);
+		self.painter.text_in(
+			Rect::new(area.x + 24.0, y, area.w - 48.0, 34.0),
+			"Your music, in one place",
+			style(24.0, w700(), theme::TEXT),
+			Align::Center,
+		);
 		y += 44.0;
 		let description = "Add your music folders and WebDAV connections in Settings, then browse them here to play something now or line it up in the queue.";
-		let height = self.draw_wrapped(area.x + area.w * 0.5 - 230.0, y, 460.0, description, style(14.0, w400(), theme::TEXT_SECONDARY), Align::Center);
+		let height = self.draw_wrapped(
+			area.x + area.w * 0.5 - 230.0,
+			y,
+			460.0,
+			description,
+			style(14.0, w400(), theme::TEXT_SECONDARY),
+			Align::Center,
+		);
 		y += height + 20.0;
 
 		let first_label = "Add a music folder";
@@ -476,8 +678,19 @@ impl Ui {
 		let gap = 12.0;
 		let total = first_w + gap + second_w;
 		let start_x = center_x - total * 0.5;
-		self.draw_primary_button(Rect::new(start_x, y, first_w, 42.0), first_label, Some(Icon::Plus), Action::WelcomeAddFolder);
-		self.draw_secondary_button(Rect::new(start_x + first_w + gap, y, second_w, 42.0), second_label, Some(Icon::Cloud), Some(Action::WelcomeConnections), false);
+		self.draw_primary_button(
+			Rect::new(start_x, y, first_w, 42.0),
+			first_label,
+			Some(Icon::Plus),
+			Action::WelcomeAddFolder,
+		);
+		self.draw_secondary_button(
+			Rect::new(start_x + first_w + gap, y, second_w, 42.0),
+			second_label,
+			Some(Icon::Cloud),
+			Some(Action::WelcomeConnections),
+			false,
+		);
 		y += 70.0;
 		self.painter.text_in(
 			Rect::new(area.x + 24.0, y, area.w - 48.0, 22.0),
@@ -487,7 +700,12 @@ impl Ui {
 		);
 		if snapshot.settings.local_roots.is_empty() && snapshot.settings.remotes.is_empty() {
 			let hint = "Tip: your folders and connections also appear in the sidebar for quick access.";
-			self.painter.text_in(Rect::new(area.x + 24.0, y + 24.0, area.w - 48.0, 22.0), hint, style(12.0, w400(), theme::TEXT_FAINT), Align::Center);
+			self.painter.text_in(
+				Rect::new(area.x + 24.0, y + 24.0, area.w - 48.0, 22.0),
+				hint,
+				style(12.0, w400(), theme::TEXT_FAINT),
+				Align::Center,
+			);
 		}
 	}
 
@@ -501,7 +719,9 @@ impl Ui {
 			occluders.push(expand_overlay_rect(rect, OVERLAY_OCCLUDER_MARGIN));
 		}
 		if let Some(menu) = self.context_menu.clone() {
-			occluders.push(expand_overlay_rect(context_menu_rect(layout, &menu), OVERLAY_OCCLUDER_MARGIN));
+			occluders.push(
+				expand_overlay_rect(context_menu_rect(layout, &menu), OVERLAY_OCCLUDER_MARGIN),
+			);
 		}
 		occluders
 	}
@@ -534,7 +754,13 @@ impl Ui {
 		// Floating row while dragging a queue item
 		if let Some(rect) = self.drag_overlay_rect(layout, snapshot) {
 			if let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = self.active.clone() {
-				if let Some(entry) = snapshot.queue.items.iter().find(|entry| entry.id == queue_id) {
+				if let Some(entry) = (
+					snapshot
+					. queue
+					. items
+					. iter()
+					. find(|entry| entry.id == queue_id)
+				) {
 					self.painter.shadow(rect, 12.0);
 					self.painter.rounded_rect(rect, 12.0, theme::ELEVATED);
 					self.painter.polyline(
@@ -552,7 +778,14 @@ impl Ui {
 						theme::ACCENT.with_alpha(0.7),
 						true,
 					);
-					icons::draw(&mut self.painter, rect.x + 22.0, rect.y + 26.0, Icon::Drag, 16.0, theme::ACCENT);
+					icons::draw(
+						&mut self.painter,
+						rect.x + 22.0,
+						rect.y + 26.0,
+						Icon::Drag,
+						16.0,
+						theme::ACCENT,
+					);
 					self.painter.text_in(
 						Rect::new(rect.x + 42.0, rect.y + 7.0, rect.w - 54.0, 20.0),
 						entry.track.display_title(),
@@ -583,14 +816,33 @@ impl Ui {
 			self.painter.shadow(rect, 12.0);
 			self.painter.rounded_rect(rect, 12.0, theme::ELEVATED);
 			self.painter.circle(rect.x + 25.0, rect.y + rect.h * 0.5, 12.0, soft);
-			icons::draw(&mut self.painter, rect.x + 25.0, rect.y + rect.h * 0.5, icon, 14.0, accent);
+			icons::draw(
+				&mut self.painter,
+				rect.x + 25.0,
+				rect.y + rect.h * 0.5,
+				icon,
+				14.0,
+				accent,
+			);
 			let text_x = rect.x + 48.0;
 			let mut line_y = rect.y + (rect.h - text_height) * 0.5;
 			for line in &lines {
-				self.painter.text_in(Rect::new(text_x, line_y, rect.w - 62.0, 18.0), line, text_style, Align::Left);
+				self.painter.text_in(
+					Rect::new(text_x, line_y, rect.w - 62.0, 18.0),
+					line,
+					text_style,
+					Align::Left,
+				);
 				line_y += 18.0;
 			}
-			icons::draw(&mut self.painter, rect.right() - 18.0, rect.y + 18.0, Icon::Close, 12.0, if hovered { theme::TEXT } else { theme::TEXT_MUTED });
+			icons::draw(
+				&mut self.painter,
+				rect.right() - 18.0,
+				rect.y + 18.0,
+				Icon::Close,
+				12.0,
+				if hovered { theme::TEXT } else { theme::TEXT_MUTED },
+			);
 			self.push_hotspot(id, rect, Action::DismissNotice(notice.id), CursorKind::PointingHand);
 		}
 
@@ -634,21 +886,42 @@ impl Ui {
 			style(11.5, w600(), theme::TEXT_MUTED),
 			Align::Left,
 		);
-		self.painter.rect(Rect::new(rect.x + 10.0, rect.y + header_height, rect.w - 20.0, 1.0), theme::BORDER_SOFT);
+		self.painter.rect(
+			Rect::new(rect.x + 10.0, rect.y + header_height, rect.w - 20.0, 1.0),
+			theme::BORDER_SOFT,
+		);
 		let items = [
 			("Play now", Icon::Play, Action::ContextPlayNow, true),
 			("Play next", Icon::PlayNext, Action::ContextPlayNext, false),
 			("Add to queue", Icon::ListPlus, Action::ContextAddToQueue, false),
 		];
 		for (index, (label, icon, action, is_primary)) in items.into_iter().enumerate() {
-			let item_rect = Rect::new(rect.x + 6.0, rect.y + header_height + 5.0 + index as f32 * item_height, rect.w - 12.0, item_height - 2.0);
+			let item_rect = Rect::new(
+				rect.x + 6.0,
+				rect.y + header_height + 5.0 + index as f32 * item_height,
+				rect.w - 12.0,
+				item_height - 2.0,
+			);
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id);
 			if hovered {
 				self.painter.rounded_rect(item_rect, 8.0, theme::HOVER_STRONG);
 			}
-			let color = if is_primary { theme::ACCENT_BRIGHT } else if hovered { theme::TEXT } else { theme::TEXT_SECONDARY };
-			icons::draw(&mut self.painter, item_rect.x + 19.0, item_rect.y + item_rect.h * 0.5, icon, 15.0, color);
+			let color = if is_primary {
+				theme::ACCENT_BRIGHT
+			} else if hovered {
+				theme::TEXT
+			} else {
+				theme::TEXT_SECONDARY
+			};
+			icons::draw(
+				&mut self.painter,
+				item_rect.x + 19.0,
+				item_rect.y + item_rect.h * 0.5,
+				icon,
+				15.0,
+				color,
+			);
 			self.painter.text_in(
 				Rect::new(item_rect.x + 38.0, item_rect.y, item_rect.w - 46.0, item_rect.h),
 				label,
@@ -662,7 +935,8 @@ impl Ui {
 
 fn context_menu_rect(layout: &Layout, menu: &ContextMenu) -> Rect {
 	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 3.0 + 10.0;
-	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height).clamp_within(layout.width - 8.0, layout.height - 8.0)
+	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
+	. clamp_within(layout.width - 8.0, layout.height - 8.0)
 }
 
 fn expand_overlay_rect(rect: Rect, margin: f32) -> Rect {

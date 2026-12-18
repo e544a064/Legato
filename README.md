@@ -10,6 +10,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 
 - **Local music folders.** Add any number of folders in Settings; they appear under **Local** in the sidebar and open in a folder browser.
 - **WebDAV streaming**, including a **Koofr preset**. Servers are listed under **Remote**; browsing uses `PROPFIND`, playback streams with HTTP range requests, and played tracks are copied into a local cache for fast replay.
+- **Scoped WebDAV folders.** A connection can specify an optional folder relative to the server URL (for example `Music` or `Music/Legato`). That folder becomes the root of the remote source: the sidebar entry opens directly into it, breadcrumbs stop at the connection name, and the server's parent folders are never exposed. Leave the folder blank to use the whole server/URL as before.
 - **Explorer.** Navigate folders with breadcrumbs, back/forward/refresh, keyboard Up/Down/Enter, and single-track actions:
   - double-click or Enter: **Play now** (insert directly after the current track and switch to it)
   - **Play next** (insert after the current track without switching)
@@ -18,10 +19,10 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 - **Queue view.** Current track highlight, next-track display, remove, clear, and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
 - **Gapless playback.** The next queued track is decoded and prebuffered while the current one plays; tracks are placed on one continuous output stream at exact output-frame boundaries. Same-rate tracks pass through without resampling; mixed sample rates are converted with a streaming cubic resampler without inserting silence.
-- **Text fields** support typing, Backspace, Enter, Tab, IME commits and clipboard paste (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS, and `Shift+Insert` on Windows/Linux). Pasted line breaks and control characters are stripped; spaces and Unicode are preserved. Settings paste works in every textbox: folder path, WebDAV display name/URL/username/password, and cache folder.
+- **Text fields** support typing, Backspace, Enter, Tab, IME commits and clipboard paste (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS, and `Shift+Insert` on Windows/Linux). Pasted line breaks and control characters are stripped; spaces and Unicode are preserved. Settings paste works in every textbox: folder path, WebDAV display name/URL/folder/username/password, and cache folder.
 - **Settings.**
   - Music folders: add and remove local roots.
-  - WebDAV: add/edit/remove/test connections, Koofr preset, optional "Use Koofr preset" action inside the form.
+  - WebDAV: add/edit/remove/test connections, optional folder inside the server, Koofr preset, optional "Use Koofr preset" action inside the form. Folder paths accept `/` or `\`, ignore surrounding slashes/spaces, percent-encode spaces and Unicode in requests, and reject `.`/`..` segments.
   - Audio: choose the output device from the system's available devices.
   - Storage: cache usage, cache limit (256 MB to 4 GB), and cache folder.
 - **Persistence.** Settings, queue, current selection, shuffle/repeat modes, volume and active output device are stored in the platform data directory. Restoring the app does not start playback automatically.
@@ -63,9 +64,10 @@ For the first track: open **Settings → Music folders**, enter or paste a folde
 1. Create a Koofr **app password** in your Koofr account settings. Do not use your main account password.
 2. Open **Settings → WebDAV → Set up Koofr**.
 3. The display name becomes `Koofr` and the WebDAV URL is set to `https://app.koofr.net/dav/Koofr/` (the URL remains editable for regional endpoints).
-4. Enter your Koofr account email as the username and the app password as the password.
-5. Use **Test connection**, then **Save**.
-6. Open **Koofr** under **Remote** in the sidebar and browse like a local folder.
+4. Optionally enter a **Folder** inside Koofr to expose only that folder (for example `Music`); leave it blank to expose the whole Koofr WebDAV root. Putting the folder in the URL instead (`https://app.koofr.net/dav/Koofr/Music/`) produces the same source root.
+5. Enter your Koofr account email as the username and the app password as the password.
+6. Use **Test connection** (it validates that the effective folder exists and is a folder), then **Save**.
+7. Open **Koofr** under **Remote** in the sidebar and browse like a local folder. The sidebar and breadcrumb use the connection's display name; navigation cannot go above the configured folder.
 
 Streaming/range download, PROPFIND parsing, authentication failures and caching are covered by automated tests against a local WebDAV server. A live check against a real Koofr account is still pending, so treat the preset as ready to test rather than verified against Koofr's production service.
 
@@ -142,13 +144,13 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 38 tests, all headless and hardware-independent:
+The current suite has 42 tests, all headless and hardware-independent:
 
 - **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
 - **Decoder and audio pipeline (6 tests):** WAV decode and sample-accurate seek; mixed-rate gapless transitions with real files and ring-buffer draining; prefetch replacement on plan update; gapless repeat-all wrap; missing-file error signalling.
-- **WebDAV parsing unit tests (3 tests):** namespaced multistatus parsing with failed-propstat handling, URL normalization, percent-decoded names.
-- **Engine integration (4 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors; plus an end-to-end WebDAV test using a local PROPFIND + range server that validates auth, Koofr-style folder browsing, non-audio filtering, streamed WAV decoding, credential failure messages, cache download and cached replay, password storage outside `settings.json`, remote removal, and test-connection notices.
+- **WebDAV parsing and folder helpers (6 tests):** namespaced multistatus parsing with failed-propstat handling, URL normalization, percent-decoded names, folder-path normalization (slashes, spaces, Unicode, `.`/`..` rejection), effective root URL composition (including encoded base paths), and legacy settings without a folder field.
+- **Engine integration (5 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
@@ -161,7 +163,7 @@ A manual UI checklist for a release candidate:
 2. Confirm **Play next** inserts without switching and **Next in queue** updates.
 3. Pause/resume, seek by clicking and dragging the progress bar, mute and change volume.
 4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue (playback stops).
-5. Add a WebDAV server, test, save, browse, stream, then play again to confirm the cached copy is used.
+5. Add a WebDAV server with an optional folder, test, save, browse, stream, then play again to confirm the cached copy is used. Confirm the connection opens directly into that folder and has no breadcrumb above the connection name.
 6. Restart the app and confirm settings and queue are restored without playback starting.
 
 ## Style

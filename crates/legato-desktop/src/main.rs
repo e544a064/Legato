@@ -8,8 +8,16 @@ use anyhow::{anyhow, Context, Result};
 use legato_engine::model::AppSnapshot;
 use legato_engine::{EngineConfig, EngineHandle};
 use legato_ui::{
-	CursorKind, KeyInput, Ui, UiInput, UiMouseButton, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
-	MIN_WINDOW_WIDTH, WINDOW_TITLE,
+	CursorKind,
+	KeyInput,
+	Ui,
+	UiInput,
+	UiMouseButton,
+	DEFAULT_WINDOW_HEIGHT,
+	DEFAULT_WINDOW_WIDTH,
+	MIN_WINDOW_HEIGHT,
+	MIN_WINDOW_WIDTH,
+	WINDOW_TITLE,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -81,7 +89,9 @@ impl App {
 			let surface = match instance.create_surface(window.clone()) {
 				Ok(surface) => surface,
 				Err(error) => {
-					last_error = format!("could not create the rendering surface with {backends:?}: {error}");
+					last_error = format!(
+						"could not create the rendering surface with {backends:?}: {error}",
+					);
 					continue;
 				}
 			};
@@ -113,13 +123,25 @@ impl App {
 		// UI colors are authored in sRGB display values, so prefer a non-sRGB
 		// surface format to write them without an extra transfer function.
 		let format = capabilities
-		.formats
+		. formats
 		. iter()
 		. copied()
-		. find(|format| matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+		. find(
+			|format| matches!(
+				format,
+				wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm,
+			),
+		)
 		. or_else(|| capabilities.formats.first().copied())
-		.ok_or_else(|| anyhow!("the rendering surface has no supported formats"))?;
-		let alpha_mode = capabilities.alpha_modes.iter().copied().find(|mode| *mode == wgpu::CompositeAlphaMode::Opaque).unwrap_or(capabilities.alpha_modes[0]);
+		. ok_or_else(|| anyhow!("the rendering surface has no supported formats"))?;
+		let alpha_mode = (
+			capabilities
+			. alpha_modes
+			. iter()
+			. copied()
+			. find(|mode| *mode == wgpu::CompositeAlphaMode::Opaque)
+			. unwrap_or(capabilities.alpha_modes[0])
+		);
 		let config = wgpu::SurfaceConfiguration {
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
 			format,
@@ -146,13 +168,22 @@ impl App {
 			. with_inner_size(LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
 			. with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
 		);
-		let window = Arc::new(event_loop.create_window(attributes).context("could not create the Legato window")?);
+		let window = Arc::new(
+			event_loop.create_window(attributes).context("could not create the Legato window")?,
+		);
 		let _ = window.set_theme(Some(winit::window::Theme::Dark));
 		let gpu = Self::create_gpu(window.clone())?;
 		let scale = window.scale_factor();
 		let snapshot = self.engine.latest();
 		let format = gpu.config.format;
-		let mut ui = Ui::new(self.engine.clone(), snapshot.clone(), &gpu.device, &gpu.queue, format, scale);
+		let mut ui = Ui::new(
+			self.engine.clone(),
+			snapshot.clone(),
+			&gpu.device,
+			&gpu.queue,
+			format,
+			scale,
+		);
 		ui.set_snapshot(self.snapshot.clone());
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
@@ -205,7 +236,9 @@ impl App {
 		let mut encoder = (
 			gpu
 			. device
-			. create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("legato frame") })
+			. create_command_encoder(
+				&wgpu::CommandEncoderDescriptor { label: Some("legato frame") },
+			)
 		);
 		ui.paint(&gpu.device, &gpu.queue, &mut encoder, &view, gpu.config.width, gpu.config.height);
 		gpu.queue.submit(Some(encoder.finish()));
@@ -334,7 +367,12 @@ impl ApplicationHandler<UserEvent> for App {
 		}
 	}
 
-	fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
+	fn window_event(
+		&mut self,
+		event_loop: &ActiveEventLoop,
+		_window_id: WindowId,
+		event: WindowEvent,
+	) {
 		match event {
 			WindowEvent::CloseRequested => {
 				self.engine.shutdown();
@@ -358,7 +396,14 @@ impl ApplicationHandler<UserEvent> for App {
 			}
 			WindowEvent::RedrawRequested => self.render(),
 			WindowEvent::CursorMoved { position, .. } => {
-				let scale = self.window.as_ref().map(|window| window.scale_factor()).unwrap_or(1.0).max(0.25);
+				let scale = (
+					self
+					. window
+					. as_ref()
+					. map(|window| window.scale_factor())
+					. unwrap_or(1.0)
+					. max(0.25)
+				);
 				let logical = position.to_logical::<f32>(scale);
 				self.cursor_position = (logical.x, logical.y);
 				self.send_ui_input(UiInput::PointerMoved {
@@ -413,7 +458,9 @@ impl ApplicationHandler<UserEvent> for App {
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
 		let continuous = self.ui.as_ref().is_some_and(Ui::needs_continuous_redraw);
 		if continuous {
-			event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)));
+			event_loop.set_control_flow(
+				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)),
+			);
 			if let Some(window) = &self.window {
 				window.request_redraw();
 			}
@@ -450,10 +497,16 @@ fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bo
 }
 
 fn main() -> Result<()> {
-	env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("error,legato_engine=info,legato_desktop=info"))
+	env_logger::Builder::from_env(
+		env_logger::Env::default().default_filter_or(
+			"error,legato_engine=info,legato_desktop=info",
+		),
+	)
 	. format_timestamp_millis()
 	. init();
-	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("could not create the event loop")?;
+	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context(
+		"could not create the event loop",
+	)?;
 	event_loop.set_control_flow(ControlFlow::Wait);
 	let engine_proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
 	let engine = legato_engine::spawn(EngineConfig::native(), move |snapshot| {

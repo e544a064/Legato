@@ -10,7 +10,13 @@ use crate::audio::decoder::{MediaInput, TrackDecoder};
 use crate::audio::{AudioBackend, AudioCommand, AudioPlan, AudioSignal, StreamSource};
 use crate::engine::{EngineConfig, EngineHandle, Signal, spawn_with_signals_for_tests};
 use crate::model::{
-	AppSnapshot, Command, Crumb, ExplorerLocation, NoticeKind, PlaybackStatus, Track, TrackLocator,
+	AppSnapshot,
+	Command,
+	ExplorerLocation,
+	NoticeKind,
+	PlaybackStatus,
+	Track,
+	TrackLocator,
 };
 use crate::secrets::{MemorySecretStore, SecretStore, remote_secret_key};
 
@@ -46,11 +52,11 @@ impl FakeAudio {
 		self
 		. commands()
 		. into_iter()
-		.filter_map(|command| match command {
+		. filter_map(|command| match command {
 			AudioCommand::Load(plan) => Some(plan),
 			_ => None,
 		})
-		.collect()
+		. collect()
 	}
 
 	fn last_plan(&self) -> AudioPlan {
@@ -61,8 +67,8 @@ impl FakeAudio {
 		self
 		. commands()
 		. iter()
-		.filter(|command| matches!(command, AudioCommand::Stop))
-		.count()
+		. filter(|command| matches!(command, AudioCommand::Stop))
+		. count()
 	}
 
 	fn set_played_frames(&self, frames: u64) {
@@ -120,7 +126,11 @@ impl TestEngine {
 		let audio = FakeAudio::new();
 		let secrets = Arc::new(MemorySecretStore::new());
 		let config = EngineConfig::for_tests(data_dir.clone(), cache_dir.clone(), secrets.clone());
-		let (handle, signals) = spawn_with_signals_for_tests(config, Arc::new(audio.clone()), |_| {});
+		let (handle, signals) = spawn_with_signals_for_tests(
+			config,
+			Arc::new(audio.clone()),
+			|_| {},
+		);
 		let engine = Self {
 			handle,
 			audio,
@@ -155,20 +165,20 @@ impl TestEngine {
 					snapshot
 					. queue
 					. items
-					.iter()
-					.map(|entry| entry.track.name.as_str())
-					.collect::<Vec<_>>(),
+					. iter()
+					. map(|entry| entry.track.name.as_str())
+					. collect::<Vec<_>>(),
 					snapshot.playback,
 					(
 						snapshot.explorer.title.clone(),
 						snapshot.explorer.loading,
 						snapshot.explorer.error.clone(),
 						snapshot
-						.explorer
-						.entries
-						.iter()
-						.map(|entry| entry.name.as_str())
-						.collect::<Vec<_>>(),
+						. explorer
+						. entries
+						. iter()
+						. map(|entry| entry.name.as_str())
+						. collect::<Vec<_>>(),
 					),
 					snapshot.notice.as_ref().map(|notice| notice.message.as_str()),
 				);
@@ -243,7 +253,10 @@ fn local_folders_queue_transport_and_settings_flow() {
 	let engine = TestEngine::start(&temp);
 
 	engine.send(Command::AddLocalRoot { path: music.to_string_lossy().into_owned() });
-	let snapshot = engine.wait_for("local root added", |snapshot| snapshot.settings.local_roots.len() == 1);
+	let snapshot = engine.wait_for(
+		"local root added",
+		|snapshot| snapshot.settings.local_roots.len() == 1,
+	);
 	assert_eq!(snapshot.settings.local_roots[0].name, "My Music");
 	let root_id = snapshot.settings.local_roots[0].id.clone();
 
@@ -261,7 +274,14 @@ fn local_folders_queue_transport_and_settings_flow() {
 	let snapshot = engine.wait_for("root folder listing", |snapshot| {
 		!snapshot.explorer.loading && snapshot.explorer.entries.len() == 4
 	});
-	let names: Vec<&str> = snapshot.explorer.entries.iter().map(|entry| entry.name.as_str()).collect();
+	let names: Vec<&str> = (
+		snapshot
+		. explorer
+		. entries
+		. iter()
+		. map(|entry| entry.name.as_str())
+		. collect()
+	);
 	assert_eq!(names, vec!["Album", "a.wav", "b.wav", "c.wav"]);
 	assert!(snapshot.explorer.can_go_back == false);
 	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
@@ -269,22 +289,26 @@ fn local_folders_queue_transport_and_settings_flow() {
 	let folder_location = snapshot.explorer.entries[0].location.clone().unwrap();
 	engine.send(Command::OpenLocation(folder_location));
 	let snapshot = engine.wait_for("subfolder listing", |snapshot| {
-		snapshot.explorer.title == "Album" && !snapshot.explorer.loading && snapshot.explorer.entries.len() == 1
+		snapshot.explorer.title == "Album"
+		&& !snapshot.explorer.loading
+		&& snapshot.explorer.entries.len() == 1
 	});
 	assert_eq!(snapshot.explorer.entries[0].name, "deep.flac");
 	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
 	assert!(snapshot.explorer.can_go_back);
 	engine.send(Command::GoBack);
 	let snapshot = engine.wait_for("back navigation", |snapshot| {
-		snapshot.explorer.title == "My Music" && !snapshot.explorer.loading && snapshot.explorer.entries.len() == 4
+		snapshot.explorer.title == "My Music"
+		&& !snapshot.explorer.loading
+		&& snapshot.explorer.entries.len() == 4
 	});
 	assert!(snapshot.explorer.can_go_forward);
 	let tracks: HashMap<String, Track> = snapshot
-	.explorer
-	.entries
-	.iter()
-	.filter_map(|entry| entry.track.clone().map(|track| (track.name.clone(), track)))
-	.collect();
+	. explorer
+	. entries
+	. iter()
+	. filter_map(|entry| entry.track.clone().map(|track| (track.name.clone(), track)))
+	. collect();
 	let a = tracks["a.wav"].clone();
 	let b = tracks["b.wav"].clone();
 	let c = tracks["c.wav"].clone();
@@ -303,14 +327,19 @@ fn local_folders_queue_transport_and_settings_flow() {
 	// Play now inserts after the current track and switches to the new track.
 	engine.send(Command::PlayNow { track: c.clone() });
 	let snapshot = engine.wait_for("play now c", |snapshot| {
-		snapshot.queue.items.len() == 3 && snapshot.queue.current_index == Some(1) && snapshot.playback.status == PlaybackStatus::Playing
+		snapshot.queue.items.len() == 3 && snapshot.queue.current_index == Some(
+			1,
+		) && snapshot.playback.status == PlaybackStatus::Playing
 	});
 	assert_eq!(track_names(&snapshot), vec!["a.wav", "c.wav", "b.wav"]);
 	assert_eq!(snapshot.queue.current().unwrap().track.name, "c.wav");
 	assert_eq!(snapshot.playback.duration_ms, 10);
 	let plan = engine.audio.last_plan();
 	assert_eq!(plan.current.track.name, "c.wav");
-	assert_eq!(plan.upcoming.iter().map(|item| item.track.name.as_str()).collect::<Vec<_>>(), vec!["b.wav"]);
+	assert_eq!(
+		plan.upcoming.iter().map(|item| item.track.name.as_str()).collect::<Vec<_>>(),
+		vec!["b.wav"],
+	);
 	assert!(!plan.cycle);
 
 	// Play next inserts after the current track without switching to it.
@@ -322,7 +351,10 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(engine.audio.loads().len(), loads_before + 1);
 	let plan = engine.audio.last_plan();
 	assert_eq!(plan.session, engine.audio.loads().last().unwrap().session);
-	assert_eq!(plan.upcoming.iter().map(|item| item.track.name.as_str()).collect::<Vec<_>>(), vec!["a.wav", "b.wav"]);
+	assert_eq!(
+		plan.upcoming.iter().map(|item| item.track.name.as_str()).collect::<Vec<_>>(),
+		vec!["a.wav", "b.wav"],
+	);
 
 	// Add to queue appends and updates the upcoming plan.
 	engine.send(Command::AddToQueue { track: c.clone() });
@@ -338,12 +370,18 @@ fn local_folders_queue_transport_and_settings_flow() {
 	// Pausing and resuming reuses the loaded audio session.
 	let loads_before = engine.audio.loads().len();
 	engine.send(Command::PlayPause);
-	let snapshot = engine.wait_for("paused", |snapshot| snapshot.playback.status == PlaybackStatus::Paused);
+	let snapshot = engine.wait_for(
+		"paused",
+		|snapshot| snapshot.playback.status == PlaybackStatus::Paused,
+	);
 	assert!(engine.audio.paused());
 	assert_eq!(engine.audio.loads().len(), loads_before);
 	assert_eq!(snapshot.queue.current_index, Some(1));
 	engine.send(Command::PlayPause);
-	let snapshot = engine.wait_for("resumed", |snapshot| snapshot.playback.status == PlaybackStatus::Playing);
+	let snapshot = engine.wait_for(
+		"resumed",
+		|snapshot| snapshot.playback.status == PlaybackStatus::Playing,
+	);
 	assert!(!engine.audio.paused());
 	assert_eq!(engine.audio.loads().len(), loads_before);
 	assert_eq!(snapshot.queue.current_index, Some(1));
@@ -355,13 +393,19 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(snapshot.queue.current().unwrap().track.name, "a.wav");
 	assert_eq!(engine.audio.last_plan().current.track.name, "a.wav");
 	engine.send(Command::Next);
-	let snapshot = engine.wait_for("next again", |snapshot| snapshot.queue.current_index == Some(3));
+	let snapshot = engine.wait_for(
+		"next again",
+		|snapshot| snapshot.queue.current_index == Some(3),
+	);
 	assert_eq!(snapshot.queue.current().unwrap().track.name, "b.wav");
 	engine.send(Command::Previous);
 	let snapshot = engine.wait_for("previous", |snapshot| snapshot.queue.current_index == Some(2));
 	assert_eq!(snapshot.queue.current().unwrap().track.name, "a.wav");
 	engine.send(Command::Previous);
-	let snapshot = engine.wait_for("previous again", |snapshot| snapshot.queue.current_index == Some(1));
+	let snapshot = engine.wait_for(
+		"previous again",
+		|snapshot| snapshot.queue.current_index == Some(1),
+	);
 	assert_eq!(snapshot.queue.current().unwrap().track.name, "c.wav");
 
 	// Removing the current track advances to the next one.
@@ -398,27 +442,39 @@ fn local_folders_queue_transport_and_settings_flow() {
 	let snapshot = engine.wait_for("shuffle on", |snapshot| snapshot.queue.shuffle);
 	assert_eq!(snapshot.queue.current().unwrap().track.name, "a.wav");
 	engine.send(Command::CycleRepeat);
-	let snapshot = engine.wait_for("repeat all", |snapshot| snapshot.queue.repeat == crate::model::RepeatMode::All);
+	let snapshot = engine.wait_for(
+		"repeat all",
+		|snapshot| snapshot.queue.repeat == crate::model::RepeatMode::All,
+	);
 	assert!(snapshot.queue.shuffle);
 	assert!(engine.audio.last_plan().cycle);
 	assert_eq!(engine.audio.last_plan().session, session_before);
 	engine.send(Command::ToggleShuffle);
 	engine.wait_for("shuffle off", |snapshot| !snapshot.queue.shuffle);
 	engine.send(Command::CycleRepeat);
-	engine.wait_for("repeat one", |snapshot| snapshot.queue.repeat == crate::model::RepeatMode::One);
+	engine.wait_for(
+		"repeat one",
+		|snapshot| snapshot.queue.repeat == crate::model::RepeatMode::One,
+	);
 	let plan = engine.audio.last_plan();
 	assert!(plan.cycle);
 	assert_eq!(plan.upcoming.len(), 1);
 	assert_eq!(plan.upcoming[0].track.name, "a.wav");
 	engine.send(Command::CycleRepeat);
-	engine.wait_for("repeat off", |snapshot| snapshot.queue.repeat == crate::model::RepeatMode::Off);
+	engine.wait_for(
+		"repeat off",
+		|snapshot| snapshot.queue.repeat == crate::model::RepeatMode::Off,
+	);
 
 	// Moving a queue item keeps the current track selected and updates the plan.
 	let snapshot = engine.handle.latest();
 	let current_id = snapshot.queue.current().unwrap().id;
 	let last_id = snapshot.queue.items.last().unwrap().id;
 	engine.send(Command::MoveQueueItem { queue_id: last_id, to_index: 0 });
-	let snapshot = engine.wait_for("queue reordered", |snapshot| snapshot.queue.items[0].id == last_id);
+	let snapshot = engine.wait_for(
+		"queue reordered",
+		|snapshot| snapshot.queue.items[0].id == last_id,
+	);
 	assert_eq!(snapshot.queue.current().unwrap().id, current_id);
 	assert_eq!(snapshot.queue.current_index, Some(3));
 
@@ -434,9 +490,15 @@ fn local_folders_queue_transport_and_settings_flow() {
 		root_id: root_id.clone(),
 		relative: String::new(),
 	}));
-	engine.wait_for("root reopened", |snapshot| snapshot.explorer.location.is_some() && !snapshot.explorer.loading);
+	engine.wait_for(
+		"root reopened",
+		|snapshot| snapshot.explorer.location.is_some() && !snapshot.explorer.loading,
+	);
 	engine.send(Command::RemoveLocalRoot { id: root_id });
-	let snapshot = engine.wait_for("root removed", |snapshot| snapshot.settings.local_roots.is_empty());
+	let snapshot = engine.wait_for(
+		"root removed",
+		|snapshot| snapshot.settings.local_roots.is_empty(),
+	);
 	assert!(snapshot.explorer.location.is_none());
 }
 
@@ -501,7 +563,10 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 	});
 	engine.wait_for("track started", |snapshot| snapshot.playback.duration_ms == 5000);
 	engine.audio.set_played_frames(10_100);
-	let snapshot = engine.wait_for("progress advanced", |snapshot| snapshot.playback.position_ms >= 200);
+	let snapshot = engine.wait_for(
+		"progress advanced",
+		|snapshot| snapshot.playback.position_ms >= 200,
+	);
 	assert!(snapshot.playback.position_ms < 220);
 
 	engine.audio.set_played_frames(20_000);
@@ -512,11 +577,17 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 		start_ms: 250,
 		duration_ms: Some(6000),
 	});
-	let snapshot = engine.wait_for("advanced to b", |snapshot| snapshot.queue.current_index == Some(1) && snapshot.playback.duration_ms == 6000);
+	let snapshot = engine.wait_for(
+		"advanced to b",
+		|snapshot| snapshot.queue.current_index == Some(1) && snapshot.playback.duration_ms == 6000,
+	);
 	assert_eq!(snapshot.playback.position_ms, 250);
 	assert_eq!(snapshot.queue.current().unwrap().id, b_id);
 	engine.audio.set_played_frames(48_100 + 10_100);
-	let snapshot = engine.wait_for("new track progress", |snapshot| snapshot.playback.position_ms >= 450);
+	let snapshot = engine.wait_for(
+		"new track progress",
+		|snapshot| snapshot.playback.position_ms >= 450,
+	);
 	assert!(snapshot.playback.position_ms <= 470);
 
 	// Signals from an old session are ignored.
@@ -525,7 +596,10 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 	assert_eq!(engine.handle.latest().playback.status, PlaybackStatus::Playing);
 
 	engine.inject(AudioSignal::Ended { session: first_session });
-	let snapshot = engine.wait_for("ended", |snapshot| snapshot.playback.status == PlaybackStatus::Stopped);
+	let snapshot = engine.wait_for(
+		"ended",
+		|snapshot| snapshot.playback.status == PlaybackStatus::Stopped,
+	);
 	assert_eq!(snapshot.queue.current_index, Some(1));
 	assert_eq!(snapshot.playback.position_ms, 0);
 
@@ -545,7 +619,11 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 	});
 	let snapshot = engine.wait_for("playback error", |snapshot| {
 		snapshot.playback.status == PlaybackStatus::Stopped
-		&& snapshot.notice.as_ref().is_some_and(|notice| notice.kind == NoticeKind::Error && notice.message.contains("remote read failed"))
+		&& snapshot.notice.as_ref().is_some_and(
+			|notice| notice.kind == NoticeKind::Error && notice.message.contains(
+				"remote read failed",
+			),
+		)
 	});
 	assert!(snapshot.notice.as_ref().unwrap().message.contains("b.wav"));
 }
@@ -556,6 +634,7 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 
 struct TestWebDav {
 	base_url: String,
+	music_url: String,
 	file_url: String,
 }
 
@@ -564,6 +643,7 @@ fn start_webdav_server(file_bytes: Vec<u8>) -> TestWebDav {
 	let address = listener.local_addr().unwrap();
 	let server = TestWebDav {
 		base_url: format!("http://{address}/dav/"),
+		music_url: format!("http://{address}/dav/Music/"),
 		file_url: format!("http://{address}/dav/Music/Track%20One.wav"),
 	};
 	let server_file = file_bytes;
@@ -606,13 +686,22 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 			headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
 		}
 	}
-	let content_length: usize = headers.get("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
+	let content_length: usize = (
+		headers
+		. get("content-length")
+		. and_then(|value| value.parse().ok())
+		. unwrap_or(0)
+	);
 	if content_length > 0 {
 		let mut body = vec![0_u8; content_length];
 		let _ = reader.read_exact(&mut body);
 	}
 	let path = target.split('?').next().unwrap_or(&target).to_string();
-	let authorized = headers.get("authorization").is_some_and(|value| value == "Basic dXNlcjpzZWNyZXQ=");
+	let authorized = (
+		headers
+		. get("authorization")
+		. is_some_and(|value| value == "Basic dXNlcjpzZWNyZXQ=")
+	);
 	if !authorized {
 		let body = b"unauthorized";
 		let response = format!(
@@ -629,7 +718,12 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 				"/dav/" => root_multistatus(),
 				"/dav/Music/" => music_multistatus(),
 				_ => {
-					send_response(&mut stream, "404 Not Found", &[("Content-Type", "text/plain")], b"not found");
+					send_response(
+						&mut stream,
+						"404 Not Found",
+						&[("Content-Type", "text/plain")],
+						b"not found",
+					);
 					return;
 				}
 			};
@@ -648,7 +742,11 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 			let _ = stream.write_all(response.as_bytes());
 		}
 		"GET" if path == "/dav/Music/Track%20One.wav" => {
-			let range = headers.get("range").and_then(|value| parse_range(value, file_bytes.len() as u64));
+			let range = (
+				headers
+				. get("range")
+				. and_then(|value| parse_range(value, file_bytes.len() as u64))
+			);
 			match range {
 				Some((start, end)) => {
 					let slice = &file_bytes[start as usize..=end as usize];
@@ -661,12 +759,22 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 					let _ = stream.write_all(slice);
 				}
 				None => {
-					send_response(&mut stream, "200 OK", &[("Content-Type", "audio/wav")], file_bytes);
+					send_response(
+						&mut stream,
+						"200 OK",
+						&[("Content-Type", "audio/wav")],
+						file_bytes,
+					);
 				}
 			}
 		}
 		_ => {
-			send_response(&mut stream, "404 Not Found", &[("Content-Type", "text/plain")], b"not found");
+			send_response(
+				&mut stream,
+				"404 Not Found",
+				&[("Content-Type", "text/plain")],
+				b"not found",
+			);
 		}
 	}
 }
@@ -683,7 +791,10 @@ fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 fn send_response(stream: &mut TcpStream, status: &str, headers: &[(&str, &str)], body: &[u8]) {
-	let mut response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+	let mut response = format!(
+		"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+		body.len(),
+	);
 	for (name, value) in headers {
 		response.push_str(&format!("{name}: {value}\r\n"));
 	}
@@ -710,7 +821,65 @@ fn music_multistatus() -> String {
   <d:response><d:href>/dav/Music/Track%20One.wav</d:href><d:propstat><d:prop><d:getcontenttype>audio/wav</d:getcontenttype><d:getcontentlength>40000</d:getcontentlength><d:displayname>Track One.wav</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
   <d:response><d:href>/dav/Music/cover.jpg</d:href><d:propstat><d:prop><d:getcontenttype>image/jpeg</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
 </d:multistatus>"#
-	.to_string()
+	. to_string()
+}
+
+#[test]
+fn webdav_folder_defaults_name_sanitizes_and_persists() {
+	let wav = wav_bytes(48_000, 480, 0.25);
+	let server = start_webdav_server(wav);
+	let temp = tempfile::tempdir().unwrap();
+	let data_dir = temp.path().join("data");
+	let cache_dir = temp.path().join("cache");
+	let engine = TestEngine::start_at(data_dir.clone(), cache_dir.clone());
+
+	engine.send(Command::SaveRemote {
+		id: None,
+		name: String::new(),
+		url: server.base_url.clone(),
+		folder: " /Music/ ".to_string(),
+		username: "user".to_string(),
+		password: "secret".to_string(),
+	});
+	let snapshot = engine.wait_for(
+		"folder remote saved",
+		|snapshot| snapshot.settings.remotes.len() == 1,
+	);
+	let remote = &snapshot.settings.remotes[0];
+	assert_eq!(remote.name, "Music");
+	assert_eq!(remote.folder, "Music");
+	assert_eq!(remote.root_url().unwrap(), server.music_url);
+	let settings_file = std::fs::read_to_string(engine.data_dir.join("settings.json")).unwrap();
+	assert!(settings_file.contains("\"folder\": \"Music\""));
+	assert!(settings_file.contains("\"url\": \"http://127.0.0.1"));
+
+	engine.send(Command::SaveRemote {
+		id: None,
+		name: "Bad folder".to_string(),
+		url: server.base_url.clone(),
+		folder: "Music/../Other".to_string(),
+		username: "user".to_string(),
+		password: "secret".to_string(),
+	});
+	let snapshot = engine.wait_for("invalid folder rejected", |snapshot| {
+		snapshot.notice.as_ref().is_some_and(
+			|notice| notice.kind == NoticeKind::Error && notice.message.contains("cannot contain"),
+		)
+	});
+	assert_eq!(snapshot.settings.remotes.len(), 1);
+	assert_eq!(snapshot.settings.remotes[0].folder, "Music");
+	engine.shutdown();
+	std::thread::sleep(Duration::from_millis(60));
+
+	let second = TestEngine::start_at(data_dir, cache_dir);
+	let snapshot = second.wait_for(
+		"folder remote reloaded",
+		|snapshot| snapshot.settings.remotes.len() == 1,
+	);
+	assert_eq!(snapshot.settings.remotes[0].name, "Music");
+	assert_eq!(snapshot.settings.remotes[0].folder, "Music");
+	assert_eq!(snapshot.settings.remotes[0].root_url().unwrap(), server.music_url);
+	second.shutdown();
 }
 
 #[test]
@@ -725,6 +894,7 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		id: None,
 		name: "Test Dav".to_string(),
 		url: server.base_url.clone(),
+		folder: " /Music/ ".to_string(),
 		username: "user".to_string(),
 		password: "secret".to_string(),
 	});
@@ -732,7 +902,12 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 	let remote_id = snapshot.settings.remotes[0].id.clone();
 	assert_eq!(snapshot.settings.remotes[0].name, "Test Dav");
 	assert_eq!(snapshot.settings.remotes[0].url, server.base_url);
-	assert_eq!(engine.secrets.get(&remote_secret_key(&remote_id)).unwrap().as_deref(), Some("secret"));
+	assert_eq!(snapshot.settings.remotes[0].folder, "Music");
+	assert_eq!(snapshot.settings.remotes[0].root_url().unwrap(), server.music_url);
+	assert_eq!(
+		engine.secrets.get(&remote_secret_key(&remote_id)).unwrap().as_deref(),
+		Some("secret"),
+	);
 	let settings_file = std::fs::read_to_string(engine.data_dir.join("settings.json")).unwrap();
 	assert!(!settings_file.contains("secret"), "passwords must not be written to settings.json");
 	assert!(!format!("{snapshot:?}").contains("secret"), "passwords must not appear in snapshots");
@@ -741,52 +916,81 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		id: None,
 		name: "Test Dav".to_string(),
 		url: server.base_url.clone(),
+		folder: "Music".to_string(),
 		username: "user".to_string(),
 		password: "secret".to_string(),
 	});
 	engine.wait_for("connection test ok", |snapshot| {
-		snapshot.notice.as_ref().is_some_and(|notice| notice.kind == NoticeKind::Success && notice.message.contains("Connected to"))
+		snapshot.notice.as_ref().is_some_and(
+			|notice| notice.kind == NoticeKind::Success && notice.message.contains("Connected to"),
+		)
 	});
 
 	engine.send(Command::TestRemote {
 		id: None,
 		name: "Test Dav".to_string(),
 		url: server.base_url.clone(),
+		folder: "Music".to_string(),
 		username: "user".to_string(),
 		password: "wrong".to_string(),
 	});
 	engine.wait_for("connection test rejected", |snapshot| {
-		snapshot.notice.as_ref().is_some_and(|notice| notice.kind == NoticeKind::Error && notice.message.contains("rejected"))
+		snapshot.notice.as_ref().is_some_and(
+			|notice| notice.kind == NoticeKind::Error && notice.message.contains("rejected"),
+		)
 	});
 
-	// Browsing: folders and audio files are visible; non-audio files are hidden.
+	engine.send(Command::TestRemote {
+		id: None,
+		name: "Test Dav".to_string(),
+		url: server.base_url.clone(),
+		folder: "No Such Folder".to_string(),
+		username: "user".to_string(),
+		password: "secret".to_string(),
+	});
+	engine.wait_for("missing folder rejected", |snapshot| {
+		snapshot.notice.as_ref().is_some_and(
+			|notice| notice.kind == NoticeKind::Error && notice.message.contains("not found"),
+		)
+	});
+
+	// Browsing starts at the configured folder: the parent server listing is never exposed.
 	engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
 		server_id: remote_id.clone(),
-		url: server.base_url.clone(),
+		url: server.music_url.clone(),
 		crumbs: Vec::new(),
 	}));
-	let snapshot = engine.wait_for("webdav root listing", |snapshot| {
-		!snapshot.explorer.loading && snapshot.explorer.error.is_none() && snapshot.explorer.entries.len() == 1
+	let snapshot = engine.wait_for("webdav scoped root listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.entries.len() == 1
 	});
-	assert_eq!(snapshot.explorer.entries[0].name, "Music");
+	assert_eq!(snapshot.explorer.title, "Test Dav");
+	assert_eq!(snapshot.explorer.entries[0].name, "Track One.wav");
 	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
 	assert_eq!(snapshot.explorer.breadcrumbs[0].name, "Test Dav");
-	let music_location = snapshot.explorer.entries[0].location.clone().unwrap();
-
-	engine.send(Command::OpenLocation(music_location));
-	let snapshot = engine.wait_for("webdav folder listing", |snapshot| {
-		snapshot.explorer.title == "Music" && !snapshot.explorer.loading && snapshot.explorer.entries.len() == 1
-	});
-	assert_eq!(snapshot.explorer.entries[0].name, "Track One.wav");
-	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
-	assert_eq!(snapshot.explorer.breadcrumbs[1].name, "Music");
-	let track = snapshot.explorer.entries[0].track.clone().unwrap();
-	assert_eq!(track.locator, TrackLocator::WebDav { server_id: remote_id.clone(), url: server.file_url.clone() });
+	assert!(!snapshot.explorer.can_go_back);
 	let root_crumb_url = snapshot.explorer.breadcrumbs[0].location.clone().unwrap();
+	match &root_crumb_url {
+		ExplorerLocation::WebDav { url, crumbs, .. } => {
+			assert_eq!(url, &server.music_url);
+			assert_eq!(crumbs.len(), 1);
+			assert_eq!(crumbs[0].url, server.music_url);
+		}
+		other => panic!("expected webdav root crumb, got {other:?}"),
+	}
+	let track = snapshot.explorer.entries[0].track.clone().unwrap();
+	assert_eq!(
+		track.locator,
+		TrackLocator::WebDav { server_id: remote_id.clone(), url: server.file_url.clone() },
+	);
 
 	// The remote track is streamed with credentials first, then downloaded into the disk cache.
 	engine.send(Command::PlayNow { track: track.clone() });
-	let snapshot = engine.wait_for("remote playing", |snapshot| snapshot.playback.status == PlaybackStatus::Playing);
+	let snapshot = engine.wait_for(
+		"remote playing",
+		|snapshot| snapshot.playback.status == PlaybackStatus::Playing,
+	);
 	let current_id = snapshot.queue.current().unwrap().id;
 	let plan = engine.audio.last_plan();
 	match &plan.current.source {
@@ -804,7 +1008,7 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		. unwrap()
 		. flatten()
 		. map(|entry| entry.path())
-		.collect()
+		. collect()
 	);
 	assert_eq!(cache_files.len(), 1);
 	assert_eq!(std::fs::metadata(&cache_files[0]).unwrap().len(), wav.len() as u64);
@@ -812,9 +1016,16 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 	// Playing the same item again resolves to the cached local copy.
 	let previous_session = plan.session;
 	engine.send(Command::PlayQueueItem { queue_id: current_id });
-	engine.wait_until("cached replay plan", || engine.audio.last_plan().session != previous_session);
+	engine.wait_until(
+		"cached replay plan",
+		|| engine.audio.last_plan().session != previous_session,
+	);
 	let plan = engine.audio.last_plan();
-	assert!(matches!(plan.current.source, StreamSource::Local { .. }), "expected cached source, got {:?}", plan.current.source);
+	assert!(
+		matches!(plan.current.source, StreamSource::Local { .. }),
+		"expected cached source, got {:?}",
+		plan.current.source,
+	);
 
 	// Range streaming decodes the WAV directly over HTTP.
 	let input = MediaInput::Http {
@@ -840,14 +1051,24 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		username: Some("user".to_string()),
 		password: Some("wrong".to_string()),
 	};
-	let error = TrackDecoder::open(&bad_input, "Track One.wav", 0).err().expect("wrong password must fail");
+	let error = (
+		TrackDecoder::open(&bad_input, "Track One.wav", 0)
+		. err()
+		. expect("wrong password must fail")
+	);
 	assert!(error.contains("credentials"), "unexpected error: {error}");
 
-	// Navigating back to the root via the breadcrumb works and uses cached crumbs.
+	// Reopening the root breadcrumb keeps the same scoped root and never reveals the server parent.
 	if let ExplorerLocation::WebDav { server_id, url, crumbs } = root_crumb_url {
 		engine.send(Command::OpenLocation(ExplorerLocation::WebDav { server_id, url, crumbs }));
-		let snapshot = engine.wait_for("breadcrumb navigation", |snapshot| snapshot.explorer.breadcrumbs.len() == 1 && !snapshot.explorer.loading);
+		let snapshot = engine.wait_for("scoped root reopened", |snapshot| {
+			!snapshot.explorer.loading
+			&& snapshot.explorer.error.is_none()
+			&& snapshot.explorer.entries.len() == 1
+		});
 		assert_eq!(snapshot.explorer.title, "Test Dav");
+		assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+		assert_eq!(snapshot.explorer.entries[0].name, "Track One.wav");
 	} else {
 		panic!("expected webdav breadcrumb location");
 	}
@@ -861,18 +1082,19 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		id: None,
 		name: "Bad Auth".to_string(),
 		url: server.base_url.clone(),
+		folder: "Music".to_string(),
 		username: "user".to_string(),
 		password: "wrong".to_string(),
 	});
-	let snapshot = engine.wait_for("bad remote saved", |snapshot| snapshot.settings.remotes.len() == 1);
+	let snapshot = engine.wait_for(
+		"bad remote saved",
+		|snapshot| snapshot.settings.remotes.len() == 1,
+	);
 	let bad_id = snapshot.settings.remotes[0].id.clone();
 	engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
 		server_id: bad_id,
-		url: server.base_url.clone(),
-		crumbs: vec![Crumb {
-			name: "Bad Auth".to_string(),
-			url: server.base_url.clone(),
-		}],
+		url: server.music_url.clone(),
+		crumbs: Vec::new(),
 	}));
 	let snapshot = engine.wait_for("webdav auth error", |snapshot| {
 		!snapshot.explorer.loading && snapshot.explorer.error.is_some()

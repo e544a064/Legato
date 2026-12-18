@@ -39,7 +39,17 @@ pub struct RemoteConfig {
 	pub id: String,
 	pub name: String,
 	pub url: String,
+	/// Optional folder inside the WebDAV server; empty means the URL as-is.
+	#[serde(default)]
+	pub folder: String,
 	pub username: String,
+}
+
+impl RemoteConfig {
+	/// Full URL of the configured source root, including `folder` when set.
+	pub fn root_url(&self) -> Result<String, String> {
+		crate::webdav::resolve_remote_root(&self.url, &self.folder)
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,12 +130,10 @@ impl Track {
 
 	/// Title shown for the track, preferring an embedded title tag.
 	pub fn display_title(&self) -> &str {
-		(
-			self.title
-			. as_deref()
-			. filter(|value| !value.trim().is_empty())
-			. unwrap_or(&self.name)
-		)
+		self.title
+		. as_deref()
+		. filter(|value| !value.trim().is_empty())
+		. unwrap_or(&self.name)
 	}
 
 	/// Secondary line: artist when tagged, otherwise a short source description.
@@ -174,10 +182,8 @@ pub struct QueueSnapshot {
 
 impl QueueSnapshot {
 	pub fn current(&self) -> Option<&QueueEntry> {
-		(
-			self.current_index
-			. and_then(|index| self.items.get(index))
-		)
+		self.current_index
+		. and_then(|index| self.items.get(index))
 	}
 
 	pub fn next(&self) -> Option<&QueueEntry> {
@@ -391,9 +397,23 @@ pub enum Command {
 	CycleRepeat,
 	AddLocalRoot { path: String },
 	RemoveLocalRoot { id: String },
-	SaveRemote { id: Option<String>, name: String, url: String, username: String, password: String },
+	SaveRemote {
+		id: Option<String>,
+		name: String,
+		url: String,
+		folder: String,
+		username: String,
+		password: String,
+	},
 	RemoveRemote { id: String },
-	TestRemote { id: Option<String>, name: String, url: String, username: String, password: String },
+	TestRemote {
+		id: Option<String>,
+		name: String,
+		url: String,
+		folder: String,
+		username: String,
+		password: String,
+	},
 	SetOutputDevice { name: String },
 	SetCacheLimit { limit_mb: u64 },
 	SetCacheDir { path: Option<String> },

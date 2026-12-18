@@ -36,7 +36,8 @@ impl CacheManager {
 	}
 
 	pub fn ensure_dir(&self) -> Result<(), String> {
-		std::fs::create_dir_all(&self.dir).map_err(|error| format!("could not create the cache folder {}: {error}", self.dir.display()))
+		std::fs::create_dir_all(&self.dir)
+		. map_err(|error| format!("could not create the cache folder {}: {error}", self.dir.display()))
 	}
 
 	pub fn path_for(&self, server_id: &str, url: &str, name: &str) -> PathBuf {
@@ -97,7 +98,10 @@ impl CacheManager {
 	/// Removes least recently modified cached files until the cache fits its
 	/// limit. `keep` (the file currently being played) is never removed.
 	pub fn prune(&self, keep: Option<&Path>) -> Result<(), String> {
-		let entries = std::fs::read_dir(&self.dir).map_err(|error| format!("could not read the cache folder: {error}"))?;
+		let entries = (
+			std::fs::read_dir(&self.dir)
+			. map_err(|error| format!("could not read the cache folder: {error}"))?
+		);
 		let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
 		for entry in entries.flatten() {
 			let Ok(metadata) = entry.metadata() else {
@@ -144,7 +148,12 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 	hash
 }
 
-pub async fn download_to_cache(remote: &RemoteConfig, password: &str, track: &Track, destination: &Path) -> Result<(), String> {
+pub async fn download_to_cache(
+	remote: &RemoteConfig,
+	password: &str,
+	track: &Track,
+	destination: &Path,
+) -> Result<(), String> {
 	let TrackLocator::WebDav { url, .. } = &track.locator else {
 		return Err("only WebDAV tracks can be cached".to_string());
 	};
@@ -165,15 +174,19 @@ pub async fn download_to_cache(remote: &RemoteConfig, password: &str, track: &Tr
 		return Err(format!("cache download failed with HTTP {}", response.status().as_u16()));
 	}
 	if let Some(parent) = destination.parent() {
-		tokio::fs::create_dir_all(parent).await.map_err(|error| format!("could not create the cache folder: {error}"))?;
+		tokio::fs::create_dir_all(parent)
+		. await
+		. map_err(|error| format!("could not create the cache folder: {error}"))?;
 	}
 	let extension = (
 		destination
 		. extension()
 		. and_then(|value| value.to_str())
-		.unwrap_or("part")
+		. unwrap_or("part")
 	);
-	let temp_path = destination.with_extension(format!("{extension}.part-{}", uuid::Uuid::new_v4()));
+	let temp_path = destination.with_extension(
+		format!("{extension}.part-{}", uuid::Uuid::new_v4()),
+	);
 	let mut file = (
 		tokio::fs::File::create(&temp_path)
 		. await
@@ -183,14 +196,19 @@ pub async fn download_to_cache(remote: &RemoteConfig, password: &str, track: &Tr
 	let result: Result<(), String> = async {
 		while let Some(chunk) = stream.next().await {
 			let chunk = chunk.map_err(|error| format!("cache download failed: {error}"))?;
-			file.write_all(&chunk).await.map_err(|error| format!("could not write the cache file: {error}"))?;
+			file
+			. write_all(&chunk)
+			. await
+			. map_err(|error| format!("could not write the cache file: {error}"))?;
 		}
 		file.flush().await.map_err(|error| format!("could not write the cache file: {error}"))?;
 		drop(file);
 		if tokio::fs::try_exists(destination).await.unwrap_or(false) {
 			let _ = tokio::fs::remove_file(destination).await;
 		}
-		tokio::fs::rename(&temp_path, destination).await.map_err(|error| format!("could not finalize the cache file: {error}"))?;
+		tokio::fs::rename(&temp_path, destination)
+		. await
+		. map_err(|error| format!("could not finalize the cache file: {error}"))?;
 		Ok(())
 	}
 	. await;

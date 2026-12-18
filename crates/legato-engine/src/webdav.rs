@@ -43,7 +43,10 @@ pub fn normalize_remote_url(input: &str) -> Result<String, String> {
 		return Err("Enter the WebDAV address.".to_string());
 	}
 	let candidate = if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
-	let mut url = Url::parse(&candidate).map_err(|_| "That address is not a valid URL.".to_string())?;
+	let mut url = (
+		Url::parse(&candidate)
+		. map_err(|_| "That address is not a valid URL.".to_string())?
+	);
 	if !matches!(url.scheme(), "http" | "https") {
 		return Err("WebDAV addresses must use http:// or https://.".to_string());
 	}
@@ -51,10 +54,65 @@ pub fn normalize_remote_url(input: &str) -> Result<String, String> {
 		return Err("The address needs a host name.".to_string());
 	}
 	if !url.path().ends_with('/') {
-		let path = format!("{}/", url.path());
-		url.set_path(&path);
+		let mut segments = url.path_segments_mut().map_err(
+			|_| "That address cannot be used as a WebDAV base URL.".to_string(),
+		)?;
+		segments.push("");
 	}
 	Ok(url.to_string())
+}
+
+/// Normalizes an optional folder inside a WebDAV server. Accepts `/` or `\`
+/// separators, drops empty segments and surrounding slashes, and rejects `.`
+/// or `..` segments. An empty result means the server URL is the root.
+pub fn normalize_remote_folder(input: &str) -> Result<String, String> {
+	let trimmed = input.trim();
+	if trimmed.is_empty() {
+		return Ok(String::new());
+	}
+	let mut parts = Vec::new();
+	let normalized = trimmed.replace('\\', "/");
+	for raw in normalized.split('/') {
+		let part = raw.trim();
+		if part.is_empty() {
+			continue;
+		}
+		if part == "." || part == ".." {
+			return Err("Folder paths cannot contain “.” or “..” segments.".to_string());
+		}
+		if part.chars().any(|character| character.is_control()) {
+			return Err("The folder path contains invalid control characters.".to_string());
+		}
+		parts.push(part);
+	}
+	Ok(parts.join("/"))
+}
+
+/// Builds the effective WebDAV source root from a server URL and an optional
+/// folder inside it. The result always ends with `/`.
+pub fn resolve_remote_root(url: &str, folder: &str) -> Result<String, String> {
+	let normalized_url = normalize_remote_url(url)?;
+	let normalized_folder = normalize_remote_folder(folder)?;
+	if normalized_folder.is_empty() {
+		return Ok(normalized_url);
+	}
+	let mut parsed = (
+		Url::parse(&normalized_url)
+		. map_err(|_| "That address is not a valid URL.".to_string())?
+	);
+	{
+		let mut segments = (
+			parsed
+			. path_segments_mut()
+			. map_err(|_| "That WebDAV address cannot contain a folder.".to_string())?
+		);
+		segments.pop_if_empty();
+		for part in normalized_folder.split('/') {
+			segments.push(part);
+		}
+		segments.push("");
+	}
+	Ok(parsed.to_string())
 }
 
 fn async_client() -> Result<reqwest::Client, String> {
@@ -83,7 +141,12 @@ fn status_error(status: StatusCode) -> String {
 	}
 }
 
-async fn propfind(url: &str, username: &str, password: &str, depth: &str) -> Result<String, String> {
+async fn propfind(
+	url: &str,
+	username: &str,
+	password: &str,
+	depth: &str,
+) -> Result<String, String> {
 	let client = async_client()?;
 	let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|error| error.to_string())?;
 	let mut request = (
@@ -107,20 +170,49 @@ async fn propfind(url: &str, username: &str, password: &str, depth: &str) -> Res
 	})?;
 	let status = response.status();
 	if status == StatusCode::MULTI_STATUS || status.is_success() {
-		return response.text().await.map_err(|error| format!("Could not read the server response: {error}"));
+		return response.text().await.map_err(
+			|error| format!("Could not read the server response: {error}"),
+		);
 	}
 	Err(status_error(status))
 }
 
-pub async fn test_connection(url: &str, username: &str, password: &str) -> Result<(), String> {
-	let normalized = normalize_remote_url(url)?;
-	propfind(&normalized, username, password, "0").await.map(|_| ())
+pub async fn test_connection(
+	url: &str,
+	folder: &str,
+	username: &str,
+	password: &str,
+) -> Result<(), String> {
+	let root_url = resolve_remote_root(url, folder)?;
+	let xml = propfind(&root_url, username, password, "0").await.map_err(|error| {
+		if error.contains("HTTP 404") {
+			"The WebDAV URL or folder was not found (HTTP 404). Check the URL and folder path.".to_string()
+		} else {
+			error
+		}
+	})?;
+	let responses = (
+		parse_multistatus(&xml)
+		. map_err(|error| format!("The server sent an invalid WebDAV response: {error}"))?
+	);
+	if responses.iter().any(|response| response.props.collection) {
+		Ok(())
+	} else {
+		Err("The folder path does not point to a folder on the server.".to_string())
+	}
 }
 
-pub async fn list_remote(url: &str, username: &str, password: &str) -> Result<Vec<WebDavEntry>, String> {
+pub async fn list_remote(
+	url: &str,
+	username: &str,
+	password: &str,
+) -> Result<Vec<WebDavEntry>, String> {
 	let normalized = normalize_remote_url(url)?;
 	let xml = propfind(&normalized, username, password, "1").await?;
-	let responses = parse_multistatus(&xml).map_err(|error| format!("The server sent an invalid WebDAV response: {error}"))?;
+	let responses = (
+		parse_multistatus(&xml)
+		. map_err(|error| format!("The server sent an invalid WebDAV response: {error}"))?
+	);
 	let base = Url::parse(&normalized).map_err(|_| "That address is not a valid URL.".to_string())?;
 	let base_path = normalized_path(&base);
 	let mut entries = Vec::new();
@@ -172,7 +264,12 @@ fn normalized_path(url: &Url) -> String {
 }
 
 fn name_from_url(url: &Url) -> String {
-	let segment = url.path_segments().and_then(|segments| segments.filter(|part| !part.is_empty()).next_back()).unwrap_or("");
+	let segment = (
+		url
+		. path_segments()
+		. and_then(|segments| segments.filter(|part| !part.is_empty()).next_back())
+		. unwrap_or("")
+	);
 	percent_decode(segment)
 }
 
@@ -209,7 +306,10 @@ fn parse_multistatus(xml: &str) -> Result<Vec<DavResponse>, String> {
 			Err(error) => return Err(error.to_string()),
 			Ok(Event::Eof) => break,
 			Ok(Event::Start(element)) => {
-				let local = String::from_utf8_lossy(element.name().local_name().as_ref()).to_ascii_lowercase();
+				let local = (
+					String::from_utf8_lossy(element.name().local_name().as_ref())
+					. to_ascii_lowercase()
+				);
 				match local.as_str() {
 					"response" => {
 						current = Some(DavResponse::default());
@@ -231,7 +331,10 @@ fn parse_multistatus(xml: &str) -> Result<Vec<DavResponse>, String> {
 				}
 			}
 			Ok(Event::Empty(element)) => {
-				let local = String::from_utf8_lossy(element.name().local_name().as_ref()).to_ascii_lowercase();
+				let local = (
+					String::from_utf8_lossy(element.name().local_name().as_ref())
+					. to_ascii_lowercase()
+				);
 				if local == "collection" {
 					if let Some((_, props)) = propstat.as_mut() {
 						props.collection = true;
@@ -249,7 +352,10 @@ fn parse_multistatus(xml: &str) -> Result<Vec<DavResponse>, String> {
 				}
 			}
 			Ok(Event::End(element)) => {
-				let local = String::from_utf8_lossy(element.name().local_name().as_ref()).to_ascii_lowercase();
+				let local = (
+					String::from_utf8_lossy(element.name().local_name().as_ref())
+					. to_ascii_lowercase()
+				);
 				match local.as_str() {
 					"href" => {
 						if let Some(response) = current.as_mut() {
@@ -272,8 +378,16 @@ fn parse_multistatus(xml: &str) -> Result<Vec<DavResponse>, String> {
 						}
 					}
 					"propstat" => {
-						if let (Some((status, props)), Some(response)) = (propstat.take(), current.as_mut()) {
-							let ok = status.as_deref().map(|value| value.contains(" 2")).unwrap_or(true);
+						if let (Some((status, props)), Some(response)) = (
+							propstat.take(),
+							current.as_mut(),
+						) {
+							let ok = (
+								status
+								. as_deref()
+								. map(|value| value.contains(" 2"))
+								. unwrap_or(true)
+							);
 							if ok {
 								if response.props.displayname.is_none() {
 									response.props.displayname = props.displayname;
@@ -336,8 +450,14 @@ mod tests {
 
 	#[test]
 	fn normalizes_remote_addresses() {
-		assert_eq!(normalize_remote_url("app.koofr.net/dav/Koofr").unwrap(), "https://app.koofr.net/dav/Koofr/");
-		assert_eq!(normalize_remote_url("https://app.koofr.net/dav/Koofr/").unwrap(), "https://app.koofr.net/dav/Koofr/");
+		assert_eq!(
+			normalize_remote_url("app.koofr.net/dav/Koofr").unwrap(),
+			"https://app.koofr.net/dav/Koofr/",
+		);
+		assert_eq!(
+			normalize_remote_url("https://app.koofr.net/dav/Koofr/").unwrap(),
+			"https://app.koofr.net/dav/Koofr/",
+		);
 		assert!(normalize_remote_url("ftp://example.com").is_err());
 		assert!(normalize_remote_url("").is_err());
 	}
@@ -347,5 +467,56 @@ mod tests {
 		assert_eq!(percent_decode("Music%20Library"), "Music Library");
 		assert_eq!(percent_decode("caf%C3%A9"), "café");
 		assert_eq!(percent_decode("plain"), "plain");
+	}
+
+	#[test]
+	fn normalizes_remote_folders() {
+		assert_eq!(normalize_remote_folder("").unwrap(), "");
+		assert_eq!(normalize_remote_folder("   ").unwrap(), "");
+		assert_eq!(normalize_remote_folder("Music").unwrap(), "Music");
+		assert_eq!(normalize_remote_folder(" /Music/Legato/ ").unwrap(), "Music/Legato");
+		assert_eq!(normalize_remote_folder(r"\Music\Legato\ ").unwrap(), "Music/Legato");
+		assert_eq!(normalize_remote_folder("Music // Legato").unwrap(), "Music/Legato");
+		assert_eq!(normalize_remote_folder("My Music/café").unwrap(), "My Music/café");
+		assert!(normalize_remote_folder("..").is_err());
+		assert!(normalize_remote_folder("Music/../Other").is_err());
+		assert!(normalize_remote_folder("./Music").is_err());
+		assert!(normalize_remote_folder("Music/\u{7}bad").is_err());
+	}
+
+	#[test]
+	fn resolves_remote_roots_under_the_server_url() {
+		let base = "https://app.koofr.net/dav/Koofr";
+		assert_eq!(resolve_remote_root(base, "").unwrap(), "https://app.koofr.net/dav/Koofr/");
+		assert_eq!(
+			resolve_remote_root(base, "Music").unwrap(),
+			"https://app.koofr.net/dav/Koofr/Music/",
+		);
+		assert_eq!(
+			resolve_remote_root(base, " /Music/Legato/ ").unwrap(),
+			"https://app.koofr.net/dav/Koofr/Music/Legato/",
+		);
+		assert_eq!(
+			resolve_remote_root(base, "My Music/café").unwrap(),
+			"https://app.koofr.net/dav/Koofr/My%20Music/caf%C3%A9/"
+		);
+		assert_eq!(
+			resolve_remote_root("https://example.test/My%20Music", "Jazz").unwrap(),
+			"https://example.test/My%20Music/Jazz/"
+		);
+		assert!(resolve_remote_root("ftp://example.test/dav", "Music").is_err());
+		assert!(resolve_remote_root(base, "../Music").is_err());
+	}
+
+	#[test]
+	fn legacy_remote_settings_without_a_folder_still_load() {
+		let config: crate::model::RemoteConfig = (
+			serde_json::from_str(
+				r#"{"id":"r1","name":"Old","url":"https://example.test/dav/","username":"u"}"#,
+			)
+			. unwrap()
+		);
+		assert_eq!(config.folder, "");
+		assert_eq!(config.root_url().unwrap(), "https://example.test/dav/");
 	}
 }

@@ -69,7 +69,12 @@ pub(crate) enum SettingsTab {
 }
 
 impl SettingsTab {
-	pub(crate) const ALL: [SettingsTab; 4] = [Self::Folders, Self::Connections, Self::Audio, Self::Storage];
+	pub(crate) const ALL: [SettingsTab; 4] = [
+		Self::Folders,
+		Self::Connections,
+		Self::Audio,
+		Self::Storage,
+	];
 
 	pub(crate) fn label(self) -> &'static str {
 		match self {
@@ -86,6 +91,7 @@ pub(crate) enum Field {
 	AddFolder,
 	RemoteName,
 	RemoteUrl,
+	RemoteFolder,
 	RemoteUsername,
 	RemotePassword,
 	CacheDir,
@@ -96,6 +102,7 @@ pub(crate) struct RemoteForm {
 	pub id: Option<String>,
 	pub name: String,
 	pub url: String,
+	pub folder: String,
 	pub username: String,
 	pub password: String,
 }
@@ -106,6 +113,7 @@ impl RemoteForm {
 			id: None,
 			name: String::new(),
 			url: String::new(),
+			folder: String::new(),
 			username: String::new(),
 			password: String::new(),
 		}
@@ -370,7 +378,16 @@ impl Ui {
 	}
 
 	pub fn cursor(&self) -> CursorKind {
-		if matches!(self.active, Some(ActiveInteraction::Seek { .. } | ActiveInteraction::Volume { .. } | ActiveInteraction::QueueDrag { .. })) {
+		if (
+			matches!(
+				self.active,
+				Some(
+					ActiveInteraction::Seek { .. }
+					| ActiveInteraction::Volume { .. }
+					| ActiveInteraction::QueueDrag { .. }
+				)
+			)
+		) {
 			return CursorKind::Grabbing;
 		}
 		if !self.pointer_inside {
@@ -379,11 +396,13 @@ impl Ui {
 		self
 		. topmost_hotspot(self.pointer.0, self.pointer.1)
 		. map(|hotspot| hotspot.cursor)
-		.unwrap_or(CursorKind::Default)
+		. unwrap_or(CursorKind::Default)
 	}
 
 	pub fn needs_continuous_redraw(&self) -> bool {
-		self.snapshot.playback.status == PlaybackStatus::Playing || self.focused.is_some() || self.active.is_some()
+		self.snapshot.playback.status == PlaybackStatus::Playing
+		|| self.focused.is_some()
+		|| self.active.is_some()
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
@@ -440,7 +459,11 @@ impl Ui {
 	}
 
 	fn update_hover(&mut self) {
-		self.hovered_id = self.topmost_hotspot(self.pointer.0, self.pointer.1).map(|hotspot| hotspot.id);
+		self.hovered_id = (
+			self
+			. topmost_hotspot(self.pointer.0, self.pointer.1)
+			. map(|hotspot| hotspot.id)
+		);
 	}
 
 	fn click_target(action: &Action) -> Option<ClickTarget> {
@@ -513,9 +536,12 @@ impl Ui {
 			let is_double = (
 				self
 				. last_click
-				.as_ref()
-				.is_some_and(|(time, position, previous)| {
-					Some(*previous) == target && now.duration_since(*time) <= DOUBLE_CLICK_TIME && (position.0 - x).abs() < 6.0 && (position.1 - y).abs() < 6.0
+				. as_ref()
+				. is_some_and(|(time, position, previous)| {
+					Some(*previous) == target
+					&& now.duration_since(*time) <= DOUBLE_CLICK_TIME
+					&& (position.0 - x).abs() < 6.0
+					&& (position.1 - y).abs() < 6.0
 				})
 			);
 			if is_double {
@@ -547,7 +573,11 @@ impl Ui {
 				self.engine.send(Command::SetVolume { volume: value });
 			}
 			Some(ActiveInteraction::QueueDrag { queue_id, start_y, target_index }) => {
-				let target = if (y - start_y).abs() > 3.0 { self.queue_drop_index(y) } else { target_index };
+				let target = if (y - start_y).abs() > 3.0 {
+					self.queue_drop_index(y)
+				} else {
+					target_index
+				};
 				self.active = Some(ActiveInteraction::QueueDrag {
 					queue_id,
 					start_y,
@@ -564,7 +594,10 @@ impl Ui {
 		}
 		match self.active.take() {
 			Some(ActiveInteraction::Seek { preview_ms }) => {
-				if self.snapshot.queue.current().is_some() && self.snapshot.playback.duration_ms > 0 {
+				if (
+					self.snapshot.queue.current().is_some()
+					&& self.snapshot.playback.duration_ms > 0
+				) {
 					self.engine.send(Command::Seek { position_ms: preview_ms });
 				}
 			}
@@ -578,11 +611,13 @@ impl Ui {
 						. snapshot
 						. queue
 						. items
-						.iter()
-						.position(|entry| entry.id == queue_id)
+						. iter()
+						. position(|entry| entry.id == queue_id)
 					);
 					if current_index.is_some_and(|index| index != target_index) {
-						self.engine.send(Command::MoveQueueItem { queue_id, to_index: target_index });
+						self.engine.send(
+							Command::MoveQueueItem { queue_id, to_index: target_index },
+						);
 					}
 				}
 			}
@@ -628,7 +663,9 @@ impl Ui {
 			self.context_menu = None;
 			return;
 		};
-		let Some(track) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
+		let Some(
+			track,
+		) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
 			self.context_menu = None;
 			return;
 		};
@@ -642,9 +679,9 @@ impl Ui {
 			self
 			. scroll_areas
 			. iter()
-			.rev()
-			.find(|area| area.rect.contains(x, y))
-			.cloned()
+			. rev()
+			. find(|area| area.rect.contains(x, y))
+			. cloned()
 		) else {
 			return;
 		};
@@ -671,6 +708,7 @@ impl Ui {
 			Field::CacheDir => Some(&mut self.cache_dir_input),
 			Field::RemoteName => self.remote_form.as_mut().map(|form| &mut form.name),
 			Field::RemoteUrl => self.remote_form.as_mut().map(|form| &mut form.url),
+			Field::RemoteFolder => self.remote_form.as_mut().map(|form| &mut form.folder),
 			Field::RemoteUsername => self.remote_form.as_mut().map(|form| &mut form.username),
 			Field::RemotePassword => self.remote_form.as_mut().map(|form| &mut form.password),
 		}
@@ -686,7 +724,7 @@ impl Ui {
 		}
 		if let Some(value) = self.focused_value_mut(field) {
 			value.push_str(&filtered);
-			if field == Field::RemoteUrl {
+			if matches!(field, Field::RemoteUrl | Field::RemoteFolder) {
 				self.remote_form_error = None;
 			}
 			self.last_caret_toggle = Instant::now();
@@ -705,7 +743,13 @@ impl Ui {
 			SettingsTab::Folders => vec![Field::AddFolder],
 			SettingsTab::Connections => {
 				if self.remote_form.is_some() {
-					vec![Field::RemoteName, Field::RemoteUrl, Field::RemoteUsername, Field::RemotePassword]
+					vec![
+						Field::RemoteName,
+						Field::RemoteUrl,
+						Field::RemoteFolder,
+						Field::RemoteUsername,
+						Field::RemotePassword,
+					]
 				} else {
 					Vec::new()
 				}
@@ -749,7 +793,7 @@ impl Ui {
 					if let Some(value) = self.focused_value_mut(field) {
 						value.pop();
 					}
-					if field == Field::RemoteUrl {
+					if matches!(field, Field::RemoteUrl | Field::RemoteFolder) {
 						self.remote_form_error = None;
 					}
 					self.last_caret_toggle = Instant::now();
@@ -837,7 +881,11 @@ impl Ui {
 			Field::AddFolder => {
 				self.perform_action(Action::AddFolderSubmit);
 			}
-			Field::RemoteName | Field::RemoteUrl | Field::RemoteUsername | Field::RemotePassword => {
+			Field::RemoteName
+			| Field::RemoteUrl
+			| Field::RemoteFolder
+			| Field::RemoteUsername
+			| Field::RemotePassword => {
 				self.perform_action(Action::RemoteSaveForm);
 			}
 			Field::CacheDir => {
@@ -881,7 +929,9 @@ impl Ui {
 	}
 
 	fn track_action(&self, index: usize, action: TrackMenuAction) {
-		let Some(track) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
+		let Some(
+			track,
+		) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
 			return;
 		};
 		match action {
@@ -891,20 +941,34 @@ impl Ui {
 		}
 	}
 
-	fn submit_remote_form(&mut self) {
-		let Some(form) = self.remote_form.clone() else {
-			return;
-		};
+	fn validate_remote_form(&mut self) -> Option<RemoteForm> {
+		let form = self.remote_form.clone()?;
 		if form.url.trim().is_empty() {
 			self.remote_form_error = Some("Enter the WebDAV address first.".to_string());
 			self.focused = Some(Field::RemoteUrl);
-			return;
+			return None;
+		}
+		let normalized_folder = form.folder.replace('\\', "/");
+		if normalized_folder.split('/').any(|part| matches!(part.trim(), "." | "..")) {
+			self.remote_form_error = Some(
+				"Folder paths cannot contain “.” or “..” segments.".to_string(),
+			);
+			self.focused = Some(Field::RemoteFolder);
+			return None;
 		}
 		self.remote_form_error = None;
+		Some(form)
+	}
+
+	fn submit_remote_form(&mut self) {
+		let Some(form) = self.validate_remote_form() else {
+			return;
+		};
 		self.engine.send(Command::SaveRemote {
 			id: form.id,
 			name: form.name,
 			url: form.url,
+			folder: form.folder,
 			username: form.username,
 			password: form.password,
 		});
@@ -913,32 +977,30 @@ impl Ui {
 	}
 
 	fn test_remote_form(&mut self) {
-		let Some(form) = self.remote_form.clone() else {
+		let Some(form) = self.validate_remote_form() else {
 			return;
 		};
-		if form.url.trim().is_empty() {
-			self.remote_form_error = Some("Enter the WebDAV address first.".to_string());
-			self.focused = Some(Field::RemoteUrl);
-			return;
-		}
-		self.remote_form_error = None;
 		self.engine.send(Command::TestRemote {
 			id: form.id,
 			name: form.name,
 			url: form.url,
+			folder: form.folder,
 			username: form.username,
 			password: form.password,
 		});
 	}
 
 	fn edit_remote(&mut self, id: &str) {
-		let Some(remote) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == id) else {
+		let Some(
+			remote,
+		) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == id) else {
 			return;
 		};
 		self.remote_form = Some(RemoteForm {
 			id: Some(remote.id.clone()),
 			name: remote.name.clone(),
 			url: remote.url.clone(),
+			folder: remote.folder.clone(),
 			username: remote.username.clone(),
 			password: String::new(),
 		});
@@ -960,17 +1022,26 @@ impl Ui {
 				}));
 			}
 			Action::OpenRemote { server_id } => {
-				let Some(remote) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == server_id).cloned() else {
+				let Some(remote) = (
+					self
+					. snapshot
+					. settings
+					. remotes
+					. iter()
+					. find(|remote| remote.id == server_id)
+					. cloned()
+				) else {
 					return;
 				};
 				self.show_explorer();
 				self.explorer_selected = None;
 				self.explorer_scroll = 0.0;
+				let root_url = remote.root_url().unwrap_or_else(|_| remote.url.clone());
 				self.engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
-					url: remote.url.clone(),
+					url: root_url.clone(),
 					crumbs: vec![legato_engine::model::Crumb {
 						name: remote.name.clone(),
-						url: remote.url.clone(),
+						url: root_url,
 					}],
 					server_id,
 				}));
@@ -1023,7 +1094,14 @@ impl Ui {
 			Action::TrackPlayNext(index) => self.track_action(index, TrackMenuAction::PlayNext),
 			Action::TrackAddToQueue(index) => self.track_action(index, TrackMenuAction::AddToQueue),
 			Action::TrackMenu(index) => {
-				if let Some(track) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) {
+				if let Some(track) = (
+					self
+					. snapshot
+					. explorer
+					. entries
+					. get(index)
+					. and_then(|entry| entry.track.clone())
+				) {
 					self.explorer_selected = Some(index);
 					self.context_menu = Some(ContextMenu {
 						x: self.pointer.0,
@@ -1119,18 +1197,32 @@ impl Ui {
 			}
 			Action::EditRemote(id) => self.edit_remote(&id),
 			Action::RemoveRemote(id) => {
-				if self.remote_form.as_ref().and_then(|form| form.id.as_deref()) == Some(id.as_str()) {
+				if (
+					self
+					. remote_form
+					. as_ref()
+					. and_then(|form| form.id.as_deref())
+					== Some(id.as_str())
+				) {
 					self.remote_form = None;
 					self.focused = None;
 				}
 				self.engine.send(Command::RemoveRemote { id });
 			}
 			Action::TestSavedRemote(id) => {
-				if let Some(remote) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == id) {
+				if let Some(remote) = (
+					self
+					. snapshot
+					. settings
+					. remotes
+					. iter()
+					. find(|remote| remote.id == id)
+				) {
 					self.engine.send(Command::TestRemote {
 						id: Some(remote.id.clone()),
 						name: remote.name.clone(),
 						url: remote.url.clone(),
+						folder: remote.folder.clone(),
 						username: remote.username.clone(),
 						password: String::new(),
 					});
@@ -1204,7 +1296,10 @@ mod tests {
 	fn pasted_text_drops_line_breaks_and_control_characters() {
 		assert_eq!(sanitize_single_line_text("C:\\Music\r\n"), "C:\\Music");
 		assert_eq!(sanitize_single_line_text("  /home/me/music\n"), "  /home/me/music");
-		assert_eq!(sanitize_single_line_text("https://example.test/dav/\r\n"), "https://example.test/dav/");
+		assert_eq!(
+			sanitize_single_line_text("https://example.test/dav/\r\n"),
+			"https://example.test/dav/",
+		);
 		assert_eq!(sanitize_single_line_text("line one\nline two\t"), "line oneline two");
 		assert_eq!(sanitize_single_line_text("\r\n\t"), "");
 	}

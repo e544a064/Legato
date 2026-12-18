@@ -16,7 +16,12 @@ impl Ui {
 			return;
 		}
 		let items = &snapshot.queue.items;
-		self.painter.text_in(Rect::new(area.x + 24.0, area.y + 22.0, 200.0, 36.0), "Queue", style(25.0, w700(), theme::TEXT), Align::Left);
+		self.painter.text_in(
+			Rect::new(area.x + 24.0, area.y + 22.0, 200.0, 36.0),
+			"Queue",
+			style(25.0, w700(), theme::TEXT),
+			Align::Left,
+		);
 		let count = items.len();
 		let meta = if count == 0 {
 			"No tracks queued".to_string()
@@ -29,7 +34,12 @@ impl Ui {
 				(None, _) => format!("{count} {label}"),
 			}
 		};
-		self.painter.text_in(Rect::new(area.x + 25.0, area.y + 60.0, area.w - 50.0, 20.0), &meta, style(12.5, w400(), theme::TEXT_MUTED), Align::Left);
+		self.painter.text_in(
+			Rect::new(area.x + 25.0, area.y + 60.0, area.w - 50.0, 20.0),
+			&meta,
+			style(12.5, w400(), theme::TEXT_MUTED),
+			Align::Left,
+		);
 
 		let clear_width = 104.0;
 		let clear_action = if count > 0 { Some(Action::ClearQueue) } else { None };
@@ -41,7 +51,12 @@ impl Ui {
 			true,
 		);
 
-		let list_rect = Rect::new(area.x + 16.0, area.y + 102.0, (area.w - 32.0).max(10.0), (area.bottom() - area.y - 102.0 - 10.0).max(10.0));
+		let list_rect = Rect::new(
+			area.x + 16.0,
+			area.y + 102.0,
+			(area.w - 32.0).max(10.0),
+			(area.bottom() - area.y - 102.0 - 10.0).max(10.0),
+		);
 		if items.is_empty() {
 			self.queue_geometry = None;
 			self.draw_queue_empty(area, list_rect, snapshot);
@@ -67,14 +82,26 @@ impl Ui {
 			if row_y > list_rect.bottom() {
 				break;
 			}
-			let row = Rect::new(list_rect.x + 4.0, row_y + 2.0, list_rect.w - 14.0, QUEUE_ROW_HEIGHT - 4.0);
+			let row = Rect::new(
+				list_rect.x + 4.0,
+				row_y + 2.0,
+				list_rect.w - 14.0,
+				QUEUE_ROW_HEIGHT - 4.0,
+			);
 			let current = snapshot.queue.current_index == Some(index);
 			let selected = self.queue_selected == Some(entry.id);
 			let row_id = self.reserve_id();
-			let row_hovered = self.pointer_inside && self.active.is_none() && row.contains(self.pointer.0, self.pointer.1);
+			let row_hovered = self.pointer_inside && self.active.is_none() && row.contains(
+				self.pointer.0,
+				self.pointer.1,
+			);
 			if current {
 				self.painter.rounded_rect(row, 11.0, theme::ACCENT_SOFT);
-				self.painter.rounded_rect(Rect::new(row.x, row.y + 12.0, 3.0, row.h - 24.0), 1.5, theme::ACCENT);
+				self.painter.rounded_rect(
+					Rect::new(row.x, row.y + 12.0, 3.0, row.h - 24.0),
+					1.5,
+					theme::ACCENT,
+				);
 			} else if selected {
 				self.painter.rounded_rect(row, 11.0, theme::HOVER_STRONG);
 			} else if row_hovered {
@@ -107,7 +134,11 @@ impl Ui {
 				let heights = if playing { [8.0_f32, 15.0, 11.0] } else { [6.0, 10.0, 6.0] };
 				for (bar, height) in heights.into_iter().enumerate() {
 					let x = marker_cx - 7.0 + bar as f32 * 6.0;
-					self.painter.rounded_rect(Rect::new(x, center_y - height * 0.5, 3.0, height), 1.5, bar_color);
+					self.painter.rounded_rect(
+						Rect::new(x, center_y - height * 0.5, 3.0, height),
+						1.5,
+						bar_color,
+					);
 				}
 			} else {
 				self.painter.text_in(
@@ -124,7 +155,15 @@ impl Ui {
 			self.painter.text_in(
 				Rect::new(text_x, row.y + 7.0, text_width, 21.0),
 				entry.track.display_title(),
-				style(14.5, w600(), if current || selected || row_hovered { theme::TEXT } else { Color::hex(0xe6e2da) }),
+				style(
+					14.5,
+					w600(),
+					if current || selected || row_hovered {
+						theme::TEXT
+					} else {
+						Color::hex(0xe6e2da)
+					},
+				),
 				Align::Left,
 			);
 			self.painter.text_in(
@@ -144,7 +183,12 @@ impl Ui {
 
 			let remove_id = self.reserve_id();
 			let remove_hovered = self.is_hovered(remove_id);
-			let remove_rect = Rect::new(row.right() - 36.0, row.y + (row.h - 30.0) * 0.5, 30.0, 30.0);
+			let remove_rect = Rect::new(
+				row.right() - 36.0,
+				row.y + (row.h - 30.0) * 0.5,
+				30.0,
+				30.0,
+			);
 			if remove_hovered {
 				self.painter.rounded_rect(remove_rect, 8.0, theme::DANGER_SOFT);
 			}
@@ -156,12 +200,26 @@ impl Ui {
 				13.0,
 				if remove_hovered { theme::DANGER } else { theme::TEXT_MUTED },
 			);
-			self.push_hotspot(drag_id, drag_rect, Action::QueueDragStart(entry.id), CursorKind::Grabbing);
-			self.push_hotspot(remove_id, remove_rect, Action::QueueRemove(entry.id), CursorKind::PointingHand);
+			self.push_hotspot(
+				drag_id,
+				drag_rect,
+				Action::QueueDragStart(entry.id),
+				CursorKind::Grabbing,
+			);
+			self.push_hotspot(
+				remove_id,
+				remove_rect,
+				Action::QueueRemove(entry.id),
+				CursorKind::PointingHand,
+			);
 		}
 
 		// Drop indicator while dragging an item.
-		if let Some(ActiveInteraction::QueueDrag { queue_id, target_index: Some(target), .. }) = self.active {
+		if let Some(ActiveInteraction::QueueDrag {
+			queue_id,
+			target_index: Some(target),
+			..
+		}) = self.active {
 			if let Some(from) = items.iter().position(|entry| entry.id == queue_id) {
 				if target != from {
 					let line_y = if target < from {
@@ -180,7 +238,12 @@ impl Ui {
 		}
 		self.painter.pop_clip();
 		if max_scroll > 0.5 {
-			let track = Rect::new(list_rect.right() - 7.0, list_rect.y + 4.0, 4.0, list_rect.h - 8.0);
+			let track = Rect::new(
+				list_rect.right() - 7.0,
+				list_rect.y + 4.0,
+				4.0,
+				list_rect.h - 8.0,
+			);
 			self.draw_scrollbar(track, list_rect.h, self.queue_scroll, max_scroll);
 		}
 	}
@@ -192,15 +255,32 @@ impl Ui {
 		self.painter.rounded_rect(tile, 24.0, theme::ELEVATED);
 		icons::draw(&mut self.painter, center_x, y + 40.0, Icon::Queue, 34.0, theme::TEXT_MUTED);
 		y += 102.0;
-		self.painter.text_in(Rect::new(area.x + 30.0, y, area.w - 60.0, 30.0), "Nothing queued yet", style(20.0, w700(), theme::TEXT), Align::Center);
+		self.painter.text_in(
+			Rect::new(area.x + 30.0, y, area.w - 60.0, 30.0),
+			"Nothing queued yet",
+			style(20.0, w700(), theme::TEXT),
+			Align::Center,
+		);
 		y += 38.0;
 		let description = "Open a folder in Local or Remote, hover a track and choose Play now, Play next or Add to queue. Play now and Play next slot tracks right after what is playing.";
-		let height = self.draw_wrapped(center_x - 240.0, y, 480.0, description, style(13.5, w400(), theme::TEXT_SECONDARY), Align::Center);
+		let height = self.draw_wrapped(
+			center_x - 240.0,
+			y,
+			480.0,
+			description,
+			style(13.5, w400(), theme::TEXT_SECONDARY),
+			Align::Center,
+		);
 		y += height + 22.0;
 		if snapshot.settings.local_roots.is_empty() && snapshot.settings.remotes.is_empty() {
 			let label = "Add a music folder";
 			let width = self.painter.measure_text(label, 13.5, w600()) + 54.0;
-			self.draw_primary_button(Rect::new(center_x - width * 0.5, y, width, 42.0), label, Some(Icon::Plus), Action::WelcomeAddFolder);
+			self.draw_primary_button(
+				Rect::new(center_x - width * 0.5, y, width, 42.0),
+				label,
+				Some(Icon::Plus),
+				Action::WelcomeAddFolder,
+			);
 		} else {
 			self.painter.text_in(
 				Rect::new(area.x + 30.0, y, area.w - 60.0, 22.0),
