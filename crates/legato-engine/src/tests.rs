@@ -9,7 +9,13 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::audio::decoder::{MediaInput, TrackDecoder};
 use crate::audio::{AudioBackend, AudioCommand, AudioPlan, AudioSignal, StreamSource};
 use crate::cache::{CacheDownloadOutcome, CacheManager, download_to_cache};
-use crate::engine::{EngineConfig, EngineHandle, Signal, spawn_with_signals_for_tests};
+use crate::engine::{
+	EngineConfig,
+	EngineHandle,
+	Signal,
+	resolve_native_paths,
+	spawn_with_signals_for_tests,
+};
 use crate::model::{
 	AppSnapshot,
 	Command,
@@ -1267,4 +1273,100 @@ fn cache_prune_keeps_protected_files_and_evicts_unprotected_ones() {
 	assert!(protected.exists());
 	assert!(!older.exists());
 	assert!(!newer.exists());
+}
+
+#[test]
+fn portable_paths_use_executable_data_folder() {
+	let temp = tempfile::tempdir().unwrap();
+	let exe_dir = temp.path().join("app");
+	std::fs::create_dir_all(&exe_dir).unwrap();
+	std::fs::write(exe_dir.join("portable.txt"), "").unwrap();
+	let (data_dir, cache_dir) = resolve_native_paths(
+		Some(&exe_dir),
+		None,
+		None,
+		Some(temp.path().join("platform-data")),
+		Some(temp.path().join("platform-cache")),
+	);
+	assert_eq!(data_dir, exe_dir.join("data"));
+	assert_eq!(cache_dir, exe_dir.join("data").join("cache"));
+}
+
+#[test]
+fn platform_paths_are_used_without_portable_marker() {
+	let temp = tempfile::tempdir().unwrap();
+	let exe_dir = temp.path().join("app");
+	std::fs::create_dir_all(&exe_dir).unwrap();
+	let platform_data = temp.path().join("platform-data");
+	let platform_cache = temp.path().join("platform-cache");
+	let (data_dir, cache_dir) = resolve_native_paths(
+		Some(&exe_dir),
+		None,
+		None,
+		Some(platform_data.clone()),
+		Some(platform_cache.clone()),
+	);
+	assert_eq!(data_dir, platform_data.join("Legato"));
+	assert_eq!(cache_dir, platform_cache.join("Legato").join("cache"));
+}
+
+#[test]
+fn portable_marker_must_be_a_file() {
+	let temp = tempfile::tempdir().unwrap();
+	let exe_dir = temp.path().join("app");
+	std::fs::create_dir_all(exe_dir.join("portable.txt")).unwrap();
+	let platform_data = temp.path().join("platform-data");
+	let platform_cache = temp.path().join("platform-cache");
+	let (data_dir, cache_dir) = resolve_native_paths(
+		Some(&exe_dir),
+		None,
+		None,
+		Some(platform_data.clone()),
+		Some(platform_cache.clone()),
+	);
+	assert_eq!(data_dir, platform_data.join("Legato"));
+	assert_eq!(cache_dir, platform_cache.join("Legato").join("cache"));
+}
+
+#[test]
+fn native_path_overrides_take_precedence() {
+	let temp = tempfile::tempdir().unwrap();
+	let exe_dir = temp.path().join("app");
+	std::fs::create_dir_all(&exe_dir).unwrap();
+	std::fs::write(exe_dir.join("portable.txt"), "").unwrap();
+	let platform_data = temp.path().join("platform-data");
+	let platform_cache = temp.path().join("platform-cache");
+	let data_override = temp.path().join("override-data");
+	let cache_override = temp.path().join("override-cache");
+
+	let (data_dir, cache_dir) = resolve_native_paths(
+		Some(&exe_dir),
+		Some(data_override.clone()),
+		Some(cache_override.clone()),
+		Some(platform_data.clone()),
+		Some(platform_cache.clone()),
+	);
+	assert_eq!(data_dir, data_override);
+	assert_eq!(cache_dir, cache_override);
+
+	let fallback_cache = data_override.join("cache");
+	let (data_dir, cache_dir) = resolve_native_paths(
+		Some(&exe_dir),
+		Some(data_override.clone()),
+		None,
+		Some(platform_data.clone()),
+		Some(platform_cache.clone()),
+	);
+	assert_eq!(data_dir, data_override);
+	assert_eq!(cache_dir, fallback_cache);
+
+	let (data_dir, cache_dir) = resolve_native_paths(
+		Some(&exe_dir),
+		None,
+		Some(cache_override.clone()),
+		Some(platform_data),
+		Some(platform_cache),
+	);
+	assert_eq!(data_dir, exe_dir.join("data"));
+	assert_eq!(cache_dir, cache_override);
 }

@@ -87,10 +87,13 @@ The CI workflow installs the same packages. WebDAV credential storage links a ve
 | Windows | `%APPDATA%\Legato` | `%LOCALAPPDATA%\Legato\cache` |
 | macOS | `~/Library/Application Support/Legato` | `~/Library/Caches/Legato/cache` |
 | Linux | `$XDG_DATA_HOME/Legato` (usually `~/.local/share/Legato`) | `$XDG_CACHE_HOME/Legato/cache` (usually `~/.cache/Legato/cache`) |
+| Portable (`portable.txt` next to executable) | `<executable folder>/data` | `<executable folder>/data/cache` |
+
+To enable portable mode, place an empty file named `portable.txt` next to the executable (for example beside `legato.exe`). On the next launch, settings, queue, and the default cache are stored under the `data` folder beside the executable instead of the platform locations above. The executable folder must be writable. Portable mode only changes the default folders: an explicitly chosen cache folder in **Settings → Storage** still takes effect, and WebDAV passwords remain in the operating system credential store. Remove `portable.txt` to return to the platform locations.
 
 The cache folder and size limit can be changed in **Settings → Storage**. Changing the cache folder does not move already cached files; the old folder can be removed manually.
 
-For development or an isolated profile, set `LEGATO_DATA_DIR` and/or `LEGATO_CACHE_DIR` before launching. When only `LEGATO_DATA_DIR` is set, the cache defaults to `<data dir>/cache`. These environment overrides never affect the OS credential store.
+For development or an isolated profile, set `LEGATO_DATA_DIR` and/or `LEGATO_CACHE_DIR` before launching. When only `LEGATO_DATA_DIR` is set, the cache defaults to `<data dir>/cache`. These environment overrides take precedence over portable mode and the platform defaults, and never affect the OS credential store.
 
 ## Architecture
 
@@ -144,7 +147,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 47 tests, all headless and hardware-independent:
+The current suite has 51 tests, all headless and hardware-independent:
 
 - **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -154,6 +157,7 @@ The current suite has 47 tests, all headless and hardware-independent:
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
+- **Portable path resolution (4 tests):** `portable.txt` beside the executable selects `<executable folder>/data` and its cache, platform defaults remain when absent, a directory named `portable.txt` is ignored, and environment overrides take precedence.
 - **Mouse navigation input (2 tests):** desktop mouse-button mapping for Back/Forward and UI navigation that sends Back/Forward only while Explorer is active.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
 

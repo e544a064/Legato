@@ -65,8 +65,13 @@ pub struct EngineConfig {
 impl EngineConfig {
 	pub fn native() -> Self {
 		let base = directories::BaseDirs::new();
-		// Optional overrides make portable installs and isolated test profiles
-		// possible without touching the user's real Legato data.
+		let executable_dir = (
+			std::env::current_exe()
+			. ok()
+			. and_then(|path| path.parent().map(Path::to_path_buf))
+		);
+		// Optional overrides make isolated test profiles and development
+		// launches possible without touching the user's real Legato data.
 		let data_override = (
 			std::env::var_os("LEGATO_DATA_DIR")
 			. filter(|value| !value.is_empty())
@@ -77,22 +82,13 @@ impl EngineConfig {
 			. filter(|value| !value.is_empty())
 			. map(PathBuf::from)
 		);
-		let default_data_dir = (
-			base
-			. as_ref()
-			. map(|dirs| dirs.data_dir().join("Legato"))
-			. unwrap_or_else(|| PathBuf::from(".legato"))
+		let (data_dir, cache_dir) = resolve_native_paths(
+			executable_dir.as_deref(),
+			data_override,
+			cache_override,
+			base.as_ref().map(|dirs| dirs.data_dir().to_path_buf()),
+			base.as_ref().map(|dirs| dirs.cache_dir().to_path_buf()),
 		);
-		let data_dir = data_override.clone().unwrap_or(default_data_dir);
-		let default_cache_dir = if data_override.is_some() {
-			data_dir.join("cache")
-		} else {
-			base
-			. as_ref()
-			. map(|dirs| dirs.cache_dir().join("Legato").join("cache"))
-			. unwrap_or_else(|| data_dir.join("cache"))
-		};
-		let cache_dir = cache_override.unwrap_or(default_cache_dir);
 		Self {
 			data_dir,
 			cache_dir,
@@ -111,6 +107,36 @@ impl EngineConfig {
 			secret_store,
 		}
 	}
+}
+
+fn portable_data_dir(executable_dir: Option<&Path>) -> Option<PathBuf> {
+	executable_dir
+	. filter(|dir| dir.join("portable.txt").is_file())
+	. map(|dir| dir.join("data"))
+}
+
+pub(crate) fn resolve_native_paths(
+	executable_dir: Option<&Path>,
+	data_override: Option<PathBuf>,
+	cache_override: Option<PathBuf>,
+	platform_data_dir: Option<PathBuf>,
+	platform_cache_dir: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
+	let portable_data = portable_data_dir(executable_dir);
+	let use_local_cache = data_override.is_some() || portable_data.is_some();
+	let data_dir = data_override
+	. or(portable_data)
+	. or_else(|| platform_data_dir.map(|dir| dir.join("Legato")))
+	. unwrap_or_else(|| PathBuf::from(".legato"));
+	let default_cache_dir = if use_local_cache {
+		data_dir.join("cache")
+	} else {
+		platform_cache_dir
+		. map(|dir| dir.join("Legato").join("cache"))
+		. unwrap_or_else(|| data_dir.join("cache"))
+	};
+	let cache_dir = cache_override.unwrap_or(default_cache_dir);
+	(data_dir, cache_dir)
 }
 
 #[derive(Clone)]
@@ -320,15 +346,19 @@ impl Engine {
 		let data_dir = config.data_dir.clone();
 		let settings_path = data_dir.join("settings.json");
 		let queue_path = data_dir.join("queue.json");
-		if let Err(error) = std::fs::create_dir_all(&data_dir) {
-			log::warn!("could not create data folder {}: {error}", data_dir.display());
-		}
 		let mut startup_warning: Option<String> = None;
+		if let Err(error) = std::fs::create_dir_all(&data_dir) {
+			let message = format!("Could not create data folder {}: {error}", data_dir.display());
+			log::warn!("{message}");
+			startup_warning = Some(message);
+		}
 		let settings = match load_json::<Settings>(&settings_path) {
 			Ok(Some(settings)) => settings,
 			Ok(None) => Settings::default(),
 			Err(error) => {
-				startup_warning = Some(format!("Could not read settings.json: {error}"));
+				startup_warning.get_or_insert_with(
+					|| format!("Could not read settings.json: {error}"),
+				);
 				Settings::default()
 			}
 		};
