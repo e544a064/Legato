@@ -132,6 +132,8 @@ The callback and worker are tested without audio hardware: the test suite drives
 - text shaped by `cosmic-text` and rasterized by `glyphon` in a second pass over the resolved target;
 - Inter 400/500/600/700 static instances generated from the OFL variable font and loaded into a font database that also contains system fonts for fallback glyphs.
 
+Because text is rendered in a separate pass after all shapes, overlays (context menus, toasts, and the floating queue-drag row) register their opaque rectangles, including shadow margins, as text occluders. Base-layer text lines are split into the horizontal spans that remain visible around those rectangles, while overlay text is queued on an exempt overlay layer. This keeps popup labels on top of their own opaque panels and prevents explorer or queue labels behind a popup from bleeding through it.
+
 The UI uses a retained interaction model: each paint records clipped hotspots and scroll areas, and input dispatch uses the previous frame's hotspots. Hover styling for rows is based on pointer containment so action buttons revealed on hover stay visible while the pointer is over them. Double-click detection compares semantic targets rather than widget IDs, so it survives layout changes between clicks.
 
 ## Testing
@@ -140,7 +142,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 34 tests, all headless and hardware-independent:
+The current suite has 38 tests, all headless and hardware-independent:
 
 - **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -148,6 +150,7 @@ The current suite has 34 tests, all headless and hardware-independent:
 - **WebDAV parsing unit tests (3 tests):** namespaced multistatus parsing with failed-propstat handling, URL normalization, percent-decoded names.
 - **Engine integration (4 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors; plus an end-to-end WebDAV test using a local PROPFIND + range server that validates auth, Koofr-style folder browsing, non-audio filtering, streamed WAV decoding, credential failure messages, cache download and cached replay, password storage outside `settings.json`, remote removal, and test-connection notices.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
+- **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
 
 What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs.

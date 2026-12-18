@@ -151,6 +151,48 @@ struct TextDraw {
 	color: GlyphonColor,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextLayer {
+	Base,
+	Overlay,
+}
+
+/// Returns the horizontal pieces of `line` that remain visible inside `clip`
+/// after opaque overlay rectangles are removed.
+fn visible_text_spans(clip: Rect, line: Rect, occluders: &[Rect]) -> Vec<(f32, f32)> {
+	let left = clip.x.max(line.x);
+	let right = clip.right().min(line.right());
+	if right - left <= 0.25 {
+		return Vec::new();
+	}
+	let mut spans = vec![(left, right)];
+	for occluder in occluders {
+		if occluder.bottom() <= line.y || occluder.y >= line.bottom() {
+			continue;
+		}
+		let cut_left = occluder.x.max(left);
+		let cut_right = occluder.right().min(right);
+		if cut_right <= cut_left {
+			continue;
+		}
+		let mut next = Vec::with_capacity(spans.len() + 1);
+		for (span_left, span_right) in spans {
+			if cut_right <= span_left || cut_left >= span_right {
+				next.push((span_left, span_right));
+				continue;
+			}
+			if cut_left > span_left {
+				next.push((span_left, cut_left.min(span_right)));
+			}
+			if cut_right < span_right {
+				next.push((cut_right.max(span_left), span_right));
+			}
+		}
+		spans = next;
+	}
+	spans.into_iter().filter(|(start, end)| *end - *start > 0.5).collect()
+}
+
 const SHADER: &str = r#"
 struct Uniforms {
 	viewport: vec4<f32>,
@@ -225,6 +267,8 @@ pub struct Painter {
 	text_viewport: Viewport,
 	text_buffers: Vec<Buffer>,
 	text_draws: Vec<TextDraw>,
+	text_layer: TextLayer,
+	text_occluders: Vec<Rect>,
 	measure_cache: HashMap<(String, u32, u16), f32>,
 }
 
@@ -381,6 +425,8 @@ impl Painter {
 			text_viewport,
 			text_buffers: Vec::new(),
 			text_draws: Vec::new(),
+			text_layer: TextLayer::Base,
+			text_occluders: Vec::new(),
 			measure_cache: HashMap::new(),
 		}
 	}
@@ -403,6 +449,8 @@ impl Painter {
 		self.indices.clear();
 		self.text_buffers.clear();
 		self.text_draws.clear();
+		self.text_layer = TextLayer::Base;
+		self.text_occluders.clear();
 		self.clip_stack.clear();
 		self.text_viewport.update(
 			queue,
@@ -416,6 +464,17 @@ impl Painter {
 		if self.measure_cache.len() > 4096 {
 			self.measure_cache.clear();
 		}
+	}
+
+	/// Opaque overlay rectangles that base-layer text must not paint over.
+	/// Overlay-layer text is exempt and draws normally on top of its panels.
+	pub fn set_text_occluders(&mut self, occluders: Vec<Rect>) {
+		self.text_occluders.clear();
+		self.text_occluders.extend(occluders);
+	}
+
+	pub fn set_overlay_layer(&mut self, overlay: bool) {
+		self.text_layer = if overlay { TextLayer::Overlay } else { TextLayer::Base };
 	}
 
 	pub fn push_clip(&mut self, rect: Rect) {
@@ -688,24 +747,46 @@ impl Painter {
 			Align::Center => x - width * 0.5,
 			Align::Right => x - width,
 		};
-		let buffer_index = self.text_buffers.len();
-		self.text_buffers.push(buffer);
 		let clip = self.current_clip();
 		let scale = self.scale;
-		let bounds = TextBounds {
-			left: (clip.x * scale).floor() as i32,
-			top: (clip.y * scale).floor() as i32,
-			right: (clip.right() * scale).ceil() as i32,
-			bottom: (clip.bottom() * scale).ceil() as i32,
+		let bounds_for = |span_left: f32, span_right: f32| -> TextBounds {
+			TextBounds {
+				left: (span_left * scale).floor() as i32,
+				top: (clip.y * scale).floor() as i32,
+				right: (span_right * scale).ceil() as i32,
+				bottom: (clip.bottom() * scale).ceil() as i32,
+			}
 		};
+		let occluders = if self.text_layer == TextLayer::Base { self.text_occluders.clone() } else { Vec::new() };
+		let buffer_index = self.text_buffers.len();
 		let (r, g, b, a) = style.color.byte_channels();
-		self.text_draws.push(TextDraw {
-			buffer_index,
-			left: draw_left * scale,
-			top: y * scale,
-			bounds,
-			color: GlyphonColor::rgba(r, g, b, a),
-		});
+		let color = GlyphonColor::rgba(r, g, b, a);
+		if occluders.is_empty() {
+			self.text_buffers.push(buffer);
+			self.text_draws.push(TextDraw {
+				buffer_index,
+				left: draw_left * scale,
+				top: y * scale,
+				bounds: bounds_for(clip.x, clip.right()),
+				color,
+			});
+		} else {
+			let line = Rect::new(draw_left - 2.0, y - 2.0, width + 4.0, style.size * 1.35 + 4.0);
+			let spans = visible_text_spans(clip, line, &occluders);
+			if spans.is_empty() {
+				return width;
+			}
+			self.text_buffers.push(buffer);
+			for (span_left, span_right) in spans {
+				self.text_draws.push(TextDraw {
+					buffer_index,
+					left: draw_left * scale,
+					top: y * scale,
+					bounds: bounds_for(span_left, span_right),
+					color,
+				});
+			}
+		}
 		width
 	}
 
@@ -871,5 +952,63 @@ impl Painter {
 			}
 		}
 		self.atlas.trim();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+		Rect::new(x, y, w, h)
+	}
+
+	fn assert_spans(actual: Vec<(f32, f32)>, expected: &[(f32, f32)]) {
+		assert_eq!(actual.len(), expected.len(), "spans were {actual:?}");
+		for ((actual_left, actual_right), (expected_left, expected_right)) in actual.iter().zip(expected.iter()) {
+			assert!((actual_left - expected_left).abs() < 0.01, "spans were {actual:?}");
+			assert!((actual_right - expected_right).abs() < 0.01, "spans were {actual:?}");
+		}
+	}
+
+	#[test]
+	fn text_line_is_split_around_a_covering_overlay() {
+		let clip = rect(0.0, 0.0, 800.0, 600.0);
+		let line = rect(100.0, 20.0, 200.0, 18.0);
+		let overlay = rect(200.0, 0.0, 50.0, 100.0);
+		assert_spans(visible_text_spans(clip, line, &[overlay]), &[(100.0, 200.0), (250.0, 300.0)]);
+	}
+
+	#[test]
+	fn text_fully_covered_by_overlays_has_no_visible_spans() {
+		let clip = rect(0.0, 0.0, 800.0, 600.0);
+		let line = rect(100.0, 20.0, 200.0, 18.0);
+		assert!(visible_text_spans(clip, line, &[rect(80.0, 0.0, 250.0, 100.0)]).is_empty());
+		assert!(visible_text_spans(clip, line, &[rect(100.0, 20.0, 200.0, 18.0)]).is_empty());
+	}
+
+	#[test]
+	fn multiple_overlays_keep_each_visible_segment() {
+		let clip = rect(0.0, 0.0, 800.0, 600.0);
+		let line = rect(100.0, 20.0, 300.0, 18.0);
+		let overlays = [rect(150.0, 0.0, 50.0, 100.0), rect(300.0, 0.0, 50.0, 100.0)];
+		assert_spans(
+			visible_text_spans(clip, line, &overlays),
+			&[(100.0, 150.0), (200.0, 300.0), (350.0, 400.0)],
+		);
+	}
+
+	#[test]
+	fn text_is_not_cut_by_overlays_outside_its_line_or_clip() {
+		let clip = rect(0.0, 0.0, 300.0, 600.0);
+		let line = rect(100.0, 20.0, 300.0, 18.0);
+		// Above the line: no interference.
+		assert_spans(visible_text_spans(clip, line, &[rect(180.0, 0.0, 50.0, 10.0)]), &[(100.0, 300.0)]);
+		// Below the line: no interference.
+		assert_spans(visible_text_spans(clip, line, &[rect(180.0, 50.0, 50.0, 10.0)]), &[(100.0, 300.0)]);
+		// To the right of the line's visible range: no interference.
+		assert_spans(visible_text_spans(clip, line, &[rect(500.0, 0.0, 50.0, 100.0)]), &[(100.0, 300.0)]);
+		// Overlay crosses the clip boundary and cuts the clipped line.
+		assert_spans(visible_text_spans(clip, line, &[rect(250.0, 0.0, 100.0, 100.0)]), &[(100.0, 250.0)]);
 	}
 }

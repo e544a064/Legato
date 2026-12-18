@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use legato_engine::model::{AppSnapshot, ExplorerLocation, NoticeKind};
+use legato_engine::model::{AppSnapshot, ExplorerLocation, Notice, NoticeKind};
 
 use super::{
 	Action, ActiveInteraction, Align, ContextMenu, CursorKind, Hotspot, Layout, MainView, Rect, ScrollArea, ScrollTarget,
@@ -18,6 +18,10 @@ mod settings;
 
 pub const EXPLORER_ROW_HEIGHT: f32 = 46.0;
 pub const QUEUE_ROW_HEIGHT: f32 = 58.0;
+const CONTEXT_MENU_WIDTH: f32 = 210.0;
+const CONTEXT_MENU_HEADER_HEIGHT: f32 = 36.0;
+const CONTEXT_MENU_ITEM_HEIGHT: f32 = 36.0;
+const OVERLAY_OCCLUDER_MARGIN: f32 = 7.0;
 
 impl Ui {
 	pub fn paint(
@@ -54,6 +58,8 @@ impl Ui {
 		self.explorer_list_rect = Rect::default();
 
 		self.painter.begin_frame(queue, width, height, scale, width_px, height_px);
+		let text_occluders = self.overlay_occluders(&layout, &snapshot);
+		self.painter.set_text_occluders(text_occluders);
 		self.painter.rect(Rect::new(0.0, 0.0, width, height), theme::BG);
 		self.draw_sidebar(&layout, &snapshot);
 		match self.view {
@@ -68,7 +74,9 @@ impl Ui {
 			MainView::Settings => self.draw_settings_view(&layout, &snapshot),
 		}
 		self.draw_bottom_bar(&layout, &snapshot);
+		self.painter.set_overlay_layer(true);
 		self.draw_overlays(&layout, &snapshot);
+		self.painter.set_overlay_layer(false);
 
 		if self.pointer_inside {
 			self.hovered_id = self.topmost_hotspot_id(self.pointer.0, self.pointer.1);
@@ -483,15 +491,50 @@ impl Ui {
 		}
 	}
 
+	fn overlay_occluders(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) -> Vec<Rect> {
+		let mut occluders = Vec::new();
+		if let Some(rect) = self.drag_overlay_rect(layout, snapshot) {
+			occluders.push(expand_overlay_rect(rect, OVERLAY_OCCLUDER_MARGIN));
+		}
+		if let Some(notice) = snapshot.notice.clone() {
+			let (rect, _, _) = self.toast_layout(layout, &notice);
+			occluders.push(expand_overlay_rect(rect, OVERLAY_OCCLUDER_MARGIN));
+		}
+		if let Some(menu) = self.context_menu.clone() {
+			occluders.push(expand_overlay_rect(context_menu_rect(layout, &menu), OVERLAY_OCCLUDER_MARGIN));
+		}
+		occluders
+	}
+
+	fn drag_overlay_rect(&self, layout: &Layout, snapshot: &Arc<AppSnapshot>) -> Option<Rect> {
+		let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = &self.active else {
+			return None;
+		};
+		if !self.pointer_inside || !snapshot.queue.items.iter().any(|entry| entry.id == *queue_id) {
+			return None;
+		}
+		let width = 310.0_f32.min(layout.width - 32.0);
+		let x = (self.pointer.0 + 14.0).min(layout.width - width - 10.0).max(10.0);
+		let y = (self.pointer.1 - 26.0).clamp(8.0, layout.height - 64.0);
+		Some(Rect::new(x, y, width, 52.0))
+	}
+
+	fn toast_layout(&mut self, layout: &Layout, notice: &Notice) -> (Rect, Vec<String>, f32) {
+		let width = 380.0_f32.min(layout.width - 32.0);
+		let x = layout.width - width - 24.0;
+		let text_style = style(13.0, w500(), theme::TEXT);
+		let lines = self.wrap_lines(&notice.message, text_style, width - 74.0);
+		let lines = if lines.len() > 3 { lines.into_iter().take(3).collect() } else { lines };
+		let text_height = lines.len() as f32 * 18.0;
+		let height = (text_height + 24.0).max(46.0);
+		(Rect::new(x, 18.0, width, height), lines, text_height)
+	}
+
 	fn draw_overlays(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
 		// Floating row while dragging a queue item
-		if let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = self.active.clone() {
-			if self.pointer_inside {
+		if let Some(rect) = self.drag_overlay_rect(layout, snapshot) {
+			if let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = self.active.clone() {
 				if let Some(entry) = snapshot.queue.items.iter().find(|entry| entry.id == queue_id) {
-					let width = 310.0_f32.min(layout.width - 32.0);
-					let x = (self.pointer.0 + 14.0).min(layout.width - width - 10.0).max(10.0);
-					let y = (self.pointer.1 - 26.0).clamp(8.0, layout.height - 64.0);
-					let rect = Rect::new(x, y, width, 52.0);
 					self.painter.shadow(rect, 12.0);
 					self.painter.rounded_rect(rect, 12.0, theme::ELEVATED);
 					self.painter.polyline(
@@ -528,14 +571,8 @@ impl Ui {
 
 		// Toast / notice
 		if let Some(notice) = snapshot.notice.clone() {
-			let width = 380.0_f32.min(layout.width - 32.0);
-			let x = layout.width - width - 24.0;
+			let (rect, lines, text_height) = self.toast_layout(layout, &notice);
 			let text_style = style(13.0, w500(), theme::TEXT);
-			let lines = self.wrap_lines(&notice.message, text_style, width - 74.0);
-			let lines = if lines.len() > 3 { lines.into_iter().take(3).collect() } else { lines };
-			let text_height = lines.len() as f32 * 18.0;
-			let height = (text_height + 24.0).max(46.0);
-			let rect = Rect::new(x, 18.0, width, height);
 			let (accent, soft, icon) = match notice.kind {
 				NoticeKind::Info => (theme::ACCENT, theme::INFO_SOFT, Icon::Info),
 				NoticeKind::Success => (theme::SUCCESS, theme::SUCCESS_SOFT, Icon::Check),
@@ -550,7 +587,7 @@ impl Ui {
 			let text_x = rect.x + 48.0;
 			let mut line_y = rect.y + (rect.h - text_height) * 0.5;
 			for line in &lines {
-				self.painter.text_in(Rect::new(text_x, line_y, width - 62.0, 18.0), line, text_style, Align::Left);
+				self.painter.text_in(Rect::new(text_x, line_y, rect.w - 62.0, 18.0), line, text_style, Align::Left);
 				line_y += 18.0;
 			}
 			icons::draw(&mut self.painter, rect.right() - 18.0, rect.y + 18.0, Icon::Close, 12.0, if hovered { theme::TEXT } else { theme::TEXT_MUTED });
@@ -570,11 +607,9 @@ impl Ui {
 			CursorKind::Default,
 		);
 		let _ = dismiss_id;
-		let width = 210.0;
-		let header_height = 36.0;
-		let item_height = 36.0;
-		let height = header_height + item_height * 3.0 + 10.0;
-		let rect = Rect::new(menu.x, menu.y, width, height).clamp_within(layout.width - 8.0, layout.height - 8.0);
+		let header_height = CONTEXT_MENU_HEADER_HEIGHT;
+		let item_height = CONTEXT_MENU_ITEM_HEIGHT;
+		let rect = context_menu_rect(layout, menu);
 		self.painter.shadow(rect, 13.0);
 		self.painter.rounded_rect(rect, 13.0, theme::ELEVATED);
 		self.painter.polyline(
@@ -623,6 +658,15 @@ impl Ui {
 			self.push_hotspot(id, item_rect, action, CursorKind::PointingHand);
 		}
 	}
+}
+
+fn context_menu_rect(layout: &Layout, menu: &ContextMenu) -> Rect {
+	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 3.0 + 10.0;
+	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height).clamp_within(layout.width - 8.0, layout.height - 8.0)
+}
+
+fn expand_overlay_rect(rect: Rect, margin: f32) -> Rect {
+	Rect::new(rect.x - margin, rect.y - margin, rect.w + margin * 2.0, rect.h + margin * 2.0)
 }
 
 pub(super) fn fresh_caret(ui: &Ui) -> bool {
