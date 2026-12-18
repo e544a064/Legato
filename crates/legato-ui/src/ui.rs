@@ -1,0 +1,1218 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use legato_engine::EngineHandle;
+use legato_engine::model::{AppSnapshot, Command, ExplorerLocation, PlaybackStatus, Track};
+
+use crate::paint::{Align, Painter, Rect};
+
+mod views;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiMouseButton {
+	Left,
+	Right,
+	Middle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyInput {
+	Backspace,
+	Delete,
+	Enter,
+	Escape,
+	Tab,
+	Space,
+	Up,
+	Down,
+	Left,
+	Right,
+	Home,
+	End,
+	Character(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum UiInput {
+	PointerMoved { x: f32, y: f32 },
+	PointerDown { x: f32, y: f32, button: UiMouseButton },
+	PointerUp { x: f32, y: f32, button: UiMouseButton },
+	PointerLeft,
+	Wheel { x: f32, y: f32, delta_y: f32 },
+	Key { key: KeyInput, ctrl: bool, shift: bool, repeat: bool },
+	Text(String),
+	Paste(String),
+	FocusLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+	Default,
+	PointingHand,
+	Text,
+	Grabbing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainView {
+	Queue,
+	Explorer,
+	Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+	Folders,
+	Connections,
+	Audio,
+	Storage,
+}
+
+impl SettingsTab {
+	pub(crate) const ALL: [SettingsTab; 4] = [Self::Folders, Self::Connections, Self::Audio, Self::Storage];
+
+	pub(crate) fn label(self) -> &'static str {
+		match self {
+			Self::Folders => "Music folders",
+			Self::Connections => "WebDAV",
+			Self::Audio => "Audio",
+			Self::Storage => "Storage",
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Field {
+	AddFolder,
+	RemoteName,
+	RemoteUrl,
+	RemoteUsername,
+	RemotePassword,
+	CacheDir,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteForm {
+	pub id: Option<String>,
+	pub name: String,
+	pub url: String,
+	pub username: String,
+	pub password: String,
+}
+
+impl RemoteForm {
+	pub fn new() -> Self {
+		Self {
+			id: None,
+			name: String::new(),
+			url: String::new(),
+			username: String::new(),
+			password: String::new(),
+		}
+	}
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContextMenu {
+	pub x: f32,
+	pub y: f32,
+	pub track: Track,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClickTarget {
+	Explorer(usize),
+	Queue(u64),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ActiveInteraction {
+	Seek { preview_ms: u64 },
+	Volume { value: f32 },
+	QueueDrag { queue_id: u64, start_y: f32, target_index: Option<usize> },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Action {
+	ShowQueue,
+	OpenLocalRoot { root_id: String },
+	OpenRemote { server_id: String },
+	ShowSettings { tab: SettingsTab },
+	SidebarAddLocal,
+	SidebarAddRemote,
+	SettingsTab(SettingsTab),
+	Back,
+	Forward,
+	Refresh,
+	OpenFolder(ExplorerLocation),
+	SelectExplorer(usize),
+	ActivateExplorer(usize),
+	TrackPlayNow(usize),
+	TrackPlayNext(usize),
+	TrackAddToQueue(usize),
+	TrackMenu(usize),
+	ContextPlayNow,
+	ContextPlayNext,
+	ContextAddToQueue,
+	DismissMenu,
+	SelectQueue(u64),
+	QueueActivate(u64),
+	QueueRemove(u64),
+	QueueDragStart(u64),
+	ClearQueue,
+	TransportPlayPause,
+	TransportNext,
+	TransportPrevious,
+	ToggleShuffle,
+	CycleRepeat,
+	SeekBar,
+	ToggleMute,
+	VolumeBar,
+	Focus(Field),
+	AddFolderSubmit,
+	RemoveLocalRoot(String),
+	NewRemote,
+	KoofrPreset,
+	EditRemote(String),
+	RemoveRemote(String),
+	TestSavedRemote(String),
+	RemoteTestForm,
+	RemoteSaveForm,
+	RemoteCancelForm,
+	SelectDevice(usize),
+	CacheLimit(u64),
+	CacheDirApply,
+	CacheDirReset,
+	DismissNotice(u64),
+	WelcomeAddFolder,
+	WelcomeConnections,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Hotspot {
+	pub id: u64,
+	pub rect: Rect,
+	pub action: Action,
+	pub cursor: CursorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollTarget {
+	Sidebar,
+	Explorer,
+	Queue,
+	Settings,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScrollArea {
+	pub rect: Rect,
+	pub target: ScrollTarget,
+	pub max_scroll: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct QueueGeometry {
+	pub rows_top: f32,
+	pub row_height: f32,
+	pub len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Layout {
+	pub width: f32,
+	pub height: f32,
+	pub sidebar: Rect,
+	pub main: Rect,
+	pub bottom: Rect,
+}
+
+pub struct Ui {
+	pub(crate) engine: EngineHandle,
+	pub(crate) snapshot: Arc<AppSnapshot>,
+	pub(crate) painter: Painter,
+	pub(crate) scale_factor: f64,
+	pub(crate) view: MainView,
+	pub(crate) settings_tab: SettingsTab,
+	pub(crate) layout: Layout,
+
+	pub(crate) pointer: (f32, f32),
+	pub(crate) pointer_inside: bool,
+	pub(crate) hovered_id: Option<u64>,
+	pub(crate) hotspots: Vec<Hotspot>,
+	pub(crate) scroll_areas: Vec<ScrollArea>,
+	pub(crate) next_hotspot_id: u64,
+	pub(crate) active: Option<ActiveInteraction>,
+	pub(crate) last_click: Option<(Instant, (f32, f32), ClickTarget)>,
+
+	pub(crate) sidebar_scroll: f32,
+	pub(crate) explorer_scroll: f32,
+	pub(crate) queue_scroll: f32,
+	pub(crate) settings_scroll: f32,
+
+	pub(crate) explorer_location: Option<ExplorerLocation>,
+	pub(crate) explorer_selected: Option<usize>,
+	pub(crate) explorer_list_rect: Rect,
+	pub(crate) queue_selected: Option<u64>,
+	pub(crate) queue_geometry: Option<QueueGeometry>,
+	pub(crate) context_menu: Option<ContextMenu>,
+
+	pub(crate) seek_rect: Rect,
+	pub(crate) volume_rect: Rect,
+
+	pub(crate) focused: Option<Field>,
+	pub(crate) folder_input: String,
+	pub(crate) cache_dir_input: String,
+	pub(crate) remote_form: Option<RemoteForm>,
+	pub(crate) remote_form_error: Option<String>,
+	pub(crate) last_caret_toggle: Instant,
+	pub(crate) snapshot_received_at: Instant,
+}
+
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(420);
+
+impl Ui {
+	pub fn new(
+		engine: EngineHandle,
+		snapshot: Arc<AppSnapshot>,
+		device: &wgpu::Device,
+		queue: &wgpu::Queue,
+		format: wgpu::TextureFormat,
+		scale_factor: f64,
+	) -> Self {
+		let painter = Painter::new(device, queue, format);
+		let explorer_location = snapshot.explorer.location.clone();
+		Self {
+			engine,
+			snapshot,
+			painter,
+			scale_factor,
+			view: MainView::Queue,
+			settings_tab: SettingsTab::Folders,
+			layout: Layout::default(),
+			pointer: (-1.0, -1.0),
+			pointer_inside: false,
+			hovered_id: None,
+			hotspots: Vec::new(),
+			scroll_areas: Vec::new(),
+			next_hotspot_id: 1,
+			active: None,
+			last_click: None,
+			sidebar_scroll: 0.0,
+			explorer_scroll: 0.0,
+			queue_scroll: 0.0,
+			settings_scroll: 0.0,
+			explorer_location,
+			explorer_selected: None,
+			explorer_list_rect: Rect::default(),
+			queue_selected: None,
+			queue_geometry: None,
+			context_menu: None,
+			seek_rect: Rect::default(),
+			volume_rect: Rect::default(),
+			focused: None,
+			folder_input: String::new(),
+			cache_dir_input: String::new(),
+			remote_form: None,
+			remote_form_error: None,
+			last_caret_toggle: Instant::now(),
+			snapshot_received_at: Instant::now(),
+		}
+	}
+
+	pub fn scale_factor(&self) -> f64 {
+		self.scale_factor
+	}
+
+	pub fn set_scale_factor(&mut self, scale_factor: f64) {
+		if scale_factor > 0.0 {
+			self.scale_factor = scale_factor;
+		}
+	}
+
+	pub fn snapshot(&self) -> Arc<AppSnapshot> {
+		self.snapshot.clone()
+	}
+
+	pub fn set_snapshot(&mut self, snapshot: Arc<AppSnapshot>) {
+		let previous_location = self.snapshot.explorer.location.clone();
+		let new_location = snapshot.explorer.location.clone();
+		if previous_location != new_location {
+			self.explorer_location = new_location;
+			self.explorer_selected = None;
+			self.explorer_scroll = 0.0;
+			self.context_menu = None;
+		}
+		if let Some(selected) = self.explorer_selected {
+			if selected >= snapshot.explorer.entries.len() {
+				self.explorer_selected = None;
+			}
+		}
+		if let Some(selected) = self.queue_selected {
+			if !snapshot.queue.items.iter().any(|entry| entry.id == selected) {
+				self.queue_selected = None;
+			}
+		}
+		if let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = &self.active {
+			if !snapshot.queue.items.iter().any(|entry| entry.id == *queue_id) {
+				self.active = None;
+			}
+		}
+		if let Some(form) = &self.remote_form {
+			if let Some(id) = &form.id {
+				if !snapshot.settings.remotes.iter().any(|remote| &remote.id == id) {
+					self.remote_form = None;
+				}
+			}
+		}
+		self.snapshot = snapshot;
+		self.snapshot_received_at = Instant::now();
+	}
+
+	pub fn cursor(&self) -> CursorKind {
+		if matches!(self.active, Some(ActiveInteraction::Seek { .. } | ActiveInteraction::Volume { .. } | ActiveInteraction::QueueDrag { .. })) {
+			return CursorKind::Grabbing;
+		}
+		if !self.pointer_inside {
+			return CursorKind::Default;
+		}
+		self
+		. topmost_hotspot(self.pointer.0, self.pointer.1)
+		. map(|hotspot| hotspot.cursor)
+		.unwrap_or(CursorKind::Default)
+	}
+
+	pub fn needs_continuous_redraw(&self) -> bool {
+		self.snapshot.playback.status == PlaybackStatus::Playing || self.focused.is_some() || self.active.is_some()
+	}
+
+	pub fn handle_input(&mut self, input: UiInput) {
+		match input {
+			UiInput::PointerMoved { x, y } => {
+				self.pointer = (x, y);
+				self.pointer_inside = true;
+				self.update_hover();
+				self.update_pointer_interactions(x, y);
+			}
+			UiInput::PointerDown { x, y, button } => {
+				self.pointer = (x, y);
+				self.pointer_inside = true;
+				self.update_hover();
+				self.pointer_down(x, y, button);
+			}
+			UiInput::PointerUp { x, y, button } => {
+				self.pointer = (x, y);
+				self.update_pointer_up(x, y, button);
+				self.update_hover();
+			}
+			UiInput::PointerLeft => {
+				self.pointer_inside = false;
+				self.hovered_id = None;
+			}
+			UiInput::Wheel { x, y, delta_y } => {
+				self.pointer = (x, y);
+				if self.context_menu.is_some() {
+					return;
+				}
+				self.handle_wheel(x, y, delta_y);
+			}
+			UiInput::Key { key, ctrl, shift, repeat } => {
+				self.handle_key(key, ctrl, shift, repeat);
+			}
+			UiInput::Text(text) => {
+				if self.focused.is_some() {
+					self.append_focused_text(&text);
+				}
+			}
+			UiInput::Paste(text) => {
+				if self.focused.is_some() {
+					self.paste_focused_text(&text);
+				}
+			}
+			UiInput::FocusLost => {
+				self.focused = None;
+			}
+		}
+	}
+
+	fn topmost_hotspot(&self, x: f32, y: f32) -> Option<&Hotspot> {
+		self.hotspots.iter().rev().find(|hotspot| hotspot.rect.contains(x, y))
+	}
+
+	fn update_hover(&mut self) {
+		self.hovered_id = self.topmost_hotspot(self.pointer.0, self.pointer.1).map(|hotspot| hotspot.id);
+	}
+
+	fn click_target(action: &Action) -> Option<ClickTarget> {
+		match action {
+			Action::SelectExplorer(index) => Some(ClickTarget::Explorer(*index)),
+			Action::SelectQueue(queue_id) => Some(ClickTarget::Queue(*queue_id)),
+			_ => None,
+		}
+	}
+
+	fn alternate_action(&self, action: &Action) -> Option<Action> {
+		match action {
+			Action::SelectExplorer(index) => Some(Action::ActivateExplorer(*index)),
+			Action::SelectQueue(queue_id) => Some(Action::QueueActivate(*queue_id)),
+			_ => None,
+		}
+	}
+
+	fn pointer_down(&mut self, x: f32, y: f32, button: UiMouseButton) {
+		if button == UiMouseButton::Right {
+			self.open_context_menu(x, y);
+			return;
+		}
+		if button != UiMouseButton::Left {
+			return;
+		}
+		if self.active.is_some() {
+			return;
+		}
+		let Some(hotspot) = self.topmost_hotspot(x, y).cloned() else {
+			self.focused = None;
+			if self.context_menu.is_some() {
+				self.context_menu = None;
+			}
+			return;
+		};
+		if let Action::SeekBar = hotspot.action {
+			let duration = self.snapshot.playback.duration_ms;
+			if duration > 0 {
+				let preview = self.seek_position_for_x(x, duration);
+				self.active = Some(ActiveInteraction::Seek { preview_ms: preview });
+				self.last_click = None;
+			}
+			return;
+		}
+		if let Action::VolumeBar = hotspot.action {
+			let value = self.volume_for_x(x);
+			self.active = Some(ActiveInteraction::Volume { value });
+			self.engine.send(Command::SetVolume { volume: value });
+			self.last_click = None;
+			return;
+		}
+		if let Action::QueueDragStart(queue_id) = hotspot.action {
+			self.active = Some(ActiveInteraction::QueueDrag {
+				queue_id,
+				start_y: y,
+				target_index: None,
+			});
+			self.last_click = None;
+			return;
+		}
+		if !matches!(hotspot.action, Action::Focus(_)) {
+			if self.focused.is_some() {
+				self.focused = None;
+			}
+		}
+		if let Some(alternate) = self.alternate_action(&hotspot.action) {
+			let now = Instant::now();
+			let target = Self::click_target(&hotspot.action);
+			let is_double = (
+				self
+				. last_click
+				.as_ref()
+				.is_some_and(|(time, position, previous)| {
+					Some(*previous) == target && now.duration_since(*time) <= DOUBLE_CLICK_TIME && (position.0 - x).abs() < 6.0 && (position.1 - y).abs() < 6.0
+				})
+			);
+			if is_double {
+				self.last_click = None;
+				self.perform_action(alternate);
+				return;
+			}
+			if let Some(target) = target {
+				self.last_click = Some((now, (x, y), target));
+			}
+		} else {
+			self.last_click = None;
+		}
+		self.perform_action(hotspot.action);
+	}
+
+	fn update_pointer_interactions(&mut self, x: f32, y: f32) {
+		match self.active.clone() {
+			Some(ActiveInteraction::Seek { .. }) => {
+				let duration = self.snapshot.playback.duration_ms;
+				if duration > 0 {
+					let preview = self.seek_position_for_x(x, duration);
+					self.active = Some(ActiveInteraction::Seek { preview_ms: preview });
+				}
+			}
+			Some(ActiveInteraction::Volume { .. }) => {
+				let value = self.volume_for_x(x);
+				self.active = Some(ActiveInteraction::Volume { value });
+				self.engine.send(Command::SetVolume { volume: value });
+			}
+			Some(ActiveInteraction::QueueDrag { queue_id, start_y, target_index }) => {
+				let target = if (y - start_y).abs() > 3.0 { self.queue_drop_index(y) } else { target_index };
+				self.active = Some(ActiveInteraction::QueueDrag {
+					queue_id,
+					start_y,
+					target_index: target,
+				});
+			}
+			None => {}
+		}
+	}
+
+	fn update_pointer_up(&mut self, _x: f32, y: f32, button: UiMouseButton) {
+		if button != UiMouseButton::Left {
+			return;
+		}
+		match self.active.take() {
+			Some(ActiveInteraction::Seek { preview_ms }) => {
+				if self.snapshot.queue.current().is_some() && self.snapshot.playback.duration_ms > 0 {
+					self.engine.send(Command::Seek { position_ms: preview_ms });
+				}
+			}
+			Some(ActiveInteraction::Volume { .. }) => {}
+			Some(ActiveInteraction::QueueDrag { queue_id, target_index, .. }) => {
+				let fallback = self.queue_drop_index(y);
+				let target = target_index.or(fallback);
+				if let Some(target_index) = target {
+					let current_index = (
+						self
+						. snapshot
+						. queue
+						. items
+						.iter()
+						.position(|entry| entry.id == queue_id)
+					);
+					if current_index.is_some_and(|index| index != target_index) {
+						self.engine.send(Command::MoveQueueItem { queue_id, to_index: target_index });
+					}
+				}
+			}
+			None => {}
+		}
+	}
+
+	fn seek_position_for_x(&self, x: f32, duration: u64) -> u64 {
+		if self.seek_rect.w <= 0.0 {
+			return 0;
+		}
+		let ratio = ((x - self.seek_rect.x) / self.seek_rect.w).clamp(0.0, 1.0);
+		((ratio as f64 * duration as f64).round() as u64).min(duration)
+	}
+
+	fn volume_for_x(&self, x: f32) -> f32 {
+		if self.volume_rect.w <= 0.0 {
+			return self.snapshot.playback.volume;
+		}
+		((x - self.volume_rect.x) / self.volume_rect.w).clamp(0.0, 1.0)
+	}
+
+	fn queue_drop_index(&self, y: f32) -> Option<usize> {
+		let geometry = self.queue_geometry?;
+		if geometry.len == 0 || geometry.row_height <= 0.0 {
+			return None;
+		}
+		let relative = y - geometry.rows_top + self.queue_scroll + geometry.row_height * 0.5;
+		let index = (relative / geometry.row_height).floor() as i64;
+		Some(index.clamp(0, geometry.len as i64 - 1) as usize)
+	}
+
+	fn open_context_menu(&mut self, x: f32, y: f32) {
+		let Some(hotspot) = self.topmost_hotspot(x, y).cloned() else {
+			self.context_menu = None;
+			return;
+		};
+		let index = match hotspot.action {
+			Action::SelectExplorer(index) | Action::TrackMenu(index) => Some(index),
+			_ => None,
+		};
+		let Some(index) = index else {
+			self.context_menu = None;
+			return;
+		};
+		let Some(track) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
+			self.context_menu = None;
+			return;
+		};
+		self.explorer_selected = Some(index);
+		self.context_menu = Some(ContextMenu { x, y, track });
+		self.last_click = None;
+	}
+
+	fn handle_wheel(&mut self, x: f32, y: f32, delta_y: f32) {
+		let Some(area) = (
+			self
+			. scroll_areas
+			. iter()
+			.rev()
+			.find(|area| area.rect.contains(x, y))
+			.cloned()
+		) else {
+			return;
+		};
+		let delta = -delta_y * 54.0;
+		match area.target {
+			ScrollTarget::Sidebar => {
+				self.sidebar_scroll = (self.sidebar_scroll + delta).clamp(0.0, area.max_scroll);
+			}
+			ScrollTarget::Explorer => {
+				self.explorer_scroll = (self.explorer_scroll + delta).clamp(0.0, area.max_scroll);
+			}
+			ScrollTarget::Queue => {
+				self.queue_scroll = (self.queue_scroll + delta).clamp(0.0, area.max_scroll);
+			}
+			ScrollTarget::Settings => {
+				self.settings_scroll = (self.settings_scroll + delta).clamp(0.0, area.max_scroll);
+			}
+		}
+	}
+
+	fn focused_value_mut(&mut self, field: Field) -> Option<&mut String> {
+		match field {
+			Field::AddFolder => Some(&mut self.folder_input),
+			Field::CacheDir => Some(&mut self.cache_dir_input),
+			Field::RemoteName => self.remote_form.as_mut().map(|form| &mut form.name),
+			Field::RemoteUrl => self.remote_form.as_mut().map(|form| &mut form.url),
+			Field::RemoteUsername => self.remote_form.as_mut().map(|form| &mut form.username),
+			Field::RemotePassword => self.remote_form.as_mut().map(|form| &mut form.password),
+		}
+	}
+
+	fn append_focused_text(&mut self, text: &str) {
+		let Some(field) = self.focused else {
+			return;
+		};
+		let filtered = sanitize_single_line_text(text);
+		if filtered.is_empty() {
+			return;
+		}
+		if let Some(value) = self.focused_value_mut(field) {
+			value.push_str(&filtered);
+			if field == Field::RemoteUrl {
+				self.remote_form_error = None;
+			}
+			self.last_caret_toggle = Instant::now();
+		}
+	}
+
+	fn paste_focused_text(&mut self, text: &str) {
+		self.append_focused_text(text);
+	}
+
+	fn field_tab_order(&self) -> Vec<Field> {
+		if self.view != MainView::Settings {
+			return Vec::new();
+		}
+		match self.settings_tab {
+			SettingsTab::Folders => vec![Field::AddFolder],
+			SettingsTab::Connections => {
+				if self.remote_form.is_some() {
+					vec![Field::RemoteName, Field::RemoteUrl, Field::RemoteUsername, Field::RemotePassword]
+				} else {
+					Vec::new()
+				}
+			}
+			SettingsTab::Audio => Vec::new(),
+			SettingsTab::Storage => vec![Field::CacheDir],
+		}
+	}
+
+	fn cycle_focus(&mut self, backwards: bool) {
+		let order = self.field_tab_order();
+		if order.is_empty() {
+			self.focused = None;
+			return;
+		}
+		let position = self.focused.and_then(|field| order.iter().position(|item| *item == field));
+		let next = match position {
+			Some(position) => {
+				if backwards {
+					(position + order.len() - 1) % order.len()
+				} else {
+					(position + 1) % order.len()
+				}
+			}
+			None => if backwards { order.len() - 1 } else { 0 },
+		};
+		self.focused = Some(order[next]);
+		self.last_caret_toggle = Instant::now();
+	}
+
+	fn handle_key(&mut self, key: KeyInput, ctrl: bool, shift: bool, repeat: bool) {
+		if let Some(field) = self.focused {
+			match key {
+				KeyInput::Character(text) if !ctrl => {
+					self.append_focused_text(&text);
+				}
+				KeyInput::Space if !ctrl => {
+					self.append_focused_text(" ");
+				}
+				KeyInput::Backspace => {
+					if let Some(value) = self.focused_value_mut(field) {
+						value.pop();
+					}
+					if field == Field::RemoteUrl {
+						self.remote_form_error = None;
+					}
+					self.last_caret_toggle = Instant::now();
+				}
+				KeyInput::Enter => {
+					self.submit_field(field);
+				}
+				KeyInput::Escape => {
+					self.focused = None;
+				}
+				KeyInput::Tab => {
+					self.cycle_focus(shift);
+				}
+				_ => {}
+			}
+			return;
+		}
+		if repeat && !matches!(key, KeyInput::Down | KeyInput::Up) {
+			return;
+		}
+		match key {
+			KeyInput::Space if !ctrl => {
+				self.engine.send(Command::PlayPause);
+			}
+			KeyInput::Escape => {
+				if self.context_menu.is_some() {
+					self.context_menu = None;
+				} else if self.remote_form.is_some() && self.view == MainView::Settings {
+					self.remote_form = None;
+					self.remote_form_error = None;
+				}
+			}
+			KeyInput::Enter => {
+				match self.view {
+					MainView::Explorer => {
+						if let Some(index) = self.explorer_selected {
+							self.activate_explorer(index);
+						}
+					}
+					MainView::Queue => {
+						if let Some(queue_id) = self.queue_selected {
+							self.engine.send(Command::PlayQueueItem { queue_id });
+						}
+					}
+					MainView::Settings => {}
+				}
+			}
+			KeyInput::Down | KeyInput::Up => {
+				if self.view == MainView::Explorer && !self.snapshot.explorer.entries.is_empty() {
+					let count = self.snapshot.explorer.entries.len();
+					let next = match self.explorer_selected {
+						Some(index) if key == KeyInput::Down => (index + 1).min(count - 1),
+						Some(index) => index.saturating_sub(1),
+						None => 0,
+					};
+					self.explorer_selected = Some(next);
+					self.ensure_explorer_visible(next);
+				}
+			}
+			KeyInput::Backspace if self.view == MainView::Explorer && !ctrl => {
+				self.engine.send(Command::GoBack);
+			}
+			_ => {}
+		}
+	}
+
+	fn ensure_explorer_visible(&mut self, index: usize) {
+		let rect = self.explorer_list_rect;
+		if rect.h <= 0.0 {
+			return;
+		}
+		let row_height = 46.0;
+		let top = index as f32 * row_height;
+		let bottom = top + row_height;
+		if top < self.explorer_scroll {
+			self.explorer_scroll = top;
+		} else if bottom > self.explorer_scroll + rect.h {
+			self.explorer_scroll = bottom - rect.h;
+		}
+		self.explorer_scroll = self.explorer_scroll.max(0.0);
+	}
+
+	fn submit_field(&mut self, field: Field) {
+		match field {
+			Field::AddFolder => {
+				self.perform_action(Action::AddFolderSubmit);
+			}
+			Field::RemoteName | Field::RemoteUrl | Field::RemoteUsername | Field::RemotePassword => {
+				self.perform_action(Action::RemoteSaveForm);
+			}
+			Field::CacheDir => {
+				self.perform_action(Action::CacheDirApply);
+			}
+		}
+	}
+
+	fn activate_explorer(&mut self, index: usize) {
+		let Some(entry) = self.snapshot.explorer.entries.get(index).cloned() else {
+			return;
+		};
+		if let Some(location) = entry.location {
+			self.view = MainView::Explorer;
+			self.explorer_selected = None;
+			self.explorer_scroll = 0.0;
+			self.engine.send(Command::OpenLocation(location));
+		} else if let Some(track) = entry.track {
+			self.engine.send(Command::PlayNow { track });
+		}
+	}
+
+	fn open_settings(&mut self, tab: SettingsTab) {
+		self.view = MainView::Settings;
+		self.settings_tab = tab;
+		self.settings_scroll = 0.0;
+		self.context_menu = None;
+		self.focused = None;
+	}
+
+	fn show_queue(&mut self) {
+		self.view = MainView::Queue;
+		self.context_menu = None;
+		self.focused = None;
+	}
+
+	fn show_explorer(&mut self) {
+		self.view = MainView::Explorer;
+		self.context_menu = None;
+		self.focused = None;
+	}
+
+	fn track_action(&self, index: usize, action: TrackMenuAction) {
+		let Some(track) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
+			return;
+		};
+		match action {
+			TrackMenuAction::PlayNow => self.engine.send(Command::PlayNow { track }),
+			TrackMenuAction::PlayNext => self.engine.send(Command::PlayNext { track }),
+			TrackMenuAction::AddToQueue => self.engine.send(Command::AddToQueue { track }),
+		}
+	}
+
+	fn submit_remote_form(&mut self) {
+		let Some(form) = self.remote_form.clone() else {
+			return;
+		};
+		if form.url.trim().is_empty() {
+			self.remote_form_error = Some("Enter the WebDAV address first.".to_string());
+			self.focused = Some(Field::RemoteUrl);
+			return;
+		}
+		self.remote_form_error = None;
+		self.engine.send(Command::SaveRemote {
+			id: form.id,
+			name: form.name,
+			url: form.url,
+			username: form.username,
+			password: form.password,
+		});
+		self.remote_form = None;
+		self.focused = None;
+	}
+
+	fn test_remote_form(&mut self) {
+		let Some(form) = self.remote_form.clone() else {
+			return;
+		};
+		if form.url.trim().is_empty() {
+			self.remote_form_error = Some("Enter the WebDAV address first.".to_string());
+			self.focused = Some(Field::RemoteUrl);
+			return;
+		}
+		self.remote_form_error = None;
+		self.engine.send(Command::TestRemote {
+			id: form.id,
+			name: form.name,
+			url: form.url,
+			username: form.username,
+			password: form.password,
+		});
+	}
+
+	fn edit_remote(&mut self, id: &str) {
+		let Some(remote) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == id) else {
+			return;
+		};
+		self.remote_form = Some(RemoteForm {
+			id: Some(remote.id.clone()),
+			name: remote.name.clone(),
+			url: remote.url.clone(),
+			username: remote.username.clone(),
+			password: String::new(),
+		});
+		self.remote_form_error = None;
+		self.focused = None;
+		self.settings_scroll = 0.0;
+	}
+
+	fn perform_action(&mut self, action: Action) {
+		match action {
+			Action::ShowQueue => self.show_queue(),
+			Action::OpenLocalRoot { root_id } => {
+				self.show_explorer();
+				self.explorer_selected = None;
+				self.explorer_scroll = 0.0;
+				self.engine.send(Command::OpenLocation(ExplorerLocation::Local {
+					root_id,
+					relative: String::new(),
+				}));
+			}
+			Action::OpenRemote { server_id } => {
+				let Some(remote) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == server_id).cloned() else {
+					return;
+				};
+				self.show_explorer();
+				self.explorer_selected = None;
+				self.explorer_scroll = 0.0;
+				self.engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
+					url: remote.url.clone(),
+					crumbs: vec![legato_engine::model::Crumb {
+						name: remote.name.clone(),
+						url: remote.url.clone(),
+					}],
+					server_id,
+				}));
+			}
+			Action::ShowSettings { tab } => self.open_settings(tab),
+			Action::SidebarAddLocal => {
+				self.open_settings(SettingsTab::Folders);
+				self.focused = Some(Field::AddFolder);
+				self.last_caret_toggle = Instant::now();
+			}
+			Action::SidebarAddRemote => {
+				self.open_settings(SettingsTab::Connections);
+				self.remote_form = Some(RemoteForm::new());
+				self.remote_form_error = None;
+				self.focused = Some(Field::RemoteName);
+				self.last_caret_toggle = Instant::now();
+			}
+			Action::SettingsTab(tab) => {
+				if self.settings_tab != tab {
+					self.settings_tab = tab;
+					self.focused = None;
+					self.settings_scroll = 0.0;
+					self.remote_form_error = None;
+				}
+			}
+			Action::Back => {
+				self.engine.send(Command::GoBack);
+			}
+			Action::Forward => {
+				self.engine.send(Command::GoForward);
+			}
+			Action::Refresh => {
+				self.engine.send(Command::RefreshExplorer);
+			}
+			Action::OpenFolder(location) => {
+				self.view = MainView::Explorer;
+				self.explorer_selected = None;
+				self.explorer_scroll = 0.0;
+				self.context_menu = None;
+				self.engine.send(Command::OpenLocation(location));
+			}
+			Action::SelectExplorer(index) => {
+				self.explorer_selected = Some(index);
+				self.context_menu = None;
+			}
+			Action::ActivateExplorer(index) => {
+				self.activate_explorer(index);
+			}
+			Action::TrackPlayNow(index) => self.track_action(index, TrackMenuAction::PlayNow),
+			Action::TrackPlayNext(index) => self.track_action(index, TrackMenuAction::PlayNext),
+			Action::TrackAddToQueue(index) => self.track_action(index, TrackMenuAction::AddToQueue),
+			Action::TrackMenu(index) => {
+				if let Some(track) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) {
+					self.explorer_selected = Some(index);
+					self.context_menu = Some(ContextMenu {
+						x: self.pointer.0,
+						y: self.pointer.1,
+						track,
+					});
+				}
+			}
+			Action::ContextPlayNow => {
+				if let Some(menu) = self.context_menu.take() {
+					self.engine.send(Command::PlayNow { track: menu.track });
+				}
+			}
+			Action::ContextPlayNext => {
+				if let Some(menu) = self.context_menu.take() {
+					self.engine.send(Command::PlayNext { track: menu.track });
+				}
+			}
+			Action::ContextAddToQueue => {
+				if let Some(menu) = self.context_menu.take() {
+					self.engine.send(Command::AddToQueue { track: menu.track });
+				}
+			}
+			Action::DismissMenu => {
+				self.context_menu = None;
+			}
+			Action::SelectQueue(queue_id) => {
+				self.queue_selected = Some(queue_id);
+			}
+			Action::QueueActivate(queue_id) => {
+				self.queue_selected = Some(queue_id);
+				self.engine.send(Command::PlayQueueItem { queue_id });
+			}
+			Action::QueueRemove(queue_id) => {
+				self.engine.send(Command::RemoveQueueItem { queue_id });
+			}
+			Action::QueueDragStart(_) => {}
+			Action::ClearQueue => {
+				self.engine.send(Command::ClearQueue);
+			}
+			Action::TransportPlayPause => {
+				self.engine.send(Command::PlayPause);
+			}
+			Action::TransportNext => {
+				self.engine.send(Command::Next);
+			}
+			Action::TransportPrevious => {
+				self.engine.send(Command::Previous);
+			}
+			Action::ToggleShuffle => {
+				self.engine.send(Command::ToggleShuffle);
+			}
+			Action::CycleRepeat => {
+				self.engine.send(Command::CycleRepeat);
+			}
+			Action::SeekBar | Action::VolumeBar => {}
+			Action::ToggleMute => {
+				self.engine.send(Command::ToggleMute);
+			}
+			Action::Focus(field) => {
+				self.focused = Some(field);
+				self.last_caret_toggle = Instant::now();
+			}
+			Action::AddFolderSubmit => {
+				let path = self.folder_input.trim().to_string();
+				if path.is_empty() {
+					self.focused = Some(Field::AddFolder);
+				} else {
+					self.engine.send(Command::AddLocalRoot { path });
+					self.folder_input.clear();
+					self.focused = Some(Field::AddFolder);
+					self.last_caret_toggle = Instant::now();
+				}
+			}
+			Action::RemoveLocalRoot(id) => {
+				self.engine.send(Command::RemoveLocalRoot { id });
+			}
+			Action::NewRemote => {
+				self.remote_form = Some(RemoteForm::new());
+				self.remote_form_error = None;
+				self.focused = Some(Field::RemoteName);
+				self.last_caret_toggle = Instant::now();
+			}
+			Action::KoofrPreset => {
+				let form = self.remote_form.get_or_insert_with(RemoteForm::new);
+				if form.name.trim().is_empty() {
+					form.name = "Koofr".to_string();
+				}
+				form.url = legato_engine::model::KOOFR_WEBDAV_URL.to_string();
+				self.remote_form_error = None;
+				self.focused = Some(Field::RemoteUsername);
+				self.last_caret_toggle = Instant::now();
+			}
+			Action::EditRemote(id) => self.edit_remote(&id),
+			Action::RemoveRemote(id) => {
+				if self.remote_form.as_ref().and_then(|form| form.id.as_deref()) == Some(id.as_str()) {
+					self.remote_form = None;
+					self.focused = None;
+				}
+				self.engine.send(Command::RemoveRemote { id });
+			}
+			Action::TestSavedRemote(id) => {
+				if let Some(remote) = self.snapshot.settings.remotes.iter().find(|remote| remote.id == id) {
+					self.engine.send(Command::TestRemote {
+						id: Some(remote.id.clone()),
+						name: remote.name.clone(),
+						url: remote.url.clone(),
+						username: remote.username.clone(),
+						password: String::new(),
+					});
+				}
+			}
+			Action::RemoteTestForm => self.test_remote_form(),
+			Action::RemoteSaveForm => self.submit_remote_form(),
+			Action::RemoteCancelForm => {
+				self.remote_form = None;
+				self.remote_form_error = None;
+				self.focused = None;
+			}
+			Action::SelectDevice(index) => {
+				if let Some(name) = self.snapshot.audio_devices.get(index).cloned() {
+					self.engine.send(Command::SetOutputDevice { name });
+				}
+			}
+			Action::CacheLimit(limit_mb) => {
+				self.engine.send(Command::SetCacheLimit { limit_mb });
+			}
+			Action::CacheDirApply => {
+				let value = self.cache_dir_input.trim().to_string();
+				self.engine.send(Command::SetCacheDir {
+					path: if value.is_empty() { None } else { Some(value) },
+				});
+				self.focused = None;
+			}
+			Action::CacheDirReset => {
+				self.cache_dir_input.clear();
+				self.focused = None;
+				self.engine.send(Command::SetCacheDir { path: None });
+			}
+			Action::DismissNotice(id) => {
+				self.engine.send(Command::DismissNotice { id });
+			}
+			Action::WelcomeAddFolder => {
+				self.open_settings(SettingsTab::Folders);
+				self.focused = Some(Field::AddFolder);
+				self.last_caret_toggle = Instant::now();
+			}
+			Action::WelcomeConnections => {
+				self.open_settings(SettingsTab::Connections);
+				self.remote_form = Some(RemoteForm::new());
+				self.remote_form_error = None;
+				self.focused = Some(Field::RemoteName);
+				self.last_caret_toggle = Instant::now();
+			}
+		}
+	}
+
+}
+
+enum TrackMenuAction {
+	PlayNow,
+	PlayNext,
+	AddToQueue,
+}
+
+/// Text fields are single-line. Clipboard text from terminals and editors often
+/// carries line breaks, so those (and other control characters) are removed on
+/// paste, matching what typing would allow. Spaces and Unicode are preserved.
+fn sanitize_single_line_text(text: &str) -> String {
+	text.chars().filter(|character| !character.is_control()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn pasted_text_drops_line_breaks_and_control_characters() {
+		assert_eq!(sanitize_single_line_text("C:\\Music\r\n"), "C:\\Music");
+		assert_eq!(sanitize_single_line_text("  /home/me/music\n"), "  /home/me/music");
+		assert_eq!(sanitize_single_line_text("https://example.test/dav/\r\n"), "https://example.test/dav/");
+		assert_eq!(sanitize_single_line_text("line one\nline two\t"), "line oneline two");
+		assert_eq!(sanitize_single_line_text("\r\n\t"), "");
+	}
+
+	#[test]
+	fn pasted_text_preserves_spaces_unicode_and_symbols() {
+		assert_eq!(sanitize_single_line_text("C:\\My Music\\café 🎵"), "C:\\My Music\\café 🎵");
+		assert_eq!(sanitize_single_line_text("\"C:\\Music\" "), "\"C:\\Music\" ");
+		assert_eq!(sanitize_single_line_text("p@ss word!"), "p@ss word!");
+	}
+}

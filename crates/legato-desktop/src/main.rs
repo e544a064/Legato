@@ -1,0 +1,498 @@
+#![allow(unused_parens)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use legato_engine::model::AppSnapshot;
+use legato_engine::{EngineConfig, EngineHandle};
+use legato_ui::{
+	CursorKind, KeyInput, Ui, UiInput, UiMouseButton, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
+	MIN_WINDOW_WIDTH, WINDOW_TITLE,
+};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Window, WindowId};
+
+enum UserEvent {
+	Snapshot(Arc<AppSnapshot>),
+}
+
+struct Gpu {
+	surface: wgpu::Surface<'static>,
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	config: wgpu::SurfaceConfiguration,
+}
+
+struct App {
+	engine: EngineHandle,
+	snapshot: Arc<AppSnapshot>,
+	window: Option<Arc<Window>>,
+	gpu: Option<Gpu>,
+	ui: Option<Ui>,
+	cursor_position: (f32, f32),
+	modifiers: ModifiersState,
+	last_cursor_icon: Option<CursorIcon>,
+	clipboard: Option<arboard::Clipboard>,
+}
+
+impl App {
+	fn new(engine: EngineHandle) -> Self {
+		let snapshot = engine.latest();
+		Self {
+			engine,
+			snapshot,
+			window: None,
+			gpu: None,
+			ui: None,
+			cursor_position: (0.0, 0.0),
+			modifiers: ModifiersState::empty(),
+			last_cursor_icon: None,
+			clipboard: None,
+		}
+	}
+
+	fn create_gpu(window: Arc<Window>) -> Result<Gpu> {
+		let size = window.inner_size();
+		let width = size.width.max(1);
+		let height = size.height.max(1);
+		// Vulkan is tried first on Windows because wgpu 22's DX12 backend logs an
+		// initial swapchain state validation error on the first frame. DX12 is
+		// still available as a fallback for systems without a Vulkan driver.
+		let backend_candidates: &[wgpu::Backends] = if cfg!(target_os = "windows") {
+			&[wgpu::Backends::VULKAN, wgpu::Backends::DX12]
+		} else if cfg!(target_os = "macos") {
+			&[wgpu::Backends::METAL]
+		} else {
+			&[wgpu::Backends::VULKAN, wgpu::Backends::GL]
+		};
+		let mut selected: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
+		let mut last_error = String::from("no graphics backend was available");
+		for backends in backend_candidates {
+			let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+				backends: *backends,
+				..Default::default()
+			});
+			let surface = match instance.create_surface(window.clone()) {
+				Ok(surface) => surface,
+				Err(error) => {
+					last_error = format!("could not create the rendering surface with {backends:?}: {error}");
+					continue;
+				}
+			};
+			let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+				power_preference: wgpu::PowerPreference::LowPower,
+				compatible_surface: Some(&surface),
+				force_fallback_adapter: false,
+			}));
+			if let Some(adapter) = adapter {
+				selected = Some((surface, adapter));
+				break;
+			}
+			last_error = format!("no suitable GPU adapter was found with {backends:?}");
+		}
+		let (surface, adapter) = selected.ok_or_else(|| anyhow!("{last_error}"))?;
+		let (device, queue) = (
+			pollster::block_on(adapter.request_device(
+				&wgpu::DeviceDescriptor {
+					label: Some("legato device"),
+					required_features: wgpu::Features::empty(),
+					required_limits: wgpu::Limits::default(),
+					memory_hints: wgpu::MemoryHints::default(),
+				},
+				None,
+			))
+			. context("could not create the GPU device")?
+		);
+		let capabilities = surface.get_capabilities(&adapter);
+		// UI colors are authored in sRGB display values, so prefer a non-sRGB
+		// surface format to write them without an extra transfer function.
+		let format = capabilities
+		.formats
+		. iter()
+		. copied()
+		. find(|format| matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+		. or_else(|| capabilities.formats.first().copied())
+		.ok_or_else(|| anyhow!("the rendering surface has no supported formats"))?;
+		let alpha_mode = capabilities.alpha_modes.iter().copied().find(|mode| *mode == wgpu::CompositeAlphaMode::Opaque).unwrap_or(capabilities.alpha_modes[0]);
+		let config = wgpu::SurfaceConfiguration {
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+			format,
+			width,
+			height,
+			present_mode: wgpu::PresentMode::Fifo,
+			desired_maximum_frame_latency: 1,
+			alpha_mode,
+			view_formats: vec![],
+		};
+		surface.configure(&device, &config);
+		Ok(Gpu {
+			surface,
+			device,
+			queue,
+			config,
+		})
+	}
+
+	fn resume(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+		let attributes = (
+			Window::default_attributes()
+			. with_title(WINDOW_TITLE)
+			. with_inner_size(LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+			. with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+		);
+		let window = Arc::new(event_loop.create_window(attributes).context("could not create the Legato window")?);
+		let _ = window.set_theme(Some(winit::window::Theme::Dark));
+		let gpu = Self::create_gpu(window.clone())?;
+		let scale = window.scale_factor();
+		let snapshot = self.engine.latest();
+		let format = gpu.config.format;
+		let mut ui = Ui::new(self.engine.clone(), snapshot.clone(), &gpu.device, &gpu.queue, format, scale);
+		ui.set_snapshot(self.snapshot.clone());
+		self.window = Some(window.clone());
+		self.gpu = Some(gpu);
+		self.ui = Some(ui);
+		window.request_redraw();
+		Ok(())
+	}
+
+	fn resize(&mut self, width: u32, height: u32) {
+		if width == 0 || height == 0 {
+			return;
+		}
+		let Some(gpu) = self.gpu.as_mut() else {
+			return;
+		};
+		if gpu.config.width != width || gpu.config.height != height {
+			gpu.config.width = width;
+			gpu.config.height = height;
+			gpu.surface.configure(&gpu.device, &gpu.config);
+		}
+	}
+
+	fn render(&mut self) {
+		let Some(window) = self.window.clone() else {
+			return;
+		};
+		let Some(gpu) = self.gpu.as_mut() else {
+			return;
+		};
+		let Some(ui) = self.ui.as_mut() else {
+			return;
+		};
+		let frame = match gpu.surface.get_current_texture() {
+			Ok(frame) => frame,
+			Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+				gpu.surface.configure(&gpu.device, &gpu.config);
+				window.request_redraw();
+				return;
+			}
+			Err(wgpu::SurfaceError::Timeout) => {
+				window.request_redraw();
+				return;
+			}
+			Err(wgpu::SurfaceError::OutOfMemory) => {
+				log::error!("the GPU ran out of memory while presenting a frame");
+				return;
+			}
+		};
+		let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+		let mut encoder = (
+			gpu
+			. device
+			. create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("legato frame") })
+		);
+		ui.paint(&gpu.device, &gpu.queue, &mut encoder, &view, gpu.config.width, gpu.config.height);
+		gpu.queue.submit(Some(encoder.finish()));
+		frame.present();
+		self.update_cursor();
+	}
+
+	fn send_ui_input(&mut self, input: UiInput) {
+		if let Some(ui) = self.ui.as_mut() {
+			ui.handle_input(input);
+		}
+		self.update_cursor();
+		if let Some(window) = &self.window {
+			window.request_redraw();
+		}
+	}
+
+	fn update_cursor(&mut self) {
+		let Some(ui) = self.ui.as_ref() else {
+			return;
+		};
+		let icon = match ui.cursor() {
+			CursorKind::Default => CursorIcon::Default,
+			CursorKind::PointingHand => CursorIcon::Pointer,
+			CursorKind::Text => CursorIcon::Text,
+			CursorKind::Grabbing => CursorIcon::Grabbing,
+		};
+		if self.last_cursor_icon != Some(icon) {
+			self.last_cursor_icon = Some(icon);
+			if let Some(window) = &self.window {
+				window.set_cursor(icon);
+			}
+		}
+	}
+
+	fn read_clipboard_text(&mut self) -> Option<String> {
+		if self.clipboard.is_none() {
+			match arboard::Clipboard::new() {
+				Ok(clipboard) => self.clipboard = Some(clipboard),
+				Err(error) => {
+					log::warn!("could not open the system clipboard: {error}");
+					return None;
+				}
+			}
+		}
+		let result = self.clipboard.as_mut().map(|clipboard| clipboard.get_text());
+		match result {
+			Some(Ok(text)) => Some(text),
+			Some(Err(arboard::Error::ContentNotAvailable)) => None,
+			Some(Err(error)) => {
+				log::warn!("could not read text from the system clipboard: {error}");
+				// Recreate the handle next time; X11/Wayland clipboard state can be lost.
+				self.clipboard = None;
+				None
+			}
+			None => None,
+		}
+	}
+
+	fn paste_from_clipboard(&mut self) {
+		if let Some(text) = self.read_clipboard_text() {
+			if !text.is_empty() {
+				// The UI ignores Paste when no text field is focused and strips
+				// line breaks/control characters before inserting the text.
+				self.send_ui_input(UiInput::Paste(text));
+			}
+		}
+	}
+
+	fn handle_key(&mut self, event: &winit::event::KeyEvent) {
+		if !event.repeat && is_paste_shortcut(event.physical_key, self.modifiers) {
+			self.paste_from_clipboard();
+			return;
+		}
+		let key = match &event.logical_key {
+			Key::Named(NamedKey::Backspace) => Some(KeyInput::Backspace),
+			Key::Named(NamedKey::Delete) => Some(KeyInput::Delete),
+			Key::Named(NamedKey::Enter) => Some(KeyInput::Enter),
+			Key::Named(NamedKey::Escape) => Some(KeyInput::Escape),
+			Key::Named(NamedKey::Tab) => Some(KeyInput::Tab),
+			Key::Named(NamedKey::Space) => Some(KeyInput::Space),
+			Key::Named(NamedKey::ArrowUp) => Some(KeyInput::Up),
+			Key::Named(NamedKey::ArrowDown) => Some(KeyInput::Down),
+			Key::Named(NamedKey::ArrowLeft) => Some(KeyInput::Left),
+			Key::Named(NamedKey::ArrowRight) => Some(KeyInput::Right),
+			Key::Named(NamedKey::Home) => Some(KeyInput::Home),
+			Key::Named(NamedKey::End) => Some(KeyInput::End),
+			Key::Character(text) if text == " " => Some(KeyInput::Space),
+			Key::Character(text) => Some(KeyInput::Character(text.to_string())),
+			_ => None,
+		};
+		let Some(key) = key else {
+			return;
+		};
+		self.send_ui_input(UiInput::Key {
+			key,
+			ctrl: self.modifiers.control_key(),
+			shift: self.modifiers.shift_key(),
+			repeat: event.repeat,
+		});
+	}
+}
+
+impl ApplicationHandler<UserEvent> for App {
+	fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+		if self.window.is_some() {
+			return;
+		}
+		if let Err(error) = self.resume(event_loop) {
+			log::error!("{error:#}");
+			event_loop.exit();
+		}
+	}
+
+	fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+		match event {
+			UserEvent::Snapshot(snapshot) => {
+				self.snapshot = snapshot.clone();
+				if let Some(ui) = self.ui.as_mut() {
+					ui.set_snapshot(snapshot);
+				}
+				if let Some(window) = &self.window {
+					window.request_redraw();
+				}
+			}
+		}
+	}
+
+	fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
+		match event {
+			WindowEvent::CloseRequested => {
+				self.engine.shutdown();
+				event_loop.exit();
+			}
+			WindowEvent::Resized(PhysicalSize { width, height }) => {
+				self.resize(width, height);
+				if let Some(window) = &self.window {
+					window.request_redraw();
+				}
+			}
+			WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+				if let Some(ui) = self.ui.as_mut() {
+					ui.set_scale_factor(scale_factor);
+				}
+				if let Some(window) = self.window.clone() {
+					let size = window.inner_size();
+					self.resize(size.width, size.height);
+					window.request_redraw();
+				}
+			}
+			WindowEvent::RedrawRequested => self.render(),
+			WindowEvent::CursorMoved { position, .. } => {
+				let scale = self.window.as_ref().map(|window| window.scale_factor()).unwrap_or(1.0).max(0.25);
+				let logical = position.to_logical::<f32>(scale);
+				self.cursor_position = (logical.x, logical.y);
+				self.send_ui_input(UiInput::PointerMoved {
+					x: logical.x,
+					y: logical.y,
+				});
+			}
+			WindowEvent::CursorLeft { .. } => {
+				self.send_ui_input(UiInput::PointerLeft);
+			}
+			WindowEvent::MouseInput { state, button, .. } => {
+				let button = match button {
+					MouseButton::Left => UiMouseButton::Left,
+					MouseButton::Right => UiMouseButton::Right,
+					MouseButton::Middle => UiMouseButton::Middle,
+					MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => return,
+				};
+				let (x, y) = self.cursor_position;
+				let input = if state == ElementState::Pressed {
+					UiInput::PointerDown { x, y, button }
+				} else {
+					UiInput::PointerUp { x, y, button }
+				};
+				self.send_ui_input(input);
+			}
+			WindowEvent::MouseWheel { delta, .. } => {
+				let delta_y = match delta {
+					MouseScrollDelta::LineDelta(_, y) => y,
+					MouseScrollDelta::PixelDelta(PhysicalPosition { y, .. }) => y as f32 / 54.0,
+				};
+				let (x, y) = self.cursor_position;
+				self.send_ui_input(UiInput::Wheel { x, y, delta_y });
+			}
+			WindowEvent::ModifiersChanged(modifiers) => {
+				self.modifiers = modifiers.state();
+			}
+			WindowEvent::KeyboardInput { event, .. } => {
+				if event.state == ElementState::Pressed {
+					self.handle_key(&event);
+				}
+			}
+			WindowEvent::Ime(Ime::Commit(text)) => {
+				self.send_ui_input(UiInput::Text(text));
+			}
+			WindowEvent::Focused(false) => {
+				self.send_ui_input(UiInput::FocusLost);
+			}
+			_ => {}
+		}
+	}
+
+	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+		let continuous = self.ui.as_ref().is_some_and(Ui::needs_continuous_redraw);
+		if continuous {
+			event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)));
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+		} else {
+			event_loop.set_control_flow(ControlFlow::Wait);
+		}
+	}
+
+	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+		self.engine.shutdown();
+	}
+}
+
+fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bool {
+	let no_alt = !modifiers.alt_key();
+	let primary_modifier = if cfg!(target_os = "macos") {
+		modifiers.super_key()
+	} else {
+		modifiers.control_key()
+	};
+	if matches!(physical_key, PhysicalKey::Code(KeyCode::KeyV)) && primary_modifier && no_alt {
+		return true;
+	}
+	if (
+		!cfg!(target_os = "macos")
+		&& matches!(physical_key, PhysicalKey::Code(KeyCode::Insert))
+		&& modifiers.shift_key()
+		&& !modifiers.control_key()
+		&& no_alt
+	) {
+		return true;
+	}
+	false
+}
+
+fn main() -> Result<()> {
+	env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("error,legato_engine=info,legato_desktop=info"))
+	. format_timestamp_millis()
+	. init();
+	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("could not create the event loop")?;
+	event_loop.set_control_flow(ControlFlow::Wait);
+	let engine_proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
+	let engine = legato_engine::spawn(EngineConfig::native(), move |snapshot| {
+		let _ = engine_proxy.send_event(UserEvent::Snapshot(snapshot));
+	});
+	let mut app = App::new(engine);
+	event_loop.run_app(&mut app).context("the event loop stopped unexpectedly")?;
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn paste_uses_the_platform_primary_modifier() {
+		let v = PhysicalKey::Code(KeyCode::KeyV);
+		if cfg!(target_os = "macos") {
+			assert!(is_paste_shortcut(v, ModifiersState::SUPER));
+			assert!(!is_paste_shortcut(v, ModifiersState::CONTROL));
+		} else {
+			assert!(is_paste_shortcut(v, ModifiersState::CONTROL));
+			assert!(!is_paste_shortcut(v, ModifiersState::SUPER));
+		}
+	}
+
+	#[test]
+	fn paste_shortcut_rejects_alt_and_supports_shift_insert_off_macos() {
+		let v = PhysicalKey::Code(KeyCode::KeyV);
+		assert!(!is_paste_shortcut(v, ModifiersState::CONTROL | ModifiersState::ALT));
+		assert!(!is_paste_shortcut(v, ModifiersState::empty()));
+		assert!(!is_paste_shortcut(v, ModifiersState::SHIFT));
+		let insert = PhysicalKey::Code(KeyCode::Insert);
+		if cfg!(target_os = "macos") {
+			assert!(!is_paste_shortcut(insert, ModifiersState::SHIFT));
+		} else {
+			assert!(is_paste_shortcut(insert, ModifiersState::SHIFT));
+			assert!(!is_paste_shortcut(insert, ModifiersState::SHIFT | ModifiersState::CONTROL));
+			assert!(!is_paste_shortcut(insert, ModifiersState::CONTROL));
+		}
+	}
+}

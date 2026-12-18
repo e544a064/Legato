@@ -1,0 +1,178 @@
+# Legato
+
+Legato is a cross-platform desktop music player written in Rust. The engine is UI-agnostic and the desktop interface is a custom widget layer drawn directly with `wgpu`, so the player is not tied to a particular GUI framework and can be reused from mobile shells later.
+
+The current release is **v0.1.0**, a Windows-first vertical slice that also compiles and is tested on Linux and macOS in CI.
+
+![Legato browsing a local folder and playing a track](docs/screenshot.png)
+
+## What works in v0.1
+
+- **Local music folders.** Add any number of folders in Settings; they appear under **Local** in the sidebar and open in a folder browser.
+- **WebDAV streaming**, including a **Koofr preset**. Servers are listed under **Remote**; browsing uses `PROPFIND`, playback streams with HTTP range requests, and played tracks are copied into a local cache for fast replay.
+- **Explorer.** Navigate folders with breadcrumbs, back/forward/refresh, keyboard Up/Down/Enter, and single-track actions:
+  - double-click or Enter: **Play now** (insert directly after the current track and switch to it)
+  - **Play next** (insert after the current track without switching)
+  - **Add to queue** (append)
+  - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected.
+- **Queue view.** Current track highlight, next-track display, remove, clear, and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
+- **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
+- **Gapless playback.** The next queued track is decoded and prebuffered while the current one plays; tracks are placed on one continuous output stream at exact output-frame boundaries. Same-rate tracks pass through without resampling; mixed sample rates are converted with a streaming cubic resampler without inserting silence.
+- **Text fields** support typing, Backspace, Enter, Tab, IME commits and clipboard paste (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS, and `Shift+Insert` on Windows/Linux). Pasted line breaks and control characters are stripped; spaces and Unicode are preserved. Settings paste works in every textbox: folder path, WebDAV display name/URL/username/password, and cache folder.
+- **Settings.**
+  - Music folders: add and remove local roots.
+  - WebDAV: add/edit/remove/test connections, Koofr preset, optional "Use Koofr preset" action inside the form.
+  - Audio: choose the output device from the system's available devices.
+  - Storage: cache usage, cache limit (256 MB to 4 GB), and cache folder.
+- **Persistence.** Settings, queue, current selection, shuffle/repeat modes, volume and active output device are stored in the platform data directory. Restoring the app does not start playback automatically.
+- **Credentials.** WebDAV passwords are stored only in the operating system credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in `settings.json` or in UI snapshots.
+
+### Deliberately not in v0.1
+
+- **Library** (grouping by artist, album, genre and so on) is visible in the sidebar as a disabled "SOON" placeholder. Aggregating local and remote sources into the Library is the headline item in [ROADMAP.md](ROADMAP.md).
+- Explorer actions apply to **one track at a time**; multi-select and bulk insertion are on the roadmap.
+- No playlist files, tag editing, search, cover art, lyrics, equalizer, ReplayGain, tray icon, or OS media-key integration yet.
+- Text fields do not yet have select-all, copy, cut, undo, or caret movement; paste inserts at the end of the field.
+
+## Getting started
+
+Requirements:
+
+- Rust 1.85 or newer (edition 2024).
+- Windows 10/11, a recent Linux desktop, or macOS.
+- A working audio output device.
+
+Run from the repository root:
+
+```powershell
+cargo run --release -p legato-desktop
+```
+
+Or build the debug binary while developing (it keeps a console open for logs):
+
+```powershell
+cargo run -p legato-desktop
+```
+
+On Windows the release binary is `target\release\legato.exe` and opens without a console window. Debug builds keep the console so engine logs are visible.
+
+For the first track: open **Settings → Music folders**, enter or paste a folder path, press Enter or click **Add folder**, then click the new folder in the sidebar and hover a track.
+
+### Koofr over WebDAV
+
+1. Create a Koofr **app password** in your Koofr account settings. Do not use your main account password.
+2. Open **Settings → WebDAV → Set up Koofr**.
+3. The display name becomes `Koofr` and the WebDAV URL is set to `https://app.koofr.net/dav/Koofr/` (the URL remains editable for regional endpoints).
+4. Enter your Koofr account email as the username and the app password as the password.
+5. Use **Test connection**, then **Save**.
+6. Open **Koofr** under **Remote** in the sidebar and browse like a local folder.
+
+Streaming/range download, PROPFIND parsing, authentication failures and caching are covered by automated tests against a local WebDAV server. A live check against a real Koofr account is still pending, so treat the preset as ready to test rather than verified against Koofr's production service.
+
+### Linux build dependencies (Ubuntu/Debian)
+
+```bash
+sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev pkg-config
+```
+
+The CI workflow installs the same packages. WebDAV credential storage links a vendored static `libdbus` on Linux, so `libdbus-1-dev` is not required.
+
+## Storage locations
+
+| Platform | Data (settings, queue) | Default cache |
+| --- | --- | --- |
+| Windows | `%APPDATA%\Legato` | `%LOCALAPPDATA%\Legato\cache` |
+| macOS | `~/Library/Application Support/Legato` | `~/Library/Caches/Legato/cache` |
+| Linux | `$XDG_DATA_HOME/Legato` (usually `~/.local/share/Legato`) | `$XDG_CACHE_HOME/Legato/cache` (usually `~/.cache/Legato/cache`) |
+
+The cache folder and size limit can be changed in **Settings → Storage**. Changing the cache folder does not move already cached files; the old folder can be removed manually.
+
+For development or an isolated profile, set `LEGATO_DATA_DIR` and/or `LEGATO_CACHE_DIR` before launching. When only `LEGATO_DATA_DIR` is set, the cache defaults to `<data dir>/cache`. These environment overrides never affect the OS credential store.
+
+## Architecture
+
+```
+crates/
+  legato-engine/    no wgpu or windowing dependencies
+    queue.rs        playback-order queue state and insertion/removal rules
+    audio/          Symphonia decoder, HTTP range reader, cubic resampler,
+                    CPAL output stream, gapless schedule, prefetch/commit logic
+    webdav.rs       PROPFIND + multistatus parsing, URL normalization, auth
+    cache.rs        streaming cache download, size accounting, LRU-style pruning
+    secrets.rs      OS credential store abstraction (keyring) and memory test store
+    engine.rs       command/event coordinator, persistence, explorer navigation
+  legato-ui/        custom widgets, layout, theme, vector icons and wgpu 2D renderer
+  legato-desktop/   winit application shell, input translation, window and GPU setup
+```
+
+### Engine boundary
+
+`legato-ui` and `legato-desktop` never touch audio, files or the network directly. The UI sends `Command` values through `EngineHandle` and receives immutable `AppSnapshot` values on a callback. The engine runs on its own thread with a Tokio runtime; the desktop shell forwards snapshots to the winit event loop through an `EventLoopProxy`.
+
+The engine does not depend on `wgpu` or `winit`. The UI crate does not depend on `winit`, desktop paths or window handles. A mobile shell can therefore own the window/audio-session lifecycle and reuse the same engine and UI renderer.
+
+### Gapless pipeline
+
+The CPAL output callback only reads interleaved stereo `f32` frames from a lock-free ring buffer (`ringbuf`) and applies atomic pause/volume state. An audio coordinator thread owns the producer side and the plan of upcoming tracks:
+
+1. Hard changes (play, next, previous, seek, device switch) flush the ring through a generation handshake with the callback, then load the current track at the requested start position.
+2. The current track's decoder/resampler fills the ring. The following queue item is opened ahead of time.
+3. When the current track has been fully pushed, it is marked `pushed_done` with an exact output-frame end boundary, and the pre-opened next track is promoted immediately at the same produced-frame position.
+4. Track-started events are tied to absolute consumed-frame positions, so the UI switches to the next track when its first frame becomes audible, not when it was decoded.
+5. Queue edits send a new plan in the same audio session; the active track is untouched, and an uncommitted prefetched track is replaced if the upcoming item changed. Repeat-one/all are represented as a cycling plan.
+
+The callback and worker are tested without audio hardware: the test suite drives a real `HeapRb` consumer, generated WAV files at 44.1/48/96 kHz, injected track plans, and asserts exact output-frame counts, constant-value segments across track boundaries, no inserted silence or overlap, repeat looping, and that changing "up next" replaces the prefetched track without restarting playback.
+
+### Rendering
+
+`legato-ui` owns a small 2D renderer:
+
+- tessellated antialiased shape geometry (rounded rectangles, circles, lines, icon strokes via `lyon`), drawn with 4x MSAA and resolved to the swapchain;
+- text shaped by `cosmic-text` and rasterized by `glyphon` in a second pass over the resolved target;
+- Inter 400/500/600/700 static instances generated from the OFL variable font and loaded into a font database that also contains system fonts for fallback glyphs.
+
+The UI uses a retained interaction model: each paint records clipped hotspots and scroll areas, and input dispatch uses the previous frame's hotspots. Hover styling for rows is based on pointer containment so action buttons revealed on hover stay visible while the pointer is over them. Double-click detection compares semantic targets rather than widget IDs, so it survives layout changes between clicks.
+
+## Testing
+
+```bash
+cargo test --workspace --all-targets
+```
+
+The current suite has 34 tests, all headless and hardware-independent:
+
+- **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
+- **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
+- **Decoder and audio pipeline (6 tests):** WAV decode and sample-accurate seek; mixed-rate gapless transitions with real files and ring-buffer draining; prefetch replacement on plan update; gapless repeat-all wrap; missing-file error signalling.
+- **WebDAV parsing unit tests (3 tests):** namespaced multistatus parsing with failed-propstat handling, URL normalization, percent-decoded names.
+- **Engine integration (4 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors; plus an end-to-end WebDAV test using a local PROPFIND + range server that validates auth, Koofr-style folder browsing, non-audio filtering, streamed WAV decoding, credential failure messages, cache download and cached replay, password storage outside `settings.json`, remote removal, and test-connection notices.
+- **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
+- **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
+
+What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs.
+
+A manual UI checklist for a release candidate:
+
+1. Add a folder, reopen it, queue a track with **Add to queue**, start another with double-click, confirm the inserted track plays directly after the current one.
+2. Confirm **Play next** inserts without switching and **Next in queue** updates.
+3. Pause/resume, seek by clicking and dragging the progress bar, mute and change volume.
+4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue (playback stops).
+5. Add a WebDAV server, test, save, browse, stream, then play again to confirm the cached copy is used.
+6. Restart the app and confirm settings and queue are restored without playback starting.
+
+## Style
+
+All Rust code follows the hand-maintained conventions in [rust-style-differences.md](rust-style-differences.md), originally recorded for another repository and applied here as a catalog:
+
+- one tab per indentation level;
+- space after the dot in multi-line method/field chains (`. method()`), aligned with the receiver;
+- grouping parentheses around long expressions and multi-line conditions, with `unused_parens` allowed in the workspace and crate roots;
+- manually chosen line wrapping (some signatures and chains exceed 100 columns);
+- `cargo fmt` is **not** run and there is no formatting gate in CI, because rustfmt would rewrite this style.
+
+## Roadmap and license
+
+See [ROADMAP.md](ROADMAP.md) for the v0.1 → v1.0 plan, including Library aggregation, bulk queue operations, tray support, mobile shells, and audio/format expansion.
+
+Legato is licensed under GPL-3.0-only. The bundled Inter font is licensed under the SIL Open Font License 1.1; see `crates/legato-ui/assets/fonts/OFL.txt`.

@@ -1,0 +1,144 @@
+# Legato roadmap
+
+This roadmap separates what shipped in v0.1 from the next planned steps. It is a direction, not a dated commitment; items can move as the player is used and feedback comes in.
+
+## Shipped in v0.1.0
+
+- Custom `wgpu` UI layer with dark theme, vector icons and Inter typography.
+- Three-crate workspace: engine, UI, desktop shell. The engine and UI have no desktop-only dependencies.
+- GitHub Actions CI compiling and testing on Windows, Linux and macOS.
+- Local music folders: add/remove in Settings, listed under **Local**, browsable with breadcrumbs and back/forward/refresh.
+- WebDAV connections: add/edit/remove/test, Basic auth with app passwords, Koofr preset and editable endpoint, listed under **Remote**.
+- WebDAV browsing via initial `PROPFIND` listings, audio-file filtering, and clear auth/network/listing errors.
+- Streaming playback over HTTP range requests with read-ahead, plus a disk cache for played WebDAV tracks and a configurable cache folder/limit.
+- Credentials stored only in the OS credential store.
+- Queue: Play now / Play next / Add to queue for single tracks, insertion directly after the current track, double-click/Enter to play now, context menu and hover actions.
+- Queue view: current-track highlight, next track in the bottom bar, jump to queue item, remove, clear, drag-to-reorder.
+- Transport: play/pause, previous (restart after 3 seconds or go to the previous track), next, click/drag seek, volume, mute.
+- Playback modes: shuffle (restores insertion order when turned off) and repeat off/all/one.
+- Gapless audio pipeline: predecoded and prebuffered next track, one continuous output stream, exact frame boundaries, mixed sample rates resampled without inserted silence, gapless repeat loops.
+- Formats: WAV, FLAC, MP3, Ogg Vorbis.
+- Output device selection.
+- Persistence of settings, queue, current selection, modes and volume; no autoplay on launch.
+- Disabled **Library** placeholder in the sidebar with a short "SOON" pill.
+- Tests and documentation described in [README.md](README.md).
+
+## v0.1 follow-ups (validation and hardening)
+
+- **Live Koofr verification.** Automated tests cover a local WebDAV server with Koofr-style multistatus responses and range requests. A manual pass against a real Koofr account (including 2FA app passwords and regional endpoints) is still needed before calling Koofr production-verified.
+- **Windows DX12 fallback validation.** The desktop shell tries Vulkan first on Windows because wgpu 22's DX12 backend logs an initial swapchain state validation error on the first frame and is only used when Vulkan is unavailable. Revisit when upgrading wgpu; until then, test DX12-only systems.
+- **Real-device matrix.** Audition gapless transitions on Windows, Linux and macOS with WASAPI/CoreAudio/ALSA/PulseAudio devices at different mix rates, and with hot-plugged devices.
+- **Long-session checks.** Large folders, long queues, many local roots/remotes, multi-hour tracks, very long MP3/FLAC files, and seeking on remote streams under poor networks.
+- **Keyboard and focus polish.** Verify tab order, text-editing edge cases, IME composition during credential entry, and screen-reader semantics.
+- **Text editing beyond paste.** Add select-all (`Ctrl/Cmd+A`), selection/caret movement, copy/cut, undo/redo, and replace-selection-on-paste so editing an existing URL or folder path is as smooth as pasting into an empty field.
+
+## Next: Library and bulk queue actions
+
+### Library (currently a disabled placeholder)
+
+- Index configured local sources by tags: title, artist, album artist, album, genre, track/disc year, disc/track number, duration, format.
+- Library views: **Artists**, **Albums**, **Genres**, plus "recently added" and simple search.
+- Drill-down explorer: Artists → artist → albums → tracks; Genres → genre → artists/albums/tracks; Albums → album → tracks.
+- Handle compilations via album artist; consistent sorting; missing-tag fallbacks.
+- Background scanning with incremental rescans, moved/renamed file handling, and removal of missing files.
+- **WebDAV indexing** after local indexing is solid: either opt-in server-side scan with cached metadata, or on-demand metadata from tracks that have been streamed/cached. Tag reading over range requests where the container allows it.
+- Library aggregates **all sources** (local and remote), so a track in the Library knows which source it came from.
+- Database choice will favour a pure-Rust embedded store; keep metadata derived data rebuildable from sources.
+
+### Multi-select and bulk actions
+
+- Ctrl/Cmd-click to toggle rows, Shift-click to select a range, Ctrl+A to select all visible entries.
+- Bulk **Play now**: insert all selected tracks after the current track in visible order and switch to the first inserted track.
+- Bulk **Play next**: insert all selected tracks after the current track without switching.
+- Bulk **Add to queue**: append all selected tracks in order.
+- Folder-level actions from the context menu: Play now / Play next / Add to queue for the folder's audio contents (visible order; later a sensible recursive scope choice).
+- Batch queue remove; keep drag reorder working with multi-selection; selection summary in the explorer header.
+- Single-track actions remain available exactly as they are now.
+
+### Explorer and queue polish
+
+- Column/row improvements: optional duration and tag columns in Library views; path tooltips for truncated names.
+- In-list type-ahead/jump-to-letter and PageUp/PageDown/Home/End scrolling.
+- Drag tracks from the explorer into the queue at a position, in addition to the three commands.
+- Auto-scroll the queue and explorer lists while dragging near the edges.
+- "Now playing" tap/click jumps to the current queue row; clear indication when the current row is scrolled out of view.
+- Queue context menu (remove, play now, move to top/next) and undo for Clear queue.
+- Source-aware breadcrumb roots when a WebDAV server URL includes a root path.
+
+## Next: desktop integration
+
+### Tray
+
+- Optional system tray icon with play/pause, previous, next, show/hide window, and quit.
+- Closing the window can minimize to tray when enabled; default remains stop playback and quit unless the user turns tray mode on.
+- Tray tooltip shows current artist/title and state.
+- Keep tray code in the desktop shell (or per-platform shell crate) so engine and UI stay platform-neutral.
+- Consider Linux StatusNotifierItem/AppIndicator support or a settings toggle where trays are unavailable.
+
+### OS integration
+
+- Windows SMTC, macOS Now Playing / remote command center, Linux MPRIS: metadata, artwork, transport commands, seek.
+- Global media keys where the platform exposes them.
+- Single-instance activation: launching again focuses the existing window.
+- Native folder picker button in addition to typing a path.
+- Full clipboard and text-editing shortcuts (select all, copy, cut, undo/redo, caret movement; paste already works), with IME-aware editing.
+- App icon, file associations for supported formats, Windows installer/MSIX or portable zip, macOS `.app` bundle/notarization, Linux `.desktop` file/Flatpak/AppImage, plus an update check.
+- Optional "resume where you left off" setting (off by default; v0.1 never autoplays).
+
+## Later: audio depth
+
+- **Formats:** AAC, ALAC and M4A containers, then Opus and other codecs where a pure-Rust decoder is practical; keep the decoder list explicit in Settings/About.
+- **Bit-perfect / exclusive output:** WASAPI exclusive, CoreAudio hog mode, ALSA direct/hw devices, integer/DSD-aware paths; device-rate switching for same-rate tracks.
+- **Higher-quality resampling:** windowed-sinc/polyphase resampler, selectable quality, noise-shaped dither when reducing bit depth.
+- **Gapless refinements:** verify MP3 encoder delay/padding via LAME/Xing tags across real-world files; gapless across device/sample-rate changes where the platform permits; network underrun handling that reports buffering/stalls without breaking the queue.
+- **DSP:** ReplayGain/EBU R128 track and album loudness, optional crossfade (explicitly separate from gapless), parametric EQ, balance, mono downmix, playback speed/pitch where practical.
+- **Audio device resilience:** hot-plug detection, automatic fallback, device-specific buffer sizing, optional per-device remembered volume.
+- **Remote gapless under slow networks:** deeper configurable prefetch window, concurrent next-track prefetch, explicit buffering indicator while the next track is still downloading.
+
+## Later: cloud and sources
+
+- Additional source backends behind the same interface: SFTP, SMB, S3-compatible object storage, Jellyfin/Subsonic/Navidrome-style servers.
+- WebDAV extensions:
+  - Digest authentication where servers require it.
+  - Per-server trust for self-signed certificates and custom CA certificates.
+  - Explicit offline downloads/pinning, downloaded-only filters, sync of selected folders.
+  - Optional remote metadata indexing and remote change detection.
+  - Server-side move/copy/delete where safe (management is not planned for v0.1).
+- Cache management: clear cache button, remove individual cached tracks, enforce limit across moved cache folders, cache folder migration, optional per-source limits or exclusions.
+- Koofr-specific convenience: regional endpoint picker and guidance for app passwords; still using standard WebDAV only.
+
+## Later: discovery and personal libraries
+
+- Search across artists, albums, tracks, genres and folders.
+- Playlists: M3U/M3U8 import/export with local and remote entries, plus an internal persistent playlist store and "Add to playlist" actions.
+- Favourites/starred tracks and recently played history.
+- Cover art: embedded tags, folder images (`cover.jpg`/`folder.png`), and optional remote artwork; placeholder artwork when none exists (the now-playing tile already reserves the space).
+- Lyrics (embedded and optional `.lrc` files).
+- Tag/property details panel; optional metadata refresh for remote tracks after they are cached.
+- Smart views: recently added, most played, lossless-only filters.
+
+## Later: mobile and shared shells
+
+- Android shell crate using the same `legato-engine` and renderer/widgets from `legato-ui`, with touch scrolling, long-press context menus, and system back handling.
+- iOS shell using the same engine and UI, adapting input and audio-session lifecycle to AVAudioSession.
+- Platform audio-session integration: background playback, interruptions/phone calls, audio focus, headset controls, lock-screen metadata.
+- Mobile storage permissions, scoped storage / document pickers, and mobile credential storage.
+- Responsive layout targets: narrow/touch-first breakpoints (the current layout requires desktop width; touch-friendly hit targets are already sized generously).
+- Keep UI state strictly separate from window handles so mobile can supply its own lifecycle and safe-area insets.
+
+## Later: accessibility and internationalization
+
+- Keyboard-complete navigation and visible focus rings.
+- Screen-reader bridge for sidebar, explorer, queue and transport (platform accessibility APIs behind a UI-accessibility abstraction).
+- High-contrast theme and "reduce motion"/"reduce transparency" options.
+- Localization of UI strings, with the bundled font relying on system fallback for non-Latin scripts until dedicated fallback fonts are selected.
+- Adjustable UI scale and compact layout for small windows.
+
+## Quality and engineering follow-ups
+
+- Visual regression and offscreen UI snapshot tests (deterministic headless render) alongside the existing engine tests.
+- Fuzzing/property tests for WebDAV XML parsing, path normalization and queue edit sequences.
+- A WebDAV test suite against multiple real server implementations (Apache mod_dav, nginx, Nextcloud, Koofr, rclone serve webdav).
+- Windows CI smoke test that launches the desktop binary long enough to initialize the window/GPU and exits cleanly, once a headless-capable GitHub runner setup is available.
+- Dependency refresh to a newer wgpu/winit/glyphon generation, after which Windows can evaluate returning to DX12 as the primary backend and adding Metal-specific polish.
+- Packaging, code signing and release automation after v0.1 stabilizes.

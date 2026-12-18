@@ -1,0 +1,19 @@
+[package]
+name = "legato-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = "0.12"
+glyphon = "0.6"
+legato-engine = { path = "../legato-engine" }
+log = "0.4"
+lyon = "1"
+wgpu = "22"
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "legato-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "legato"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+env_logger = "0.11"
+legato-engine = { path = "../legato-engine" }
+legato-ui = { path = "../legato-ui" }
+log = "0.4"
+pollster = "0.3"
+wgpu = "22"
+winit = "0.30"
+
+[lints]
+workspace = true

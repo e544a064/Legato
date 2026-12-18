@@ -1,0 +1,1573 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::audio::{
+	AudioBackend, AudioCommand, AudioPlan, AudioSignal, AudioSignalSink, PlanItem, StreamSource, spawn_audio_thread,
+};
+use crate::cache::{CacheManager, MAX_CACHE_LIMIT_MB, MIN_CACHE_LIMIT_MB, download_to_cache};
+use crate::model::{
+	APP_VERSION, AppSnapshot, Breadcrumb, CacheInfo, Command, Crumb, ExplorerEntry, ExplorerEntryKind, ExplorerLocation,
+	ExplorerSnapshot, LocalRoot, Notice, NoticeKind, PlaybackState, PlaybackStatus, QueueEntry, RemoteConfig, Settings, Track,
+	TrackLocator, is_audio_file,
+};
+use crate::queue::Queue;
+use crate::secrets::{KeyringStore, SecretStore, remote_secret_key};
+use crate::webdav;
+
+const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
+const TICK_INTERVAL: Duration = Duration::from_millis(100);
+const POSITION_EMIT_STEP_MS: u64 = 200;
+
+#[derive(Clone)]
+pub struct EngineConfig {
+	pub data_dir: PathBuf,
+	pub cache_dir: PathBuf,
+	pub secret_store: Arc<dyn SecretStore>,
+}
+
+impl EngineConfig {
+	pub fn native() -> Self {
+		let base = directories::BaseDirs::new();
+		// Optional overrides make portable installs and isolated test profiles
+		// possible without touching the user's real Legato data.
+		let data_override = std::env::var_os("LEGATO_DATA_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
+		let cache_override = std::env::var_os("LEGATO_CACHE_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
+		let default_data_dir = (
+			base
+			. as_ref()
+			. map(|dirs| dirs.data_dir().join("Legato"))
+			. unwrap_or_else(|| PathBuf::from(".legato"))
+		);
+		let data_dir = data_override.clone().unwrap_or(default_data_dir);
+		let default_cache_dir = if data_override.is_some() {
+			data_dir.join("cache")
+		} else {
+			base
+			. as_ref()
+			. map(|dirs| dirs.cache_dir().join("Legato").join("cache"))
+			. unwrap_or_else(|| data_dir.join("cache"))
+		};
+		let cache_dir = cache_override.unwrap_or(default_cache_dir);
+		Self {
+			data_dir,
+			cache_dir,
+			secret_store: Arc::new(KeyringStore::new("Legato")),
+		}
+	}
+
+	pub fn for_tests(data_dir: PathBuf, cache_dir: PathBuf, secret_store: Arc<dyn SecretStore>) -> Self {
+		Self {
+			data_dir,
+			cache_dir,
+			secret_store,
+		}
+	}
+}
+
+#[derive(Clone)]
+pub struct EngineHandle {
+	commands: UnboundedSender<Command>,
+	latest: Arc<Mutex<Arc<AppSnapshot>>>,
+}
+
+impl EngineHandle {
+	pub fn send(&self, command: Command) {
+		let _ = self.commands.send(command);
+	}
+
+	pub fn latest(&self) -> Arc<AppSnapshot> {
+		self
+		. latest
+		. lock()
+		. unwrap_or_else(|poisoned| poisoned.into_inner())
+		. clone()
+	}
+
+	pub fn shutdown(&self) {
+		self.send(Command::Shutdown);
+	}
+}
+
+pub fn spawn(
+	config: EngineConfig,
+	on_snapshot: impl Fn(Arc<AppSnapshot>) + Send + Sync + 'static,
+) -> EngineHandle {
+	spawn_internal(config, None, on_snapshot)
+}
+
+fn spawn_internal(
+	config: EngineConfig,
+	audio_override: Option<Arc<dyn AudioBackend>>,
+	on_snapshot: impl Fn(Arc<AppSnapshot>) + Send + Sync + 'static,
+) -> EngineHandle {
+	let (signal_tx, signal_rx) = unbounded_channel();
+	spawn_with_channel(config, audio_override, on_snapshot, signal_tx, signal_rx)
+}
+
+fn spawn_with_channel(
+	config: EngineConfig,
+	audio_override: Option<Arc<dyn AudioBackend>>,
+	on_snapshot: impl Fn(Arc<AppSnapshot>) + Send + Sync + 'static,
+	signal_tx: UnboundedSender<Signal>,
+	signal_rx: UnboundedReceiver<Signal>,
+) -> EngineHandle {
+	let (command_tx, command_rx) = unbounded_channel();
+	let latest = Arc::new(Mutex::new(Arc::new(AppSnapshot::default())));
+	let handle = EngineHandle {
+		commands: command_tx,
+		latest: latest.clone(),
+	};
+	let callback: Arc<dyn Fn(Arc<AppSnapshot>) + Send + Sync> = Arc::new(on_snapshot);
+	let spawn_result = (
+		std::thread::Builder::new()
+		. name("legato-engine".to_string())
+		. spawn(move || {
+			let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+				Ok(runtime) => runtime,
+				Err(error) => {
+					log::error!("could not create the engine runtime: {error}");
+					return;
+				}
+			};
+			runtime.block_on(async move {
+				let mut engine = Engine::new(config, signal_tx, callback, latest, audio_override).await;
+				engine.emit();
+				engine.run(command_rx, signal_rx).await;
+				engine.shutdown();
+			});
+		})
+	);
+	if let Err(error) = spawn_result {
+		log::error!("could not start the engine thread: {error}");
+	}
+	handle
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_with_signals_for_tests(
+	config: EngineConfig,
+	audio: Arc<dyn AudioBackend>,
+	on_snapshot: impl Fn(Arc<AppSnapshot>) + Send + Sync + 'static,
+) -> (EngineHandle, UnboundedSender<Signal>) {
+	let (signal_tx, signal_rx) = unbounded_channel();
+	let handle = spawn_with_channel(config, Some(audio), on_snapshot, signal_tx.clone(), signal_rx);
+	(handle, signal_tx)
+}
+
+pub(crate) enum Signal {
+	ExplorerLoaded {
+		seq: u64,
+		result: Result<Vec<ExplorerEntry>, String>,
+	},
+	Audio(AudioSignal),
+	RemoteTested {
+		label: String,
+		result: Result<(), String>,
+	},
+	CacheFinished {
+		key: String,
+		path: PathBuf,
+		result: Result<(), String>,
+	},
+}
+
+enum ListRequest {
+	Local {
+		root_id: String,
+		root_path: PathBuf,
+		relative: String,
+	},
+	WebDav {
+		server_id: String,
+		url: String,
+		username: String,
+		password: String,
+		crumbs: Vec<Crumb>,
+	},
+}
+
+struct NoticeState {
+	notice: Notice,
+	created: Instant,
+}
+
+struct Engine {
+	signal_tx: UnboundedSender<Signal>,
+	on_snapshot: Arc<dyn Fn(Arc<AppSnapshot>) + Send + Sync>,
+	latest: Arc<Mutex<Arc<AppSnapshot>>>,
+	secret_store: Arc<dyn SecretStore>,
+	audio: Arc<dyn AudioBackend>,
+
+	settings_path: PathBuf,
+	queue_path: PathBuf,
+	default_cache_dir: PathBuf,
+	settings: Settings,
+	queue: Queue,
+	passwords: HashMap<String, String>,
+	cache: CacheManager,
+	cache_info: CacheInfo,
+	cache_jobs: HashSet<String>,
+
+	playback: PlaybackState,
+	session_counter: u64,
+	active_audio_session: Option<u64>,
+	current_start_frame: u64,
+	position_base_ms: u64,
+	awaiting_start: bool,
+	audio_devices: Vec<String>,
+	active_output_device: Option<String>,
+
+	explorer_location: Option<ExplorerLocation>,
+	explorer_title: String,
+	explorer_breadcrumbs: Vec<Breadcrumb>,
+	explorer_entries: Vec<ExplorerEntry>,
+	explorer_loading: bool,
+	explorer_error: Option<String>,
+	explorer_seq: u64,
+	back_stack: Vec<ExplorerLocation>,
+	forward_stack: Vec<ExplorerLocation>,
+
+	notice: Option<NoticeState>,
+	notice_id: u64,
+	startup_warning: Option<String>,
+	revision: u64,
+	last_emitted_position_ms: u64,
+}
+
+impl Engine {
+	async fn new(
+		config: EngineConfig,
+		signal_tx: UnboundedSender<Signal>,
+		on_snapshot: Arc<dyn Fn(Arc<AppSnapshot>) + Send + Sync>,
+		latest: Arc<Mutex<Arc<AppSnapshot>>>,
+		audio_override: Option<Arc<dyn AudioBackend>>,
+	) -> Self {
+		let data_dir = config.data_dir.clone();
+		let settings_path = data_dir.join("settings.json");
+		let queue_path = data_dir.join("queue.json");
+		if let Err(error) = std::fs::create_dir_all(&data_dir) {
+			log::warn!("could not create data folder {}: {error}", data_dir.display());
+		}
+		let mut startup_warning: Option<String> = None;
+		let settings = match load_json::<Settings>(&settings_path) {
+			Ok(Some(settings)) => settings,
+			Ok(None) => Settings::default(),
+			Err(error) => {
+				startup_warning = Some(format!("Could not read settings.json: {error}"));
+				Settings::default()
+			}
+		};
+		let queue = match load_json::<crate::queue::PersistedQueue>(&queue_path) {
+			Ok(Some(persisted)) => Queue::from_persisted(persisted),
+			Ok(None) => Queue::default(),
+			Err(error) => {
+				startup_warning.get_or_insert_with(|| format!("Could not read queue.json: {error}"));
+				Queue::default()
+			}
+		};
+		let cache_dir = settings.cache_dir.clone().unwrap_or_else(|| config.cache_dir.clone());
+		let cache = CacheManager::new(cache_dir, settings.cache_limit_mb);
+		if let Err(error) = cache.ensure_dir() {
+			startup_warning.get_or_insert(error);
+		}
+		cache.cleanup_partials();
+		let mut passwords = HashMap::new();
+		for remote in &settings.remotes {
+			match config.secret_store.get(&remote_secret_key(&remote.id)) {
+				Ok(Some(password)) => {
+					passwords.insert(remote.id.clone(), password);
+				}
+				Ok(None) => {}
+				Err(error) => {
+					startup_warning.get_or_insert(format!("Could not read the stored password for {}: {error}", remote.name));
+				}
+			}
+		}
+
+		let audio: Arc<dyn AudioBackend> = match audio_override {
+			Some(audio) => audio,
+			None => {
+				let sink_tx = signal_tx.clone();
+				let sink: AudioSignalSink = Arc::new(move |signal| {
+					let _ = sink_tx.send(Signal::Audio(signal));
+				});
+				Arc::new(spawn_audio_thread(sink, settings.output_device.clone()))
+			}
+		};
+
+		let mut playback = PlaybackState::default();
+		if let Some(current) = queue.current() {
+			playback.duration_ms = current.track.duration_ms.unwrap_or(0);
+		}
+		audio.set_volume(playback.volume);
+		audio.set_paused(true);
+
+		let mut engine = Self {
+			signal_tx,
+			on_snapshot,
+			latest,
+			secret_store: config.secret_store.clone(),
+			audio,
+			settings_path,
+			queue_path,
+			default_cache_dir: config.cache_dir,
+			settings,
+			queue,
+			passwords,
+			cache,
+			cache_info: CacheInfo::default(),
+			cache_jobs: HashSet::new(),
+			playback,
+			session_counter: 0,
+			active_audio_session: None,
+			current_start_frame: 0,
+			position_base_ms: 0,
+			awaiting_start: true,
+			audio_devices: Vec::new(),
+			active_output_device: None,
+			explorer_location: None,
+			explorer_title: String::new(),
+			explorer_breadcrumbs: Vec::new(),
+			explorer_entries: Vec::new(),
+			explorer_loading: false,
+			explorer_error: None,
+			explorer_seq: 0,
+			back_stack: Vec::new(),
+			forward_stack: Vec::new(),
+			notice: None,
+			notice_id: 0,
+			startup_warning,
+			revision: 0,
+			last_emitted_position_ms: 0,
+		};
+		engine.refresh_cache_info();
+		if let Some(warning) = engine.startup_warning.take() {
+			engine.notify(NoticeKind::Error, warning);
+		}
+		engine
+	}
+
+	fn shutdown(&mut self) {
+		self.audio.shutdown();
+	}
+
+	async fn run(&mut self, mut commands: UnboundedReceiver<Command>, mut signals: UnboundedReceiver<Signal>) {
+		let mut ticker = tokio::time::interval(TICK_INTERVAL);
+		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		loop {
+			tokio::select! {
+				command = commands.recv() => {
+					match command {
+						Some(Command::Shutdown) | None => break,
+						Some(command) => self.handle_command(command).await,
+					}
+				}
+				signal = signals.recv() => {
+					match signal {
+						Some(signal) => self.handle_signal(signal),
+						None => break,
+					}
+				}
+				_ = ticker.tick() => self.handle_tick(),
+			}
+		}
+	}
+
+	fn notify(&mut self, kind: NoticeKind, message: impl Into<String>) {
+		self.notice_id += 1;
+		self.notice = Some(NoticeState {
+			notice: Notice {
+				id: self.notice_id,
+				kind,
+				message: message.into(),
+			},
+			created: Instant::now(),
+		});
+	}
+
+	fn refresh_cache_info(&mut self) {
+		let (used_bytes, entries) = self.cache.stats();
+		self.cache_info = CacheInfo {
+			dir: self.cache.dir().to_path_buf(),
+			used_bytes,
+			limit_mb: self.settings.cache_limit_mb,
+			entries,
+		};
+	}
+
+	fn emit(&mut self) {
+		self.tick_position();
+		self.refresh_cache_info();
+		self.revision += 1;
+		let snapshot = Arc::new(AppSnapshot {
+			revision: self.revision,
+			queue: self.queue.snapshot(),
+			playback: self.playback.clone(),
+			explorer: ExplorerSnapshot {
+				location: self.explorer_location.clone(),
+				title: self.explorer_title.clone(),
+				breadcrumbs: self.explorer_breadcrumbs.clone(),
+				entries: self.explorer_entries.clone(),
+				loading: self.explorer_loading,
+				error: self.explorer_error.clone(),
+				can_go_back: !self.back_stack.is_empty(),
+				can_go_forward: !self.forward_stack.is_empty(),
+			},
+			settings: self.settings.clone(),
+			audio_devices: self.audio_devices.clone(),
+			active_output_device: self.active_output_device.clone(),
+			cache: self.cache_info.clone(),
+			notice: self.notice.as_ref().map(|state| state.notice.clone()),
+			version: APP_VERSION.to_string(),
+		});
+		self.last_emitted_position_ms = snapshot.playback.position_ms;
+		{
+			let mut latest = self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+			*latest = snapshot.clone();
+		}
+		(self.on_snapshot)(snapshot);
+	}
+
+	fn tick_position(&mut self) {
+		if self.playback.status != PlaybackStatus::Playing || self.awaiting_start || self.active_audio_session.is_none() {
+			return;
+		}
+		let rate = self.audio.sample_rate().max(1) as u64;
+		let played = self.audio.played_frames();
+		let delta_frames = played.saturating_sub(self.current_start_frame);
+		let delta_ms = delta_frames.saturating_mul(1000) / rate;
+		let mut position = self.position_base_ms.saturating_add(delta_ms);
+		if self.playback.duration_ms > 0 {
+			position = position.min(self.playback.duration_ms);
+		}
+		self.playback.position_ms = position;
+	}
+
+	fn handle_tick(&mut self) {
+		let previous_position = self.playback.position_ms;
+		self.tick_position();
+		let mut changed = false;
+		if let Some(state) = &self.notice {
+			if state.created.elapsed() >= NOTICE_LIFETIME {
+				self.notice = None;
+				changed = true;
+			}
+		}
+		if (
+			self.playback.status == PlaybackStatus::Playing
+			&& self.playback.position_ms.abs_diff(self.last_emitted_position_ms) >= POSITION_EMIT_STEP_MS
+			&& self.playback.position_ms != previous_position
+		) {
+			changed = true;
+		}
+		if changed {
+			self.emit();
+		}
+	}
+
+	fn save_settings(&mut self) {
+		if let Err(error) = write_json(&self.settings_path, &self.settings) {
+			self.notify(NoticeKind::Error, format!("Could not save settings: {error}"));
+		}
+	}
+
+	fn save_queue(&mut self) {
+		if let Err(error) = write_json(&self.queue_path, &self.queue.to_persisted()) {
+			self.notify(NoticeKind::Error, format!("Could not save the queue: {error}"));
+		}
+	}
+
+	fn effective_volume(&self) -> f32 {
+		if self.playback.muted { 0.0 } else { self.playback.volume }
+	}
+
+	fn enrich_track(&self, track: &mut Track) {
+		let TrackLocator::Local { path } = &track.locator else {
+			return;
+		};
+		use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
+		let Ok(tagged) = lofty::read_from_path(path) else {
+			return;
+		};
+		if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+			track.title = tag.title().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+			track.artist = tag.artist().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+			track.album = tag.album().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+		}
+		let millis = tagged.properties().duration().as_millis();
+		if millis > 0 {
+			track.duration_ms = Some(millis.min(u64::MAX as u128) as u64);
+		}
+	}
+
+	fn resolve_plan_item(&self, entry: &QueueEntry) -> PlanItem {
+		let (source, duration_ms) = match &entry.track.locator {
+			TrackLocator::Local { path } => (
+				StreamSource::Local { path: path.clone() },
+				entry.track.duration_ms,
+			),
+			TrackLocator::WebDav { server_id, url } => {
+				if let Some(cached) = self.cache.cached_path(&entry.track) {
+					(StreamSource::Local { path: cached }, entry.track.duration_ms)
+				} else {
+					let username = (
+						self
+						. settings
+						. remotes
+						. iter()
+						. find(|remote| &remote.id == server_id)
+						. map(|remote| remote.username.clone())
+						. unwrap_or_default()
+					);
+					let password = self.passwords.get(server_id).cloned().unwrap_or_default();
+					(
+						StreamSource::WebDav {
+							url: url.clone(),
+							username,
+							password,
+						},
+						entry.track.duration_ms,
+					)
+				}
+			}
+		};
+		PlanItem {
+			queue_id: entry.id,
+			track: entry.track.clone(),
+			source,
+			duration_ms,
+		}
+	}
+
+	fn build_plan(&self, session: u64, start_ms: u64) -> Option<AudioPlan> {
+		let current = self.queue.current()?;
+		let (upcoming, cycle) = self.queue.upcoming_plan();
+		Some(AudioPlan {
+			session,
+			current: self.resolve_plan_item(&current),
+			upcoming: upcoming.iter().map(|entry| self.resolve_plan_item(entry)).collect(),
+			cycle,
+			start_ms,
+		})
+	}
+
+	fn load_current(&mut self, start_ms: u64, status: PlaybackStatus) {
+		let Some(current) = self.queue.current() else {
+			return;
+		};
+		self.session_counter += 1;
+		let session = self.session_counter;
+		self.active_audio_session = Some(session);
+		self.playback.status = status;
+		self.playback.position_ms = start_ms;
+		self.playback.duration_ms = current.track.duration_ms.unwrap_or(0);
+		self.position_base_ms = start_ms;
+		self.current_start_frame = self.audio.played_frames();
+		self.awaiting_start = true;
+		self.audio.set_paused(status != PlaybackStatus::Playing);
+		if let Some(plan) = self.build_plan(session, start_ms) {
+			self.audio.send(AudioCommand::Load(plan));
+		}
+		self.schedule_cache_download(&current);
+	}
+
+	fn send_plan_update(&mut self) {
+		if self.playback.status == PlaybackStatus::Stopped {
+			return;
+		}
+		let Some(session) = self.active_audio_session else {
+			return;
+		};
+		if let Some(plan) = self.build_plan(session, 0) {
+			self.audio.send(AudioCommand::Load(plan));
+		}
+	}
+
+	fn stop_transport(&mut self) {
+		self.audio.send(AudioCommand::Stop);
+		self.audio.set_paused(true);
+		self.active_audio_session = None;
+		self.awaiting_start = true;
+		self.position_base_ms = 0;
+		self.playback.status = PlaybackStatus::Stopped;
+		self.playback.position_ms = 0;
+	}
+
+	fn schedule_cache_download(&mut self, entry: &QueueEntry) {
+		let TrackLocator::WebDav { server_id, url } = &entry.track.locator else {
+			return;
+		};
+		let destination = self.cache.path_for(server_id, url, &entry.track.name);
+		if destination.is_file() {
+			return;
+		}
+		let key = destination.to_string_lossy().into_owned();
+		if !self.cache_jobs.insert(key.clone()) {
+			return;
+		}
+		let Some(remote) = self.settings.remotes.iter().find(|remote| &remote.id == server_id).cloned() else {
+			self.cache_jobs.remove(&key);
+			return;
+		};
+		let password = self.passwords.get(server_id).cloned().unwrap_or_default();
+		let track = entry.track.clone();
+		let signal_tx = self.signal_tx.clone();
+		tokio::spawn(async move {
+			let result = download_to_cache(&remote, &password, &track, &destination).await;
+			let _ = signal_tx.send(Signal::CacheFinished {
+				key,
+				path: destination,
+				result,
+			});
+		});
+	}
+
+	async fn handle_command(&mut self, command: Command) {
+		match command {
+			Command::OpenLocation(location) => {
+				self.navigate(location, true, true);
+			}
+			Command::GoBack => {
+				if let Some(previous) = self.back_stack.pop() {
+					if let Some(current) = self.explorer_location.take() {
+						self.forward_stack.push(current);
+					}
+					self.load_explorer(previous);
+				}
+			}
+			Command::GoForward => {
+				if let Some(next) = self.forward_stack.pop() {
+					if let Some(current) = self.explorer_location.take() {
+						self.back_stack.push(current);
+					}
+					self.load_explorer(next);
+				}
+			}
+			Command::RefreshExplorer => {
+				if let Some(location) = self.explorer_location.clone() {
+					self.load_explorer(location);
+				}
+			}
+			Command::PlayNow { mut track } => {
+				self.tick_position();
+				self.enrich_track(&mut track);
+				if let Some(id) = self.queue.play_now(&[track]) {
+					self.queue.jump_to(id);
+					self.save_queue();
+					self.load_current(0, PlaybackStatus::Playing);
+					self.emit();
+				}
+			}
+			Command::PlayNext { mut track } => {
+				self.tick_position();
+				self.enrich_track(&mut track);
+				let ids = self.queue.play_next(&[track]);
+				if !ids.is_empty() {
+					self.save_queue();
+					self.send_plan_update();
+					self.emit();
+				}
+			}
+			Command::AddToQueue { mut track } => {
+				self.tick_position();
+				self.enrich_track(&mut track);
+				let ids = self.queue.add_to_queue(&[track]);
+				if !ids.is_empty() {
+					self.save_queue();
+					self.send_plan_update();
+					self.emit();
+				}
+			}
+			Command::PlayQueueItem { queue_id } => {
+				if self.queue.jump_to(queue_id).is_some() {
+					self.tick_position();
+					self.save_queue();
+					self.load_current(0, PlaybackStatus::Playing);
+					self.emit();
+				}
+			}
+			Command::RemoveQueueItem { queue_id } => {
+				self.remove_queue_item(queue_id);
+			}
+			Command::MoveQueueItem { queue_id, to_index } => {
+				self.tick_position();
+				if self.queue.move_item(queue_id, to_index) {
+					self.save_queue();
+					self.send_plan_update();
+					self.emit();
+				}
+			}
+			Command::ClearQueue => {
+				self.clear_queue();
+			}
+			Command::PlayPause => {
+				self.toggle_play_pause();
+			}
+			Command::Next => {
+				self.next_track();
+			}
+			Command::Previous => {
+				self.previous_track();
+			}
+			Command::Seek { position_ms } => {
+				self.seek(position_ms);
+			}
+			Command::SetVolume { volume } => {
+				self.playback.volume = volume.clamp(0.0, 1.0);
+				if self.playback.volume > 0.0 {
+					self.playback.muted = false;
+				}
+				self.audio.set_volume(self.effective_volume());
+				self.emit();
+			}
+			Command::ToggleMute => {
+				self.playback.muted = !self.playback.muted;
+				self.audio.set_volume(self.effective_volume());
+				self.emit();
+			}
+			Command::ToggleShuffle => {
+				self.toggle_shuffle();
+			}
+			Command::CycleRepeat => {
+				self.queue.cycle_repeat();
+				self.save_queue();
+				self.send_plan_update();
+				self.emit();
+			}
+			Command::AddLocalRoot { path } => {
+				self.add_local_root(&path);
+			}
+			Command::RemoveLocalRoot { id } => {
+				self.remove_local_root(&id);
+			}
+			Command::SaveRemote { id, name, url, username, password } => {
+				self.save_remote(id, name, url, username, password);
+			}
+			Command::RemoveRemote { id } => {
+				self.remove_remote(&id);
+			}
+			Command::TestRemote { id, name, url, username, password } => {
+				self.test_remote(id, name, url, username, password);
+			}
+			Command::SetOutputDevice { name } => {
+				self.settings.output_device = Some(name.clone());
+				self.save_settings();
+				self.audio.send(AudioCommand::SetDevice(Some(name)));
+				self.emit();
+			}
+			Command::SetCacheLimit { limit_mb } => {
+				self.set_cache_limit(limit_mb);
+			}
+			Command::SetCacheDir { path } => {
+				self.set_cache_dir(path);
+			}
+			Command::DismissNotice { id } => {
+				if self.notice.as_ref().is_some_and(|state| state.notice.id == id) {
+					self.notice = None;
+					self.emit();
+				}
+			}
+			Command::Shutdown => {}
+		}
+	}
+
+	fn remove_queue_item(&mut self, queue_id: u64) {
+		self.tick_position();
+		let previous_status = self.playback.status;
+		let outcome = self.queue.remove(queue_id);
+		if !outcome.removed {
+			return;
+		}
+		self.save_queue();
+		if outcome.current_removed {
+			match (outcome.new_current, self.queue.current()) {
+				(Some(_), Some(current)) => match previous_status {
+					PlaybackStatus::Playing => self.load_current(0, PlaybackStatus::Playing),
+					PlaybackStatus::Paused => self.load_current(0, PlaybackStatus::Paused),
+					PlaybackStatus::Stopped => {
+						self.stop_transport();
+						self.playback.duration_ms = current.track.duration_ms.unwrap_or(0);
+					}
+				},
+				_ => {
+					self.stop_transport();
+					self.playback.duration_ms = 0;
+				}
+			}
+		} else {
+			self.send_plan_update();
+		}
+		self.emit();
+	}
+
+	fn clear_queue(&mut self) {
+		if self.queue.is_empty() {
+			return;
+		}
+		self.queue.clear();
+		self.save_queue();
+		self.stop_transport();
+		self.playback.duration_ms = 0;
+		self.emit();
+	}
+
+	fn toggle_play_pause(&mut self) {
+		self.tick_position();
+		match self.playback.status {
+			PlaybackStatus::Playing => {
+				self.playback.status = PlaybackStatus::Paused;
+				self.audio.set_paused(true);
+				self.emit();
+			}
+			PlaybackStatus::Paused => {
+				self.playback.status = PlaybackStatus::Playing;
+				self.audio.set_paused(false);
+				if self.active_audio_session.is_none() {
+					let start = self.playback.position_ms;
+					self.load_current(start, PlaybackStatus::Playing);
+				}
+				self.emit();
+			}
+			PlaybackStatus::Stopped => {
+				if self.queue.current().is_none() {
+					if let Some(first) = self.queue.first_id() {
+						self.queue.jump_to(first);
+					}
+				}
+				if self.queue.current().is_none() {
+					self.notify(NoticeKind::Info, "The queue is empty. Add a track from a folder first.");
+					self.emit();
+					return;
+				}
+				let start = self.playback.position_ms;
+				self.load_current(start, PlaybackStatus::Playing);
+				self.emit();
+			}
+		}
+	}
+
+	fn next_track(&mut self) {
+		self.tick_position();
+		if let Some(next_id) = self.queue.next_id() {
+			self.queue.jump_to(next_id);
+			self.save_queue();
+			self.load_current(0, PlaybackStatus::Playing);
+			self.emit();
+		}
+	}
+
+	fn previous_track(&mut self) {
+		self.tick_position();
+		let Some(current) = self.queue.current() else {
+			return;
+		};
+		let status = self.playback.status;
+		if self.playback.position_ms >= 3000 {
+			match status {
+				PlaybackStatus::Stopped => {
+					self.playback.position_ms = 0;
+				}
+				_ => {
+					self.load_current(0, status);
+				}
+			}
+			self.emit();
+			return;
+		}
+		if let Some(previous_id) = self.queue.previous_id() {
+			self.queue.jump_to(previous_id);
+			self.save_queue();
+			match status {
+				PlaybackStatus::Stopped => {
+					self.playback.position_ms = 0;
+					self.playback.duration_ms = self.queue.current().and_then(|entry| entry.track.duration_ms).unwrap_or(0);
+				}
+				_ => {
+					self.load_current(0, status);
+				}
+			}
+		} else if status != PlaybackStatus::Stopped {
+			let _ = current;
+			self.load_current(0, status);
+		} else {
+			self.playback.position_ms = 0;
+		}
+		self.emit();
+	}
+
+	fn seek(&mut self, position_ms: u64) {
+		self.tick_position();
+		if self.queue.current().is_none() {
+			return;
+		}
+		let target = if self.playback.duration_ms > 0 { position_ms.min(self.playback.duration_ms) } else { position_ms };
+		self.playback.position_ms = target;
+		match self.playback.status {
+			PlaybackStatus::Stopped => {
+				self.position_base_ms = target;
+			}
+			PlaybackStatus::Playing => {
+				self.load_current(target, PlaybackStatus::Playing);
+			}
+			PlaybackStatus::Paused => {
+				self.load_current(target, PlaybackStatus::Paused);
+			}
+		}
+		self.emit();
+	}
+
+	fn toggle_shuffle(&mut self) {
+		self.tick_position();
+		let enabled = !self.queue.shuffle_enabled();
+		self.queue.set_shuffle(enabled, crate::queue::shuffle_seed());
+		self.save_queue();
+		self.send_plan_update();
+		self.emit();
+	}
+
+	fn add_local_root(&mut self, input: &str) {
+		let trimmed = input.trim().trim_matches('"').trim();
+		if trimmed.is_empty() {
+			self.notify(NoticeKind::Error, "Enter the path of a music folder.");
+			self.emit();
+			return;
+		}
+		let raw_path = PathBuf::from(trimmed);
+		if !raw_path.is_dir() {
+			self.notify(NoticeKind::Error, format!("Folder not found: {trimmed}"));
+			self.emit();
+			return;
+		}
+		let path = std::path::absolute(&raw_path).unwrap_or(raw_path);
+		let duplicate = (
+			self
+			. settings
+			. local_roots
+			. iter()
+			. any(|root| path_key(&root.path) == path_key(&path))
+		);
+		if duplicate {
+			self.notify(NoticeKind::Info, "That folder is already in Local.");
+			self.emit();
+			return;
+		}
+		let name = (
+			path
+			.file_name()
+			. map(|value| value.to_string_lossy().into_owned())
+			.filter(|value| !value.is_empty())
+			.unwrap_or_else(|| path.to_string_lossy().into_owned())
+		);
+		self.settings.local_roots.push(LocalRoot {
+			id: uuid::Uuid::new_v4().to_string(),
+			name: name.clone(),
+			path,
+		});
+		self.save_settings();
+		self.notify(NoticeKind::Success, format!("Added folder “{name}”."));
+		self.emit();
+	}
+
+	fn remove_local_root(&mut self, id: &str) {
+		let before = self.settings.local_roots.len();
+		self.settings.local_roots.retain(|root| root.id != id);
+		if self.settings.local_roots.len() == before {
+			return;
+		}
+		self.save_settings();
+		self.back_stack.retain(|location| location.local_root_id() != Some(id));
+		self.forward_stack.retain(|location| location.local_root_id() != Some(id));
+		if self.explorer_location.as_ref().and_then(ExplorerLocation::local_root_id) == Some(id) {
+			self.reset_explorer();
+		}
+		self.notify(NoticeKind::Success, "Removed the folder from Local.");
+		self.emit();
+	}
+
+	fn save_remote(&mut self, id: Option<String>, name: String, url: String, username: String, password: String) {
+		let normalized = match webdav::normalize_remote_url(&url) {
+			Ok(url) => url,
+			Err(error) => {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+				return;
+			}
+		};
+		let existing = id.and_then(|id| self.settings.remotes.iter().find(|remote| remote.id == id).cloned());
+		let remote_id = existing.as_ref().map(|remote| remote.id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+		let fallback_name = (
+			url::Url::parse(&normalized)
+			. ok()
+			. and_then(|parsed| parsed.host_str().map(str::to_string))
+			. unwrap_or_else(|| "WebDAV".to_string())
+		);
+		let trimmed_name = name.trim();
+		let display_name = if trimmed_name.is_empty() { fallback_name } else { trimmed_name.to_string() };
+		let trimmed_username = username.trim().to_string();
+		let secret_key = remote_secret_key(&remote_id);
+
+		if !password.is_empty() {
+			if let Err(error) = self.secret_store.set(&secret_key, &password) {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+				return;
+			}
+			self.passwords.insert(remote_id.clone(), password);
+		} else if existing.is_some() {
+			if let Ok(Some(saved)) = self.secret_store.get(&secret_key) {
+				self.passwords.insert(remote_id.clone(), saved);
+			}
+		}
+
+		let config = RemoteConfig {
+			id: remote_id.clone(),
+			name: display_name.clone(),
+			url: normalized,
+			username: trimmed_username,
+		};
+		match self.settings.remotes.iter_mut().find(|remote| remote.id == remote_id) {
+			Some(slot) => *slot = config,
+			None => self.settings.remotes.push(config),
+		}
+		self.save_settings();
+		self.notify(NoticeKind::Success, format!("Saved connection “{display_name}”."));
+		self.emit();
+	}
+
+	fn remove_remote(&mut self, id: &str) {
+		let before = self.settings.remotes.len();
+		self.settings.remotes.retain(|remote| remote.id != id);
+		if self.settings.remotes.len() == before {
+			return;
+		}
+		self.passwords.remove(id);
+		if let Err(error) = self.secret_store.delete(&remote_secret_key(id)) {
+			log::warn!("could not remove remote credential: {error}");
+		}
+		self.back_stack.retain(|location| location.webdav_server_id() != Some(id));
+		self.forward_stack.retain(|location| location.webdav_server_id() != Some(id));
+		if self.explorer_location.as_ref().and_then(ExplorerLocation::webdav_server_id) == Some(id) {
+			self.reset_explorer();
+		}
+		self.save_settings();
+		self.notify(NoticeKind::Success, "Removed the WebDAV connection.");
+		self.emit();
+	}
+
+	fn test_remote(&mut self, id: Option<String>, name: String, url: String, username: String, password: String) {
+		let normalized = match webdav::normalize_remote_url(&url) {
+			Ok(url) => url,
+			Err(error) => {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+				return;
+			}
+		};
+		let effective_password = if !password.is_empty() {
+			password
+		} else if let Some(id) = id.as_deref() {
+			self.passwords.get(id).cloned().unwrap_or_default()
+		} else {
+			String::new()
+		};
+		let label = if name.trim().is_empty() {
+			(
+				url::Url::parse(&normalized)
+				. ok()
+				. and_then(|parsed| parsed.host_str().map(str::to_string))
+				.unwrap_or_else(|| "WebDAV".to_string())
+			)
+		} else {
+			name.trim().to_string()
+		};
+		let signal_tx = self.signal_tx.clone();
+		let username = username.trim().to_string();
+		let test_label = label.clone();
+		tokio::spawn(async move {
+			let result = webdav::test_connection(&normalized, &username, &effective_password).await;
+			let _ = signal_tx.send(Signal::RemoteTested {
+				label: test_label,
+				result,
+			});
+		});
+		self.notify(NoticeKind::Info, format!("Testing connection “{label}”…"));
+		self.emit();
+	}
+
+	fn set_cache_limit(&mut self, limit_mb: u64) {
+		let clamped = limit_mb.clamp(MIN_CACHE_LIMIT_MB, MAX_CACHE_LIMIT_MB);
+		self.settings.cache_limit_mb = clamped;
+		self.cache.set_limit_mb(clamped);
+		let keep = self
+		. queue
+		. current()
+		. and_then(|entry| self.cache.cached_path(&entry.track));
+		if let Err(error) = self.cache.prune(keep.as_deref()) {
+			self.notify(NoticeKind::Error, error);
+		}
+		self.save_settings();
+		self.refresh_cache_info();
+		self.emit();
+	}
+
+	fn set_cache_dir(&mut self, input: Option<String>) {
+		let new_dir = match input {
+			Some(raw) if !raw.trim().trim_matches('"').trim().is_empty() => {
+				let trimmed = raw.trim().trim_matches('"').trim();
+				let path = std::path::absolute(PathBuf::from(trimmed)).unwrap_or_else(|_| PathBuf::from(trimmed));
+				if let Err(error) = std::fs::create_dir_all(&path) {
+					self.notify(NoticeKind::Error, format!("Could not use that cache folder: {error}"));
+					self.emit();
+					return;
+				}
+				self.settings.cache_dir = Some(path.clone());
+				path
+			}
+			_ => {
+				self.settings.cache_dir = None;
+				self.default_cache_dir.clone()
+			}
+		};
+		self.cache.set_dir(new_dir);
+		if let Err(error) = self.cache.ensure_dir() {
+			self.notify(NoticeKind::Error, error);
+		}
+		self.cache.cleanup_partials();
+		self.save_settings();
+		self.refresh_cache_info();
+		self.notify(NoticeKind::Info, "Cache folder updated. Existing cached files stay in the old folder.");
+		self.emit();
+	}
+
+	fn reset_explorer(&mut self) {
+		self.explorer_location = None;
+		self.explorer_title.clear();
+		self.explorer_breadcrumbs.clear();
+		self.explorer_entries.clear();
+		self.explorer_loading = false;
+		self.explorer_error = None;
+		self.explorer_seq += 1;
+	}
+
+	fn navigate(&mut self, location: ExplorerLocation, push_history: bool, clear_forward: bool) {
+		if push_history {
+			let same = self.explorer_location.as_ref() == Some(&location);
+			if !same {
+				if let Some(current) = self.explorer_location.clone() {
+					self.back_stack.push(current);
+				}
+			}
+			if clear_forward {
+				self.forward_stack.clear();
+			}
+		}
+		self.load_explorer(location);
+	}
+
+	fn describe_location(&self, location: &ExplorerLocation) -> LocationDescription {
+		match location {
+			ExplorerLocation::Local { root_id, relative } => {
+				let Some(root) = self.settings.local_roots.iter().find(|root| &root.id == root_id) else {
+					return LocationDescription {
+						title: "Local".to_string(),
+						breadcrumbs: Vec::new(),
+						prepared: Err("This folder is no longer in Local. Add it again in Settings.".to_string()),
+					};
+				};
+				let mut breadcrumbs = vec![Breadcrumb {
+					name: root.name.clone(),
+					location: Some(ExplorerLocation::Local {
+						root_id: root_id.clone(),
+						relative: String::new(),
+					}),
+				}];
+				let mut title = root.name.clone();
+				let mut accumulated = String::new();
+				for part in relative.split('/').filter(|part| !part.is_empty()) {
+					if !accumulated.is_empty() {
+						accumulated.push('/');
+					}
+					accumulated.push_str(part);
+					title = part.to_string();
+					breadcrumbs.push(Breadcrumb {
+						name: title.clone(),
+						location: Some(ExplorerLocation::Local {
+							root_id: root_id.clone(),
+							relative: accumulated.clone(),
+						}),
+					});
+				}
+				let request = ListRequest::Local {
+					root_id: root_id.clone(),
+					root_path: root.path.clone(),
+					relative: relative.clone(),
+				};
+				LocationDescription {
+					title,
+					breadcrumbs,
+					prepared: Ok(request),
+				}
+			}
+			ExplorerLocation::WebDav { server_id, url, crumbs } => {
+				let Some(server) = self.settings.remotes.iter().find(|remote| &remote.id == server_id) else {
+					return LocationDescription {
+						title: "Remote".to_string(),
+						breadcrumbs: Vec::new(),
+						prepared: Err("This WebDAV connection is no longer configured.".to_string()),
+					};
+				};
+				let mut breadcrumbs = Vec::new();
+				let mut initial_crumbs = crumbs.clone();
+				if initial_crumbs.first().map(|crumb| crumb.url.as_str()) != Some(server.url.as_str()) {
+					initial_crumbs.insert(0, Crumb {
+						name: server.name.clone(),
+						url: server.url.clone(),
+					});
+				}
+				for index in 0..initial_crumbs.len() {
+					let prefix = initial_crumbs[..=index].to_vec();
+					let is_server_root = initial_crumbs[index].url == server.url;
+					let name = if is_server_root { server.name.clone() } else { initial_crumbs[index].name.clone() };
+					breadcrumbs.push(Breadcrumb {
+						name,
+						location: Some(ExplorerLocation::WebDav {
+							server_id: server_id.clone(),
+							url: initial_crumbs[index].url.clone(),
+							crumbs: prefix,
+						}),
+					});
+				}
+				let title = breadcrumbs.last().map(|crumb| crumb.name.clone()).unwrap_or_else(|| server.name.clone());
+				let request = ListRequest::WebDav {
+					server_id: server_id.clone(),
+					url: url.clone(),
+					username: server.username.clone(),
+					password: self.passwords.get(server_id).cloned().unwrap_or_default(),
+					crumbs: initial_crumbs,
+				};
+				LocationDescription {
+					title,
+					breadcrumbs,
+					prepared: Ok(request),
+				}
+			}
+		}
+	}
+
+	fn load_explorer(&mut self, location: ExplorerLocation) {
+		self.explorer_location = Some(location.clone());
+		self.explorer_loading = true;
+		self.explorer_error = None;
+		self.explorer_entries.clear();
+		let description = self.describe_location(&location);
+		self.explorer_title = description.title;
+		self.explorer_breadcrumbs = description.breadcrumbs;
+		self.explorer_seq += 1;
+		let seq = self.explorer_seq;
+		match description.prepared {
+			Ok(request) => {
+				let signal_tx = self.signal_tx.clone();
+				tokio::spawn(async move {
+					let result = run_listing(request).await;
+					let _ = signal_tx.send(Signal::ExplorerLoaded { seq, result });
+				});
+			}
+			Err(error) => {
+				self.explorer_loading = false;
+				self.explorer_error = Some(error);
+			}
+		}
+		self.emit();
+	}
+
+	fn handle_signal(&mut self, signal: Signal) {
+		match signal {
+			Signal::ExplorerLoaded { seq, result } => {
+				if seq != self.explorer_seq {
+					return;
+				}
+				self.explorer_loading = false;
+				match result {
+					Ok(entries) => {
+						self.explorer_entries = entries;
+						self.explorer_error = None;
+					}
+					Err(error) => {
+						self.explorer_entries.clear();
+						self.explorer_error = Some(error);
+					}
+				}
+				self.emit();
+			}
+			Signal::Audio(signal) => {
+				self.handle_audio_signal(signal);
+			}
+			Signal::RemoteTested { label, result } => {
+				match result {
+					Ok(()) => self.notify(NoticeKind::Success, format!("Connected to “{label}”.")),
+					Err(error) => self.notify(NoticeKind::Error, error),
+				}
+				self.emit();
+			}
+			Signal::CacheFinished { key, path, result } => {
+				self.cache_jobs.remove(&key);
+				match result {
+					Ok(()) => {
+						self.cache.touch_cached(&path);
+						let keep = (
+							self.queue
+							. current()
+							. and_then(|entry| self.cache.cached_path(&entry.track))
+						);
+						if let Err(error) = self.cache.prune(keep.as_deref()) {
+							log::warn!("could not prune cache: {error}");
+						}
+						self.emit();
+					}
+					Err(error) => log::warn!("cache download failed: {error}"),
+				}
+			}
+		}
+	}
+
+	fn handle_audio_signal(&mut self, signal: AudioSignal) {
+		match signal {
+			AudioSignal::Ready { active_device, devices, error } => {
+				self.audio_devices = devices;
+				self.active_output_device = active_device;
+				if let Some(error) = error {
+					log::warn!("audio output initialization: {error}");
+					self.notify(NoticeKind::Error, error);
+				}
+				self.emit();
+			}
+			AudioSignal::DeviceChanged { active_device, devices, error } => {
+				self.audio_devices = devices;
+				let active = active_device.clone();
+				self.active_output_device = active_device;
+				if let Some(error) = error {
+					self.notify(NoticeKind::Error, error);
+					self.stop_transport();
+					self.playback.duration_ms = 0;
+				} else if self.playback.status != PlaybackStatus::Stopped && self.queue.current().is_some() {
+					let position = self.playback.position_ms;
+					let status = self.playback.status;
+					self.active_audio_session = None;
+					self.load_current(position, status);
+				}
+				if let Some(name) = active {
+					self.notify(NoticeKind::Info, format!("Audio output: {name}"));
+				}
+				self.emit();
+			}
+			AudioSignal::TrackStarted {
+				session,
+				queue_id,
+				start_frame,
+				start_ms,
+				duration_ms,
+			} => {
+				if self.active_audio_session != Some(session) {
+					return;
+				}
+				let Some(_) = self.queue.on_started(queue_id) else {
+					return;
+				};
+				let Some(current) = self.queue.current() else {
+					return;
+				};
+				if current.id != queue_id {
+					return;
+				}
+				self.playback.duration_ms = duration_ms.or(current.track.duration_ms).unwrap_or(0);
+				self.playback.position_ms = start_ms;
+				self.position_base_ms = start_ms;
+				self.current_start_frame = start_frame;
+				self.awaiting_start = false;
+				if let Some(cached) = self.cache.cached_path(&current.track) {
+					self.cache.touch_cached(&cached);
+				}
+				self.save_queue();
+				self.schedule_cache_download(&current);
+				self.emit();
+			}
+			AudioSignal::Ended { session } => {
+				if self.active_audio_session != Some(session) {
+					return;
+				}
+				self.active_audio_session = None;
+				self.playback.status = PlaybackStatus::Stopped;
+				self.playback.position_ms = 0;
+				self.position_base_ms = 0;
+				self.awaiting_start = true;
+				self.audio.set_paused(true);
+				self.emit();
+			}
+			AudioSignal::TrackError { session, queue_id, message, active } => {
+				if active {
+					if self.active_audio_session != Some(session) {
+						return;
+					}
+					self.active_audio_session = None;
+					self.playback.status = PlaybackStatus::Stopped;
+					self.playback.position_ms = 0;
+					self.position_base_ms = 0;
+					self.awaiting_start = true;
+					self.audio.set_paused(true);
+					let label = (
+						self
+						. queue
+						. item(queue_id)
+						. map(|entry| entry.track.display_title().to_string())
+						.unwrap_or_else(|| "this track".to_string())
+					);
+					self.notify(NoticeKind::Error, format!("Could not play “{label}”: {message}"));
+					self.emit();
+				} else if self.active_audio_session == Some(session) {
+					self.notify(NoticeKind::Error, format!("Skipped a queued track: {message}"));
+					self.emit();
+				}
+			}
+		}
+	}
+}
+
+struct LocationDescription {
+	title: String,
+	breadcrumbs: Vec<Breadcrumb>,
+	prepared: Result<ListRequest, String>,
+}
+
+async fn run_listing(request: ListRequest) -> Result<Vec<ExplorerEntry>, String> {
+	match request {
+		ListRequest::Local {
+			root_id,
+			root_path,
+			relative,
+		} => {
+			tokio::task::spawn_blocking(move || list_local_entries(&root_id, &root_path, &relative))
+			. await
+			.map_err(|error| format!("folder listing task failed: {error}"))?
+		}
+		ListRequest::WebDav {
+			server_id,
+			url,
+			username,
+			password,
+			crumbs,
+		} => {
+			let raw_entries = webdav::list_remote(&url, &username, &password).await?;
+			let mut entries = Vec::new();
+			for raw in raw_entries {
+				if raw.is_dir {
+					let mut child_crumbs = crumbs.clone();
+					child_crumbs.push(Crumb {
+						name: raw.name.clone(),
+						url: raw.url.clone(),
+					});
+					let location = ExplorerLocation::WebDav {
+						server_id: server_id.clone(),
+						url: raw.url,
+						crumbs: child_crumbs,
+					};
+					entries.push(ExplorerEntry::folder(raw.name, location));
+				} else {
+					let audio_content_type = raw.content_type.as_deref().is_some_and(|value| value.to_ascii_lowercase().starts_with("audio/"));
+					if is_audio_file(&raw.name) || audio_content_type {
+						entries.push(ExplorerEntry::track(Track::webdav(&server_id, &raw.url, &raw.name)));
+					}
+				}
+			}
+			entries.sort_by(|left, right| {
+				let left_folder = left.kind == ExplorerEntryKind::Folder;
+				let right_folder = right.kind == ExplorerEntryKind::Folder;
+				right_folder
+				. cmp(&left_folder)
+				. then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+			});
+			Ok(entries)
+		}
+	}
+}
+
+fn list_local_entries(root_id: &str, root_path: &Path, relative: &str) -> Result<Vec<ExplorerEntry>, String> {
+	let mut current_path = root_path.to_path_buf();
+	for part in relative.split('/').filter(|part| !part.is_empty()) {
+		if part == "." || part == ".." {
+			return Err("That folder path is not valid.".to_string());
+		}
+		current_path.push(part);
+	}
+	if !current_path.is_dir() {
+		return Err(format!("Folder not found: {}", current_path.display()));
+	}
+	let read_dir = std::fs::read_dir(&current_path).map_err(|error| format!("Could not open {}: {error}", current_path.display()))?;
+	let mut entries = Vec::new();
+	for entry in read_dir {
+		let Ok(entry) = entry else {
+			continue;
+		};
+		let name = entry.file_name().to_string_lossy().into_owned();
+		let path = entry.path();
+		let Ok(metadata) = std::fs::metadata(&path) else {
+			continue;
+		};
+		if metadata.is_dir() {
+			let child_relative = if relative.is_empty() { name.clone() } else { format!("{relative}/{name}") };
+			entries.push(ExplorerEntry::folder(
+				name,
+				ExplorerLocation::Local {
+					root_id: root_id.to_string(),
+					relative: child_relative,
+				},
+			));
+		} else if metadata.is_file() && is_audio_file(&name) {
+			entries.push(ExplorerEntry::track(Track::local(&path)));
+		}
+	}
+	entries.sort_by(|left, right| {
+		let left_folder = left.kind == ExplorerEntryKind::Folder;
+		let right_folder = right.kind == ExplorerEntryKind::Folder;
+		right_folder
+		. cmp(&left_folder)
+		. then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+	});
+	Ok(entries)
+}
+
+fn path_key(path: &Path) -> String {
+	let text = path.to_string_lossy().replace('\\', "/");
+	if cfg!(windows) { text.to_lowercase().trim_end_matches('/').to_string() } else { text.trim_end_matches('/').to_string() }
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+	match std::fs::read(path) {
+		Ok(bytes) => {
+			let value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+			Ok(Some(value))
+		}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+		Err(error) => Err(error.to_string()),
+	}
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+	let parent = path.parent().ok_or_else(|| "path has no parent folder".to_string())?;
+	std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+	let json = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+	let temp = path.with_extension("json.tmp");
+	std::fs::write(&temp, &json).map_err(|error| error.to_string())?;
+	if let Err(first_error) = std::fs::rename(&temp, path) {
+		if path.exists() {
+			std::fs::remove_file(path).map_err(|error| error.to_string())?;
+			std::fs::rename(&temp, path).map_err(|error| format!("{first_error}; retry failed: {error}"))?;
+		} else {
+			return Err(first_error.to_string());
+		}
+	}
+	Ok(())
+}
