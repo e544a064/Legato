@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 use crate::audio::{
 	AudioBackend,
@@ -15,7 +16,13 @@ use crate::audio::{
 	StreamSource,
 	spawn_audio_thread,
 };
-use crate::cache::{CacheManager, MAX_CACHE_LIMIT_MB, MIN_CACHE_LIMIT_MB, download_to_cache};
+use crate::cache::{
+	CacheDownloadOutcome,
+	CacheManager,
+	MAX_CACHE_LIMIT_MB,
+	MIN_CACHE_LIMIT_MB,
+	download_to_cache,
+};
 use crate::model::{
 	APP_VERSION,
 	AppSnapshot,
@@ -46,6 +53,7 @@ use crate::webdav;
 const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const POSITION_EMIT_STEP_MS: u64 = 200;
+const CACHE_PREFETCH_AHEAD: usize = 3;
 
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -215,9 +223,10 @@ pub(crate) enum Signal {
 		result: Result<(), String>,
 	},
 	CacheFinished {
+		job_id: u64,
 		key: String,
 		path: PathBuf,
-		result: Result<(), String>,
+		result: Result<CacheDownloadOutcome, String>,
 	},
 }
 
@@ -241,6 +250,20 @@ struct NoticeState {
 	created: Instant,
 }
 
+struct ActiveCacheJob {
+	id: u64,
+	key: String,
+	path: PathBuf,
+	cancel: oneshot::Sender<()>,
+}
+
+struct PrefetchSlot {
+	key: String,
+	path: PathBuf,
+	track: Track,
+	is_current: bool,
+}
+
 struct Engine {
 	signal_tx: UnboundedSender<Signal>,
 	on_snapshot: Arc<dyn Fn(Arc<AppSnapshot>) + Send + Sync>,
@@ -256,7 +279,9 @@ struct Engine {
 	passwords: HashMap<String, String>,
 	cache: CacheManager,
 	cache_info: CacheInfo,
-	cache_jobs: HashSet<String>,
+	cache_job: Option<ActiveCacheJob>,
+	cache_skipped: HashSet<String>,
+	cache_job_id: u64,
 
 	playback: PlaybackState,
 	session_counter: u64,
@@ -370,7 +395,9 @@ impl Engine {
 			passwords,
 			cache,
 			cache_info: CacheInfo::default(),
-			cache_jobs: HashSet::new(),
+			cache_job: None,
+			cache_skipped: HashSet::new(),
+			cache_job_id: 0,
 			playback,
 			session_counter: 0,
 			active_audio_session: None,
@@ -395,6 +422,7 @@ impl Engine {
 			last_emitted_position_ms: 0,
 		};
 		engine.refresh_cache_info();
+		engine.refresh_cache_prefetch();
 		if let Some(warning) = engine.startup_warning.take() {
 			engine.notify(NoticeKind::Error, warning);
 		}
@@ -647,7 +675,7 @@ impl Engine {
 		if let Some(plan) = self.build_plan(session, start_ms) {
 			self.audio.send(AudioCommand::Load(plan));
 		}
-		self.schedule_cache_download(&current);
+		self.reset_cache_prefetch();
 	}
 
 	fn send_plan_update(&mut self) {
@@ -672,35 +700,175 @@ impl Engine {
 		self.playback.position_ms = 0;
 	}
 
-	fn schedule_cache_download(&mut self, entry: &QueueEntry) {
-		let TrackLocator::WebDav { server_id, url } = &entry.track.locator else {
-			return;
-		};
-		let destination = self.cache.path_for(server_id, url, &entry.track.name);
-		if destination.is_file() {
-			return;
+	fn reset_cache_prefetch(&mut self) {
+		self.cache_skipped.clear();
+		self.refresh_cache_prefetch();
+	}
+
+	fn cancel_cache_job(&mut self) {
+		if let Some(job) = self.cache_job.take() {
+			let _ = job.cancel.send(());
 		}
-		let key = destination.to_string_lossy().into_owned();
-		if !self.cache_jobs.insert(key.clone()) {
-			return;
+	}
+
+	fn prefetch_slots(&self) -> Vec<PrefetchSlot> {
+		let mut entries: Vec<(QueueEntry, bool)> = Vec::new();
+		let current = self.queue.current();
+		let current_id = current.as_ref().map(|entry| entry.id);
+		if let Some(entry) = current {
+			entries.push((entry, true));
 		}
-		let Some(
-			remote,
-		) = self.settings.remotes.iter().find(|remote| &remote.id == server_id).cloned() else {
-			self.cache_jobs.remove(&key);
-			return;
-		};
-		let password = self.passwords.get(server_id).cloned().unwrap_or_default();
-		let track = entry.track.clone();
-		let signal_tx = self.signal_tx.clone();
-		tokio::spawn(async move {
-			let result = download_to_cache(&remote, &password, &track, &destination).await;
-			let _ = signal_tx.send(Signal::CacheFinished {
+		let (upcoming, _) = self.queue.upcoming_plan();
+		entries.extend(
+			upcoming
+			. into_iter()
+			. take(CACHE_PREFETCH_AHEAD)
+			. map(|entry| {
+				let is_current = Some(entry.id) == current_id;
+				(entry, is_current)
+			}),
+		);
+		let mut seen = HashSet::new();
+		let mut slots = Vec::new();
+		for (entry, is_current) in entries {
+			let TrackLocator::WebDav { server_id, url } = &entry.track.locator else {
+				continue;
+			};
+			let path = self.cache.path_for(server_id, url, &entry.track.name);
+			let key = path.to_string_lossy().into_owned();
+			if !seen.insert(key.clone()) {
+				continue;
+			}
+			slots.push(PrefetchSlot {
 				key,
-				path: destination,
-				result,
+				path,
+				track: entry.track,
+				is_current,
 			});
-		});
+		}
+		slots
+	}
+
+	fn protected_cache_bytes(&self, slots: &[PrefetchSlot]) -> u64 {
+		let mut bytes = 0_u64;
+		for slot in slots {
+			if let Ok(metadata) = std::fs::metadata(&slot.path) {
+				bytes = bytes.saturating_add(metadata.len());
+			}
+		}
+		bytes
+	}
+
+	fn protected_cache_paths(&self) -> HashSet<PathBuf> {
+		self
+		. prefetch_slots()
+		. into_iter()
+		. filter(|slot| slot.path.is_file())
+		. map(|slot| slot.path)
+		. collect()
+	}
+
+	fn prune_cache(&mut self) -> Result<(), String> {
+		let protected = self.protected_cache_paths();
+		self.cache.prune(&protected)
+	}
+
+	fn is_current_cache_path(&self, path: &Path) -> bool {
+		let Some(current) = self.queue.current() else {
+			return false;
+		};
+		let TrackLocator::WebDav { server_id, url } = &current.track.locator else {
+			return false;
+		};
+		self.cache.path_for(server_id, url, &current.track.name) == path
+	}
+
+	fn current_repeats_in_plan(&self) -> bool {
+		let Some(current) = self.queue.current() else {
+			return false;
+		};
+		let (upcoming, _) = self.queue.upcoming_plan();
+		upcoming.iter().any(|entry| entry.id == current.id)
+	}
+
+	fn refresh_cache_prefetch(&mut self) {
+		let slots = self.prefetch_slots();
+		if let Some(active) = &self.cache_job {
+			if active.path.is_file() {
+				return;
+			}
+			let is_first = (
+				slots
+				. iter()
+				. find(|slot| !slot.path.is_file() && !self.cache_skipped.contains(&slot.key))
+				. is_some_and(|slot| slot.key == active.key)
+			);
+			if is_first {
+				return;
+			}
+		}
+		self.cancel_cache_job();
+		let protected_bytes = self.protected_cache_bytes(&slots);
+		let remaining_budget = self.cache.limit_bytes().saturating_sub(protected_bytes);
+		for slot in &slots {
+			if slot.path.is_file() || self.cache_skipped.contains(&slot.key) {
+				continue;
+			}
+			let TrackLocator::WebDav { server_id, .. } = &slot.track.locator else {
+				continue;
+			};
+			let Some(remote) = (
+				self
+				. settings
+				. remotes
+				. iter()
+				. find(|remote| &remote.id == server_id)
+				. cloned()
+			) else {
+				self.cache_skipped.insert(slot.key.clone());
+				continue;
+			};
+			let max_bytes = if slot.is_current {
+				None
+			} else if remaining_budget == 0 {
+				self.cache_skipped.insert(slot.key.clone());
+				continue;
+			} else {
+				Some(remaining_budget)
+			};
+			let password = self.passwords.get(server_id).cloned().unwrap_or_default();
+			self.cache_job_id += 1;
+			let job_id = self.cache_job_id;
+			let (cancel_tx, cancel_rx) = oneshot::channel();
+			let signal_tx = self.signal_tx.clone();
+			let path = slot.path.clone();
+			let key = slot.key.clone();
+			let track = slot.track.clone();
+			tokio::spawn(async move {
+				let result = download_to_cache(
+					&remote,
+					&password,
+					&track,
+					&path,
+					max_bytes,
+					Some(cancel_rx),
+				)
+				. await;
+				let _ = signal_tx.send(Signal::CacheFinished {
+					job_id,
+					key,
+					path,
+					result,
+				});
+			});
+			self.cache_job = Some(ActiveCacheJob {
+				id: job_id,
+				key: slot.key.clone(),
+				path: slot.path.clone(),
+				cancel: cancel_tx,
+			});
+			break;
+		}
 	}
 
 	async fn handle_command(&mut self, command: Command) {
@@ -746,6 +914,7 @@ impl Engine {
 				if !ids.is_empty() {
 					self.save_queue();
 					self.send_plan_update();
+					self.reset_cache_prefetch();
 					self.emit();
 				}
 			}
@@ -756,6 +925,7 @@ impl Engine {
 				if !ids.is_empty() {
 					self.save_queue();
 					self.send_plan_update();
+					self.reset_cache_prefetch();
 					self.emit();
 				}
 			}
@@ -775,6 +945,7 @@ impl Engine {
 				if self.queue.move_item(queue_id, to_index) {
 					self.save_queue();
 					self.send_plan_update();
+					self.reset_cache_prefetch();
 					self.emit();
 				}
 			}
@@ -813,6 +984,7 @@ impl Engine {
 				self.queue.cycle_repeat();
 				self.save_queue();
 				self.send_plan_update();
+				self.reset_cache_prefetch();
 				self.emit();
 			}
 			Command::AddLocalRoot { path } => {
@@ -878,6 +1050,7 @@ impl Engine {
 		} else {
 			self.send_plan_update();
 		}
+		self.reset_cache_prefetch();
 		self.emit();
 	}
 
@@ -889,6 +1062,7 @@ impl Engine {
 		self.save_queue();
 		self.stop_transport();
 		self.playback.duration_ms = 0;
+		self.reset_cache_prefetch();
 		self.emit();
 	}
 
@@ -1016,6 +1190,7 @@ impl Engine {
 		self.queue.set_shuffle(enabled, crate::queue::shuffle_seed());
 		self.save_queue();
 		self.send_plan_update();
+		self.reset_cache_prefetch();
 		self.emit();
 	}
 
@@ -1164,6 +1339,8 @@ impl Engine {
 			None => self.settings.remotes.push(config),
 		}
 		self.save_settings();
+		self.cancel_cache_job();
+		self.reset_cache_prefetch();
 		self.notify(NoticeKind::Success, format!("Saved connection “{display_name}”."));
 		self.emit();
 	}
@@ -1190,6 +1367,8 @@ impl Engine {
 			self.reset_explorer();
 		}
 		self.save_settings();
+		self.cancel_cache_job();
+		self.reset_cache_prefetch();
 		self.notify(NoticeKind::Success, "Removed the WebDAV connection.");
 		self.emit();
 	}
@@ -1265,17 +1444,15 @@ impl Engine {
 
 	fn set_cache_limit(&mut self, limit_mb: u64) {
 		let clamped = limit_mb.clamp(MIN_CACHE_LIMIT_MB, MAX_CACHE_LIMIT_MB);
+		self.cancel_cache_job();
 		self.settings.cache_limit_mb = clamped;
 		self.cache.set_limit_mb(clamped);
-		let keep = self
-		. queue
-		. current()
-		. and_then(|entry| self.cache.cached_path(&entry.track));
-		if let Err(error) = self.cache.prune(keep.as_deref()) {
+		if let Err(error) = self.prune_cache() {
 			self.notify(NoticeKind::Error, error);
 		}
 		self.save_settings();
 		self.refresh_cache_info();
+		self.reset_cache_prefetch();
 		self.emit();
 	}
 
@@ -1303,6 +1480,7 @@ impl Engine {
 				self.default_cache_dir.clone()
 			}
 		};
+		self.cancel_cache_job();
 		self.cache.set_dir(new_dir);
 		if let Err(error) = self.cache.ensure_dir() {
 			self.notify(NoticeKind::Error, error);
@@ -1310,6 +1488,7 @@ impl Engine {
 		self.cache.cleanup_partials();
 		self.save_settings();
 		self.refresh_cache_info();
+		self.reset_cache_prefetch();
 		self.notify(
 			NoticeKind::Info,
 			"Cache folder updated. Existing cached files stay in the old folder.",
@@ -1510,23 +1689,35 @@ impl Engine {
 				}
 				self.emit();
 			}
-			Signal::CacheFinished { key, path, result } => {
-				self.cache_jobs.remove(&key);
+			Signal::CacheFinished { job_id, key, path, result } => {
+				if !self.cache_job.as_ref().is_some_and(|job| job.id == job_id) {
+					return;
+				}
+				self.cache_job = None;
 				match result {
-					Ok(()) => {
+					Ok(CacheDownloadOutcome::Cached) => {
 						self.cache.touch_cached(&path);
-						let keep = (
-							self.queue
-							. current()
-							. and_then(|entry| self.cache.cached_path(&entry.track))
-						);
-						if let Err(error) = self.cache.prune(keep.as_deref()) {
+						if let Err(error) = self.prune_cache() {
 							log::warn!("could not prune cache: {error}");
+						}
+						if (
+							!self.is_current_cache_path(&path)
+							|| self.current_repeats_in_plan()
+						) {
+							self.send_plan_update();
 						}
 						self.emit();
 					}
-					Err(error) => log::warn!("cache download failed: {error}"),
+					Ok(CacheDownloadOutcome::Skipped) => {
+						self.cache_skipped.insert(key);
+					}
+					Ok(CacheDownloadOutcome::Cancelled) => {}
+					Err(error) => {
+						self.cache_skipped.insert(key);
+						log::warn!("cache download failed: {error}");
+					}
 				}
+				self.refresh_cache_prefetch();
 			}
 		}
 	}
@@ -1592,7 +1783,7 @@ impl Engine {
 					self.cache.touch_cached(&cached);
 				}
 				self.save_queue();
-				self.schedule_cache_download(&current);
+				self.reset_cache_prefetch();
 				self.emit();
 			}
 			AudioSignal::Ended { session } => {

@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::decoder::{MediaInput, TrackDecoder};
 use crate::audio::{AudioBackend, AudioCommand, AudioPlan, AudioSignal, StreamSource};
+use crate::cache::{CacheDownloadOutcome, CacheManager, download_to_cache};
 use crate::engine::{EngineConfig, EngineHandle, Signal, spawn_with_signals_for_tests};
 use crate::model::{
 	AppSnapshot,
@@ -15,6 +16,7 @@ use crate::model::{
 	ExplorerLocation,
 	NoticeKind,
 	PlaybackStatus,
+	RemoteConfig,
 	Track,
 	TrackLocator,
 };
@@ -734,14 +736,14 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 				xml.as_bytes(),
 			);
 		}
-		"HEAD" if path == "/dav/Music/Track%20One.wav" => {
+		"HEAD" if is_test_audio_path(&path) => {
 			let length = file_bytes.len().to_string();
 			let response = format!(
 				"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n"
 			);
 			let _ = stream.write_all(response.as_bytes());
 		}
-		"GET" if path == "/dav/Music/Track%20One.wav" => {
+		"GET" if is_test_audio_path(&path) => {
 			let range = (
 				headers
 				. get("range")
@@ -777,6 +779,10 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 			);
 		}
 	}
+}
+
+fn is_test_audio_path(path: &str) -> bool {
+	path.starts_with("/dav/Music/") && path.ends_with(".wav")
 }
 
 fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
@@ -1100,4 +1106,165 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		!snapshot.explorer.loading && snapshot.explorer.error.is_some()
 	});
 	assert!(snapshot.explorer.error.as_ref().unwrap().contains("rejected"));
+}
+
+#[test]
+fn webdav_queue_prefetch_caches_lookahead_and_updates_plan() {
+	let wav = wav_bytes(48_000, 480, 0.25);
+	let server = start_webdav_server(wav);
+	let temp = tempfile::tempdir().unwrap();
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::SaveRemote {
+		id: None,
+		name: "Prefetch".to_string(),
+		url: server.base_url.clone(),
+		folder: "Music".to_string(),
+		username: "user".to_string(),
+		password: "secret".to_string(),
+	});
+	let snapshot = engine.wait_for("prefetch remote saved", |snapshot| {
+		snapshot.settings.remotes.len() == 1
+	});
+	let remote_id = snapshot.settings.remotes[0].id.clone();
+	for index in 0..5 {
+		engine.send(Command::AddToQueue {
+			track: Track::webdav(
+				&remote_id,
+				&format!("{}Track%20{index}.wav", server.music_url),
+				&format!("Track {index}.wav"),
+			),
+		});
+	}
+	let snapshot = engine.wait_for("lookahead cached while stopped", |snapshot| {
+		snapshot.queue.items.len() == 5
+		&& snapshot.cache.entries == 4
+		&& snapshot.playback.status == PlaybackStatus::Stopped
+	});
+	assert_eq!(snapshot.cache.entries, 4);
+
+	engine.send(Command::PlayPause);
+	engine.wait_for("prefetched playback starts", |snapshot| {
+		snapshot.playback.status == PlaybackStatus::Playing
+	});
+	let plan = engine.audio.last_plan();
+	assert!(matches!(plan.current.source, StreamSource::Local { .. }));
+	assert_eq!(plan.upcoming.len(), 4);
+	assert!(
+		plan.upcoming[..3]
+		. iter()
+		. all(|item| matches!(item.source, StreamSource::Local { .. }))
+	);
+	assert!(matches!(plan.upcoming[3].source, StreamSource::WebDav { .. }));
+
+	engine.send(Command::Next);
+	engine.wait_for("next track selected", |snapshot| {
+		snapshot.queue.current_index == Some(1)
+	});
+	engine.wait_until("sliding window caches and updates plan", || {
+		engine.handle.latest().cache.entries == 5
+		&& (
+			engine
+			. audio
+			. last_plan()
+			. upcoming
+			. last()
+			. is_some_and(|item| matches!(item.source, StreamSource::Local { .. }))
+		)
+	});
+}
+
+#[tokio::test]
+async fn cache_download_skips_when_budget_is_too_small() {
+	let wav = wav_bytes(48_000, 480, 0.25);
+	let wav_len = wav.len() as u64;
+	let server = start_webdav_server(wav);
+	let remote = RemoteConfig {
+		id: "test".to_string(),
+		name: "Test".to_string(),
+		url: server.base_url.clone(),
+		folder: "Music".to_string(),
+		username: "user".to_string(),
+	};
+	let track = Track::webdav("test", &server.file_url, "Track One.wav");
+	let temp = tempfile::tempdir().unwrap();
+	let destination = temp.path().join("cached.wav");
+
+	let skipped = (
+		download_to_cache(
+			&remote,
+			"secret",
+			&track,
+			&destination,
+			Some(wav_len - 1),
+			None,
+		)
+		. await
+		. unwrap()
+	);
+	assert_eq!(skipped, CacheDownloadOutcome::Skipped);
+	assert!(!destination.exists());
+	assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+
+	let cached = (
+		download_to_cache(
+			&remote,
+			"secret",
+			&track,
+			&destination,
+			Some(wav_len),
+			None,
+		)
+		. await
+		. unwrap()
+	);
+	assert_eq!(cached, CacheDownloadOutcome::Cached);
+	assert_eq!(std::fs::metadata(&destination).unwrap().len(), wav_len);
+
+	let cancelled_destination = temp.path().join("cancelled.wav");
+	let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+	cancel_tx.send(()).unwrap();
+	let cancelled = (
+		download_to_cache(
+			&remote,
+			"secret",
+			&track,
+			&cancelled_destination,
+			None,
+			Some(cancel_rx),
+		)
+		. await
+		. unwrap()
+	);
+	assert_eq!(cancelled, CacheDownloadOutcome::Cancelled);
+	assert!(!cancelled_destination.exists());
+	let partials = (
+		std::fs::read_dir(temp.path())
+		. unwrap()
+		. filter_map(|entry| entry.ok())
+		. filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
+		. count()
+	);
+	assert_eq!(partials, 0);
+}
+
+#[test]
+fn cache_prune_keeps_protected_files_and_evicts_unprotected_ones() {
+	let temp = tempfile::tempdir().unwrap();
+	let manager = CacheManager::new(temp.path().to_path_buf(), 1);
+	let protected = temp.path().join("protected.wav");
+	let older = temp.path().join("older.wav");
+	let newer = temp.path().join("newer.wav");
+	std::fs::write(&protected, vec![0_u8; 600 * 1024]).unwrap();
+	std::fs::write(&older, vec![0_u8; 500 * 1024]).unwrap();
+	std::fs::write(&newer, vec![0_u8; 500 * 1024]).unwrap();
+	let now = SystemTime::now();
+	for (path, age) in [(&protected, 30), (&older, 20), (&newer, 10)] {
+		let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+		let _ = file.set_modified(now - Duration::from_secs(age));
+	}
+	let keep: HashSet<PathBuf> = [protected.clone()].into_iter().collect();
+	manager.prune(&keep).unwrap();
+	assert!(protected.exists());
+	assert!(!older.exists());
+	assert!(!newer.exists());
 }

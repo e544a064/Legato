@@ -1,13 +1,22 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::oneshot;
 
 use crate::model::{RemoteConfig, Track, TrackLocator};
 
 pub const MIN_CACHE_LIMIT_MB: u64 = 64;
 pub const MAX_CACHE_LIMIT_MB: u64 = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheDownloadOutcome {
+	Cached,
+	Skipped,
+	Cancelled,
+}
 
 #[derive(Clone, Debug)]
 pub struct CacheManager {
@@ -29,6 +38,10 @@ impl CacheManager {
 
 	pub fn set_limit_mb(&mut self, limit_mb: u64) {
 		self.limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+	}
+
+	pub fn limit_bytes(&self) -> u64 {
+		self.limit_bytes
 	}
 
 	pub fn set_dir(&mut self, dir: PathBuf) {
@@ -96,8 +109,9 @@ impl CacheManager {
 	}
 
 	/// Removes least recently modified cached files until the cache fits its
-	/// limit. `keep` (the file currently being played) is never removed.
-	pub fn prune(&self, keep: Option<&Path>) -> Result<(), String> {
+	/// limit. Protected paths (the playing track and prefetched lookahead) are
+	/// never removed.
+	pub fn prune(&self, keep: &HashSet<PathBuf>) -> Result<(), String> {
 		let entries = (
 			std::fs::read_dir(&self.dir)
 			. map_err(|error| format!("could not read the cache folder: {error}"))?
@@ -122,7 +136,7 @@ impl CacheManager {
 			if used <= self.limit_bytes {
 				break;
 			}
-			if keep.is_some_and(|keep| keep == path) {
+			if keep.contains(&path) {
 				continue;
 			}
 			if std::fs::remove_file(&path).is_ok() {
@@ -153,7 +167,9 @@ pub async fn download_to_cache(
 	password: &str,
 	track: &Track,
 	destination: &Path,
-) -> Result<(), String> {
+	max_bytes: Option<u64>,
+	mut cancel: Option<oneshot::Receiver<()>>,
+) -> Result<CacheDownloadOutcome, String> {
 	let TrackLocator::WebDav { url, .. } = &track.locator else {
 		return Err("only WebDAV tracks can be cached".to_string());
 	};
@@ -172,6 +188,12 @@ pub async fn download_to_cache(
 	let response = request.send().await.map_err(|error| format!("cache download failed: {error}"))?;
 	if !response.status().is_success() {
 		return Err(format!("cache download failed with HTTP {}", response.status().as_u16()));
+	}
+	if (
+		max_bytes
+		. is_some_and(|max| response.content_length().is_some_and(|length| length > max))
+	) {
+		return Ok(CacheDownloadOutcome::Skipped);
 	}
 	if let Some(parent) = destination.parent() {
 		tokio::fs::create_dir_all(parent)
@@ -193,9 +215,33 @@ pub async fn download_to_cache(
 		. map_err(|error| format!("could not create the cache file: {error}"))?
 	);
 	let mut stream = response.bytes_stream();
-	let result: Result<(), String> = async {
-		while let Some(chunk) = stream.next().await {
+	let result: Result<CacheDownloadOutcome, String> = async {
+		let mut written = 0_u64;
+		loop {
+			let next = match cancel.as_mut() {
+				Some(receiver) => {
+					tokio::select! {
+						_ = &mut *receiver => {
+							drop(file);
+							let _ = tokio::fs::remove_file(&temp_path).await;
+							return Ok(CacheDownloadOutcome::Cancelled);
+						}
+						chunk = stream.next() => chunk,
+					}
+				}
+				None => stream.next().await,
+			};
+			let Some(chunk) = next else {
+				break;
+			};
 			let chunk = chunk.map_err(|error| format!("cache download failed: {error}"))?;
+			let next_written = written.saturating_add(chunk.len() as u64);
+			if max_bytes.is_some_and(|max| next_written > max) {
+				drop(file);
+				let _ = tokio::fs::remove_file(&temp_path).await;
+				return Ok(CacheDownloadOutcome::Skipped);
+			}
+			written = next_written;
 			file
 			. write_all(&chunk)
 			. await
@@ -209,7 +255,7 @@ pub async fn download_to_cache(
 		tokio::fs::rename(&temp_path, destination)
 		. await
 		. map_err(|error| format!("could not finalize the cache file: {error}"))?;
-		Ok(())
+		Ok(CacheDownloadOutcome::Cached)
 	}
 	. await;
 	if result.is_err() {
