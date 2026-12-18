@@ -32,10 +32,9 @@ pub(crate) struct PlanItem {
 }
 
 impl PlanItem {
-	pub fn same_source(&self, other: &PlanItem) -> bool {
+	pub fn same_track(&self, other: &PlanItem) -> bool {
 		(self.queue_id == other.queue_id)
 		&& (self.track.id == other.track.id)
-		&& (self.source == other.source)
 	}
 }
 
@@ -53,6 +52,10 @@ pub(crate) struct AudioPlan {
 #[derive(Clone, Debug)]
 pub(crate) enum AudioCommand {
 	Load(AudioPlan),
+	CacheReady {
+		queue_id: u64,
+		path: PathBuf,
+	},
 	SetDevice(Option<String>),
 	Stop,
 	Shutdown,

@@ -1,5 +1,7 @@
 use std::fs::File;
 use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
@@ -10,7 +12,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::{Hint, ProbeResult};
 use symphonia::core::units::{Time, TimeBase};
 
-use super::http_source::HttpRangeSource;
+use super::http_source::{HttpRangeSource, SharedHttpSource};
 
 pub enum MediaInput {
 	File { path: std::path::PathBuf },
@@ -23,26 +25,40 @@ pub struct TrackDecoder {
 	track_id: u32,
 	sample_rate: u32,
 	time_base: Option<TimeBase>,
+	http_source: Option<Arc<Mutex<HttpRangeSource>>>,
 	duration_ms: Option<u64>,
+	total_frames: Option<u64>,
+	remaining_frames: Option<u64>,
 	skip_frames: u64,
 	eof: bool,
 }
 
 impl TrackDecoder {
 	pub fn open(input: &MediaInput, name_hint: &str, start_ms: u64) -> Result<Self, String> {
-		let (source, extension): (Box<dyn MediaSource>, Option<String>) = match input {
+		let (source, extension, http_source): (
+			Box<dyn MediaSource>,
+			Option<String>,
+			Option<Arc<Mutex<HttpRangeSource>>>,
+		) = match input {
 			MediaInput::File { path } => {
 				let file = (
 					File::open(path)
 					. map_err(|error| format!("could not open {}: {error}", path.display()))?
 				);
-				(Box::new(
-					file,
-				), extension_of(name_hint).or_else(|| extension_of(&path.to_string_lossy())))
+				(
+					Box::new(file),
+					extension_of(name_hint).or_else(|| extension_of(&path.to_string_lossy())),
+					None,
+				)
 			}
 			MediaInput::Http { url, username, password } => {
 				let source = HttpRangeSource::new(url, username.as_deref(), password.as_deref())?;
-				(Box::new(source), extension_of(name_hint).or_else(|| extension_of(url)))
+				let source = Arc::new(Mutex::new(source));
+				(
+					Box::new(SharedHttpSource::new(source.clone())),
+					extension_of(name_hint).or_else(|| extension_of(url)),
+					Some(source),
+				)
 			}
 		};
 
@@ -53,9 +69,13 @@ impl TrackDecoder {
 		if let Some(extension) = extension.as_deref() {
 			hint.with_extension(extension);
 		}
+		let format_options = FormatOptions {
+			enable_gapless: true,
+			..Default::default()
+		};
 		let ProbeResult { format, .. } = (
 			symphonia::default::get_probe()
-			. format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+			. format(&hint, stream, &format_options, &MetadataOptions::default())
 			. map_err(|error| format!("unsupported or damaged audio file: {error}"))?
 		);
 		let track = format.default_track().ok_or_else(
@@ -72,10 +92,9 @@ impl TrackDecoder {
 			. make(&params, &DecoderOptions::default())
 			. map_err(|error| format!("no decoder for this audio format: {error}"))?
 		);
+		let total_frames = params.n_frames.filter(|frames| *frames > 0);
 		let duration_ms = (
-			params
-			. n_frames
-			. filter(|frames| *frames > 0)
+			total_frames
 			. map(|frames| frames.saturating_mul(1000) / sample_rate.max(1) as u64)
 		);
 		let mut result = Self {
@@ -84,7 +103,10 @@ impl TrackDecoder {
 			track_id,
 			sample_rate,
 			time_base,
+			http_source,
 			duration_ms,
+			total_frames,
+			remaining_frames: total_frames,
 			skip_frames: 0,
 			eof: false,
 		};
@@ -103,11 +125,22 @@ impl TrackDecoder {
 		);
 		self.decoder.reset();
 		self.eof = false;
+		let mut target_frame = start_ms.saturating_mul(self.sample_rate as u64) / 1000;
 		if let Some(time_base) = self.time_base {
 			let gap_units = seeked.required_ts.saturating_sub(seeked.actual_ts) as f64;
 			let gap_seconds = (gap_units * time_base.numer as f64) / time_base.denom.max(1) as f64;
 			self.skip_frames = (gap_seconds * self.sample_rate as f64).round().max(0.0) as u64;
+			target_frame = (
+				seeked.required_ts as u128 * time_base.numer as u128
+				* self.sample_rate as u128
+				/ time_base.denom as u128
+			) as u64;
 		}
+		self.remaining_frames = (
+			self
+			. total_frames
+			. map(|frames| frames.saturating_sub(target_frame))
+		);
 		Ok(())
 	}
 
@@ -119,12 +152,24 @@ impl TrackDecoder {
 		self.duration_ms
 	}
 
+	pub fn switch_to_file(&self, path: &Path) -> Result<(), String> {
+		let Some(source) = &self.http_source else {
+			return Ok(());
+		};
+		let mut source = source.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		source.switch_to_file(path)
+	}
+
 	/// Decodes the next packet with audio. Returns false when the stream ends.
 	/// Frames are stereo; mono is duplicated and extra channels are dropped.
 	pub fn next_chunk(&mut self, out: &mut Vec<[f32; 2]>) -> Result<bool, String> {
 		out.clear();
 		loop {
 			if self.eof {
+				return Ok(false);
+			}
+			if self.remaining_frames == Some(0) {
+				self.eof = true;
 				return Ok(false);
 			}
 			let packet = match self.format.next_packet() {
@@ -179,6 +224,16 @@ impl TrackDecoder {
 					(frame[0], frame[1])
 				};
 				out.push([left, right]);
+			}
+			if let Some(remaining) = self.remaining_frames.as_mut() {
+				let frames = out.len() as u64;
+				if frames >= *remaining {
+					out.truncate(*remaining as usize);
+					*remaining = 0;
+					self.eof = true;
+				} else {
+					*remaining -= frames;
+				}
 			}
 			return Ok(true);
 		}
@@ -254,6 +309,42 @@ mod tests {
 		assert!(!first.is_empty());
 		let expected = 500.0 / 1000.0;
 		assert!((first[0][0] - expected).abs() < 0.01, "first sample was {}", first[0][0]);
+	}
+
+	#[test]
+	fn compressed_fixtures_decode_trimmed_frames_and_seek() {
+		let cases: [(&str, &[u8]); 2] = [
+			("tone.mp3", include_bytes!("../../tests/fixtures/gapless_a.mp3")),
+			("tone.ogg", include_bytes!("../../tests/fixtures/gapless_a.ogg")),
+		];
+		for (name, bytes) in cases {
+			let directory = tempfile::tempdir().unwrap();
+			let path = directory.path().join(name);
+			std::fs::write(&path, bytes).unwrap();
+			let input = MediaInput::File { path };
+			let mut decoder = TrackDecoder::open(&input, name, 0).unwrap();
+			assert_eq!(decoder.sample_rate(), 44_100);
+			let mut chunk = Vec::new();
+			let mut total = 0_usize;
+			while decoder.next_chunk(&mut chunk).unwrap() {
+				total += chunk.len();
+			}
+			assert_eq!(total, 11_025, "{name} should drop encoder delay and padding");
+
+			let mut sought = TrackDecoder::open(&input, name, 100).unwrap();
+			let mut first = Vec::new();
+			assert!(sought.next_chunk(&mut first).unwrap());
+			assert!(first.first().is_some_and(|frame| frame[0].abs() > 0.1), "{name} seek");
+			assert!(first.last().is_some_and(|frame| frame[0].abs() > 0.1), "{name} seek");
+			let mut remaining = first.len();
+			while sought.next_chunk(&mut chunk).unwrap() {
+				remaining += chunk.len();
+			}
+			assert!(
+				remaining.abs_diff(6_615) <= 1_152,
+				"{name} seek remaining frames: {remaining}",
+			);
+		}
 	}
 
 	#[test]

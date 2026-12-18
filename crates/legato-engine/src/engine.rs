@@ -250,6 +250,7 @@ pub(crate) enum Signal {
 	},
 	CacheFinished {
 		job_id: u64,
+		queue_id: u64,
 		key: String,
 		path: PathBuf,
 		result: Result<CacheDownloadOutcome, String>,
@@ -284,6 +285,7 @@ struct ActiveCacheJob {
 }
 
 struct PrefetchSlot {
+	queue_id: u64,
 	key: String,
 	path: PathBuf,
 	track: Track,
@@ -761,6 +763,7 @@ impl Engine {
 		let mut seen = HashSet::new();
 		let mut slots = Vec::new();
 		for (entry, is_current) in entries {
+			let queue_id = entry.id;
 			let TrackLocator::WebDav { server_id, url } = &entry.track.locator else {
 				continue;
 			};
@@ -770,6 +773,7 @@ impl Engine {
 				continue;
 			}
 			slots.push(PrefetchSlot {
+				queue_id,
 				key,
 				path,
 				track: entry.track,
@@ -871,6 +875,7 @@ impl Engine {
 			let job_id = self.cache_job_id;
 			let (cancel_tx, cancel_rx) = oneshot::channel();
 			let signal_tx = self.signal_tx.clone();
+			let queue_id = slot.queue_id;
 			let path = slot.path.clone();
 			let key = slot.key.clone();
 			let track = slot.track.clone();
@@ -886,6 +891,7 @@ impl Engine {
 				. await;
 				let _ = signal_tx.send(Signal::CacheFinished {
 					job_id,
+					queue_id,
 					key,
 					path,
 					result,
@@ -1719,7 +1725,7 @@ impl Engine {
 				}
 				self.emit();
 			}
-			Signal::CacheFinished { job_id, key, path, result } => {
+			Signal::CacheFinished { job_id, queue_id, key, path, result } => {
 				if !self.cache_job.as_ref().is_some_and(|job| job.id == job_id) {
 					return;
 				}
@@ -1729,6 +1735,12 @@ impl Engine {
 						self.cache.touch_cached(&path);
 						if let Err(error) = self.prune_cache() {
 							log::warn!("could not prune cache: {error}");
+						}
+						if self.active_audio_session.is_some() {
+							self.audio.send(AudioCommand::CacheReady {
+								queue_id,
+								path: path.clone(),
+							});
 						}
 						if (
 							!self.is_current_cache_path(&path)

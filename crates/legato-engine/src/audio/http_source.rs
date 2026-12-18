@@ -1,5 +1,7 @@
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -38,6 +40,7 @@ pub struct HttpRangeSource {
 	pos: u64,
 	window_start: u64,
 	window: Vec<u8>,
+	local: Option<File>,
 }
 
 impl HttpRangeSource {
@@ -54,9 +57,38 @@ impl HttpRangeSource {
 			pos: 0,
 			window_start: 0,
 			window: Vec::new(),
+			local: None,
 		};
 		source.discover()?;
 		Ok(source)
+	}
+
+	pub fn switch_to_file(&mut self, path: &Path) -> Result<(), String> {
+		let mut file = (
+			File::open(path)
+			. map_err(|error| format!("could not open cached file {}: {error}", path.display()))?
+		);
+		let length = (
+			file
+			. metadata()
+			. map_err(|error| {
+				format!("could not inspect cached file {}: {error}", path.display())
+			})?
+			. len()
+		);
+		if length != self.len {
+			return Err(format!(
+				"cached file size {length} does not match remote size {}",
+				self.len,
+			));
+		}
+		file
+		. seek(SeekFrom::Start(self.pos))
+		. map_err(|error| format!("could not position cached file {}: {error}", path.display()))?;
+		self.local = Some(file);
+		self.window.clear();
+		self.window_start = self.pos;
+		Ok(())
 	}
 
 	fn authorized(
@@ -223,6 +255,11 @@ impl Read for HttpRangeSource {
 		if buf.is_empty() || self.pos >= self.len {
 			return Ok(0);
 		}
+		if let Some(file) = self.local.as_mut() {
+			let count = file.read(buf)?;
+			self.pos = self.pos.saturating_add(count as u64);
+			return Ok(count);
+		}
 		let window_end = self.window_start.saturating_add(self.window.len() as u64);
 		if self.pos < self.window_start || self.pos >= window_end {
 			self.fill_window(self.pos)?;
@@ -253,6 +290,11 @@ impl Read for HttpRangeSource {
 
 impl Seek for HttpRangeSource {
 	fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+		if let Some(file) = self.local.as_mut() {
+			let pos = file.seek(from)?;
+			self.pos = pos;
+			return Ok(pos);
+		}
 		let target = match from {
 			SeekFrom::Start(position) => position as i128,
 			SeekFrom::End(offset) => self.len as i128 + offset as i128,
@@ -275,6 +317,42 @@ impl MediaSource for HttpRangeSource {
 
 	fn byte_len(&self) -> Option<u64> {
 		Some(self.len)
+	}
+}
+
+pub struct SharedHttpSource {
+	inner: Arc<Mutex<HttpRangeSource>>,
+}
+
+impl SharedHttpSource {
+	pub fn new(inner: Arc<Mutex<HttpRangeSource>>) -> Self {
+		Self { inner }
+	}
+
+	fn lock(&self) -> std::sync::MutexGuard<'_, HttpRangeSource> {
+		self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+	}
+}
+
+impl Read for SharedHttpSource {
+	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+		self.lock().read(buf)
+	}
+}
+
+impl Seek for SharedHttpSource {
+	fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+		self.lock().seek(from)
+	}
+}
+
+impl MediaSource for SharedHttpSource {
+	fn is_seekable(&self) -> bool {
+		self.lock().is_seekable()
+	}
+
+	fn byte_len(&self) -> Option<u64> {
+		self.lock().byte_len()
 	}
 }
 

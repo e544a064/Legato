@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,9 @@ use super::{
 const DECODE_TARGET_FRAMES: usize = 4096;
 const SERVICE_INTERVAL: Duration = Duration::from_millis(4);
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+const BOUNDARY_SILENCE_THRESHOLD: f32 = 1.0e-3;
+const BOUNDARY_SILENCE_MIN_MS: u32 = 20;
+const BOUNDARY_SILENCE_MAX_HOLD_MS: u32 = 10_000;
 
 pub(crate) fn spawn_audio_thread(
 	sink: AudioSignalSink,
@@ -59,15 +63,116 @@ pub(crate) fn spawn_audio_thread(
 	}
 }
 
+struct BoundaryFilter {
+	enabled: bool,
+	leading_done: bool,
+	min_silence_frames: usize,
+	max_hold_frames: usize,
+	leading_hold: Vec<[f32; 2]>,
+	trailing_hold: VecDeque<[f32; 2]>,
+}
+
+impl BoundaryFilter {
+	fn new(sample_rate: u32, start_ms: u64, enabled: bool) -> Self {
+		let rate = sample_rate.max(1);
+		let min_silence_frames = (
+			(rate as u64 * BOUNDARY_SILENCE_MIN_MS as u64 / 1000) as usize
+		)
+		. max(1);
+		let max_hold_frames = (
+			(rate as u64 * BOUNDARY_SILENCE_MAX_HOLD_MS as u64 / 1000) as usize
+		)
+		. max(min_silence_frames);
+		Self {
+			enabled,
+			leading_done: start_ms > 0 || !enabled,
+			min_silence_frames,
+			max_hold_frames,
+			leading_hold: Vec::new(),
+			trailing_hold: VecDeque::new(),
+		}
+	}
+
+	fn is_silent(frame: &[f32; 2]) -> bool {
+		frame[0].abs() <= BOUNDARY_SILENCE_THRESHOLD
+		&& frame[1].abs() <= BOUNDARY_SILENCE_THRESHOLD
+	}
+
+	fn process(&mut self, frames: &[[f32; 2]], out: &mut Vec<[f32; 2]>) {
+		out.clear();
+		if !self.enabled {
+			out.extend_from_slice(frames);
+			return;
+		}
+		for &frame in frames {
+			if !self.leading_done {
+				if Self::is_silent(&frame) {
+					self.leading_hold.push(frame);
+					if self.leading_hold.len() >= self.max_hold_frames {
+						// Treat an unusually long intro quiet section as content.
+						out.extend(self.leading_hold.drain(..));
+						self.leading_done = true;
+					}
+				} else {
+					if self.leading_hold.len() < self.min_silence_frames {
+						out.extend(self.leading_hold.drain(..));
+					} else {
+						self.leading_hold.clear();
+					}
+					self.leading_done = true;
+					out.push(frame);
+				}
+				continue;
+			}
+			if Self::is_silent(&frame) {
+				self.trailing_hold.push_back(frame);
+				if self.trailing_hold.len() > self.max_hold_frames {
+					if let Some(released) = self.trailing_hold.pop_front() {
+						out.push(released);
+					}
+				}
+			} else {
+				out.extend(self.trailing_hold.drain(..));
+				out.push(frame);
+			}
+		}
+	}
+
+	fn finish(&mut self, out: &mut Vec<[f32; 2]>) {
+		out.clear();
+		if !self.enabled {
+			return;
+		}
+		if !self.leading_done {
+			// The whole track was quiet. Keep it only if it was shorter than
+			// the minimum boundary-silence length.
+			if self.leading_hold.len() < self.min_silence_frames {
+				out.extend(self.leading_hold.drain(..));
+			} else {
+				self.leading_hold.clear();
+			}
+			self.leading_done = true;
+			return;
+		}
+		if self.trailing_hold.len() < self.min_silence_frames {
+			out.extend(self.trailing_hold.drain(..));
+		} else {
+			self.trailing_hold.clear();
+		}
+	}
+}
+
 struct TrackStream {
 	decoder: TrackDecoder,
 	resampler: Option<CubicResampler>,
 	pending: VecDeque<[f32; 2]>,
 	decoded: Vec<[f32; 2]>,
+	filtered: Vec<[f32; 2]>,
 	converted: Vec<[f32; 2]>,
 	push_buffer: Vec<f32>,
 	decoder_eof: bool,
 	duration_ms: Option<u64>,
+	boundary: BoundaryFilter,
 }
 
 impl TrackStream {
@@ -86,16 +191,32 @@ impl TrackStream {
 			. then(|| CubicResampler::new(decoder.sample_rate(), output_rate))
 		);
 		let duration_ms = decoder.duration_ms().or(item.duration_ms);
+		let boundary = BoundaryFilter::new(decoder.sample_rate(), start_ms, true);
 		Ok(Self {
 			decoder,
 			resampler,
 			pending: VecDeque::new(),
 			decoded: Vec::new(),
+			filtered: Vec::new(),
 			converted: Vec::new(),
 			push_buffer: Vec::new(),
 			decoder_eof: false,
 			duration_ms,
+			boundary,
 		})
+	}
+
+	fn extend_filtered(&mut self) {
+		if self.filtered.is_empty() {
+			return;
+		}
+		if let Some(resampler) = self.resampler.as_mut() {
+			self.converted.clear();
+			resampler.push(&self.filtered, false, &mut self.converted);
+			self.pending.extend(self.converted.iter().copied());
+		} else {
+			self.pending.extend(self.filtered.iter().copied());
+		}
 	}
 
 	fn fill_pending(&mut self, target: usize) -> Result<(), String> {
@@ -103,6 +224,8 @@ impl TrackStream {
 			let got_audio = self.decoder.next_chunk(&mut self.decoded)?;
 			if !got_audio {
 				self.decoder_eof = true;
+				self.boundary.finish(&mut self.filtered);
+				self.extend_filtered();
 				if let Some(resampler) = self.resampler.as_mut() {
 					self.converted.clear();
 					resampler.push(&[], true, &mut self.converted);
@@ -110,13 +233,8 @@ impl TrackStream {
 				}
 				break;
 			}
-			if let Some(resampler) = self.resampler.as_mut() {
-				self.converted.clear();
-				resampler.push(&self.decoded, false, &mut self.converted);
-				self.pending.extend(self.converted.iter().copied());
-			} else {
-				self.pending.extend(self.decoded.iter().copied());
-			}
+			self.boundary.process(&self.decoded, &mut self.filtered);
+			self.extend_filtered();
 		}
 		Ok(())
 	}
@@ -141,25 +259,98 @@ impl TrackStream {
 	fn is_finished(&self) -> bool {
 		self.decoder_eof && self.pending.is_empty()
 	}
+
+	fn switch_to_file(&mut self, path: &Path) -> Result<(), String> {
+		self.decoder.switch_to_file(path)
+	}
 }
 
-struct StartEvent {
+struct StartMarker {
 	start_frame: u64,
 	queue_id: u64,
 	start_ms: u64,
 	duration_ms: Option<u64>,
 }
 
-struct ActiveStream {
+struct ActiveTrack {
 	plan: PlanItem,
 	stream: TrackStream,
 	pushed_done: bool,
 	end_frame: Option<u64>,
 }
 
-struct OpenedItem {
+impl ActiveTrack {
+	fn new(plan: PlanItem, stream: TrackStream) -> Self {
+		Self {
+			plan,
+			stream,
+			pushed_done: false,
+			end_frame: None,
+		}
+	}
+}
+
+struct PreparedTrack {
 	plan: PlanItem,
 	stream: TrackStream,
+	start_ms: u64,
+}
+
+struct PrepJob {
+	plan: PlanItem,
+	start_ms: u64,
+	result: Receiver<Result<TrackStream, String>>,
+}
+
+fn poll_job(job: &PrepJob) -> Option<Result<TrackStream, String>> {
+	match job.result.try_recv() {
+		Ok(result) => Some(result),
+		Err(TryRecvError::Empty) => None,
+		Err(TryRecvError::Disconnected) => {
+			Some(Err("preparation worker stopped unexpectedly".to_string()))
+		}
+	}
+}
+
+fn resolve_opened_plan(
+	stream: &mut TrackStream,
+	mut plan: PlanItem,
+	desired: &PlanItem,
+) -> PlanItem {
+	if !plan.same_track(desired) {
+		return plan;
+	}
+	if desired.source == plan.source {
+		return desired.clone();
+	}
+	if (
+		matches!(plan.source, StreamSource::WebDav { .. })
+		&& matches!(desired.source, StreamSource::Local { .. })
+	) {
+		let StreamSource::Local { path } = &desired.source else {
+			unreachable!()
+		};
+		match stream.switch_to_file(path) {
+			Ok(()) => return desired.clone(),
+			Err(error) => {
+				log::warn!("could not switch prepared stream to cache: {error}");
+			}
+		}
+	}
+	plan.track = desired.track.clone();
+	plan.duration_ms = desired.duration_ms;
+	plan
+}
+
+fn reconcile_prepared_source(prepared: &mut PreparedTrack, desired: &PlanItem) {
+	if !desired.same_track(&prepared.plan) {
+		return;
+	}
+	prepared.plan = resolve_opened_plan(
+		&mut prepared.stream,
+		prepared.plan.clone(),
+		desired,
+	);
 }
 
 struct AudioRuntime {
@@ -172,13 +363,20 @@ struct AudioRuntime {
 	active_device: Option<String>,
 
 	session: u64,
-	active: Option<ActiveStream>,
-	prefetched: Option<OpenedItem>,
+	active: Option<ActiveTrack>,
+	prepared_next: Option<PreparedTrack>,
+	pending_next: Option<PrepJob>,
+	prepared_current: Option<PreparedTrack>,
+	pending_current: Option<PrepJob>,
+	current_plan: Option<PlanItem>,
+	priming: bool,
+	wait_for_next: bool,
 	upcoming: VecDeque<PlanItem>,
 	cycle_template: Vec<PlanItem>,
 	cycle: bool,
-	start_events: VecDeque<StartEvent>,
+	markers: VecDeque<StartMarker>,
 	produced_frames: u64,
+	drain_end: Option<u64>,
 	flush_generation: u64,
 }
 
@@ -194,12 +392,19 @@ impl AudioRuntime {
 			active_device: None,
 			session: 0,
 			active: None,
-			prefetched: None,
+			prepared_next: None,
+			pending_next: None,
+			prepared_current: None,
+			pending_current: None,
+			current_plan: None,
+			priming: false,
+			wait_for_next: false,
 			upcoming: VecDeque::new(),
 			cycle_template: Vec::new(),
 			cycle: false,
-			start_events: VecDeque::new(),
+			markers: VecDeque::new(),
 			produced_frames: 0,
+			drain_end: None,
 			flush_generation: 0,
 		}
 	}
@@ -236,10 +441,14 @@ impl AudioRuntime {
 		match command {
 			AudioCommand::Load(plan) => {
 				if plan.session != self.session {
-					self.hard_load(plan);
+					self.start_plan(plan);
 				} else {
 					self.update_plan(plan);
 				}
+				false
+			}
+			AudioCommand::CacheReady { queue_id, path } => {
+				self.switch_to_cached(queue_id, &path);
 				false
 			}
 			AudioCommand::SetDevice(name) => {
@@ -256,10 +465,17 @@ impl AudioRuntime {
 
 	fn clear_playback_state(&mut self) {
 		self.active = None;
-		self.prefetched = None;
+		self.prepared_next = None;
+		self.pending_next = None;
+		self.prepared_current = None;
+		self.pending_current = None;
+		self.current_plan = None;
+		self.priming = false;
+		self.wait_for_next = false;
 		self.upcoming.clear();
 		self.cycle_template.clear();
-		self.start_events.clear();
+		self.markers.clear();
+		self.drain_end = None;
 	}
 
 	fn stop_playback(&mut self) {
@@ -267,35 +483,72 @@ impl AudioRuntime {
 		self.clear_playback_state();
 	}
 
-	fn update_plan(&mut self, plan: AudioPlan) {
-		self.cycle = plan.cycle;
-		self.cycle_template = plan.upcoming.clone();
-		self.upcoming = plan.upcoming.into_iter().collect();
-		let keep_prefetch = (
-			self.prefetched
-			. as_ref()
-			. zip(self.upcoming.front())
-			. is_some_and(|(prefetched, next)| next.same_source(&prefetched.plan))
+	fn create_prepare_job(&mut self, plan: PlanItem, start_ms: u64) -> PrepJob {
+		let output_rate = self.output_rate;
+		let worker_plan = plan.clone();
+		let (result_tx, result_rx) = channel();
+		let spawn_result = (
+			thread::Builder::new()
+			. name("legato-prepare".to_string())
+			. spawn(move || {
+				let result = (
+					TrackStream::open(&worker_plan, output_rate, start_ms)
+					. and_then(|mut stream| {
+						stream.fill_pending(DECODE_TARGET_FRAMES)?;
+						Ok(stream)
+					})
+				);
+				let _ = result_tx.send(result);
+			})
 		);
-		if !keep_prefetch {
-			self.prefetched = None;
+		if let Err(error) = spawn_result {
+			log::warn!("could not start preparation worker: {error}");
+		}
+		PrepJob {
+			plan,
+			start_ms,
+			result: result_rx,
 		}
 	}
 
-	fn hard_load(&mut self, plan: AudioPlan) {
+	fn start_plan(&mut self, plan: AudioPlan) {
 		self.session = plan.session;
+		let old_prepared = self.prepared_next.take();
+		let old_pending = self.pending_next.take();
 		self.active = None;
-		self.prefetched = None;
-		self.start_events.clear();
-		self.upcoming = plan.upcoming.iter().cloned().collect();
-		self.cycle_template = plan.upcoming;
+		self.prepared_current = None;
+		self.pending_current = None;
+		self.markers.clear();
+		self.drain_end = None;
 		self.cycle = plan.cycle;
+		self.cycle_template = plan.upcoming.clone();
+		let upcoming: VecDeque<PlanItem> = plan.upcoming.into_iter().collect();
+		let front = upcoming.front().cloned();
+		let keep_prepared = old_prepared.filter(|prepared| {
+			front
+			. as_ref()
+			. is_some_and(|next| next.same_track(&prepared.plan))
+		});
+		let keep_pending = old_pending.filter(|job| {
+			front
+			. as_ref()
+			. is_some_and(|next| next.same_track(&job.plan))
+		});
+		self.upcoming = upcoming;
+		self.prepared_next = None;
+		self.pending_next = None;
+		self.current_plan = Some(plan.current.clone());
+		self.wait_for_next = plan.start_ms > 0;
+		self.priming = true;
 		self.flush_ring();
 		if self.producer.is_none() {
 			let queue_id = plan.current.queue_id;
 			self.cycle = false;
 			self.upcoming.clear();
 			self.cycle_template.clear();
+			self.priming = false;
+			self.wait_for_next = false;
+			self.current_plan = None;
 			(
 				self.sink
 			)(AudioSignal::TrackError {
@@ -306,25 +559,349 @@ impl AudioRuntime {
 			});
 			return;
 		}
-		match TrackStream::open(&plan.current, self.output_rate, plan.start_ms) {
-			Ok(stream) => {
-				let start_frame = self.produced_frames;
-				self.start_events.push_back(StartEvent {
-					start_frame,
-					queue_id: plan.current.queue_id,
-					start_ms: plan.start_ms,
-					duration_ms: stream.duration_ms,
-				});
-				self.active = Some(ActiveStream {
-					plan: plan.current,
+		self.pending_current = Some(self.create_prepare_job(plan.current, plan.start_ms));
+		if let Some(mut prepared) = keep_prepared {
+			if let Some(next) = self.upcoming.front().cloned() {
+				reconcile_prepared_source(&mut prepared, &next);
+			}
+			self.prepared_next = Some(prepared);
+		} else if let Some(job) = keep_pending {
+			self.pending_next = Some(job);
+		} else {
+			self.ensure_next_job();
+		}
+	}
+
+	fn update_plan(&mut self, plan: AudioPlan) {
+		self.cycle = plan.cycle;
+		self.cycle_template = plan.upcoming.clone();
+		let mut upcoming: VecDeque<PlanItem> = plan.upcoming.into_iter().collect();
+		if let Some(active) = &self.active {
+			if active.plan.queue_id != plan.current.queue_id {
+				if let Some(position) = (
+					upcoming.iter().position(|item| item.queue_id == active.plan.queue_id)
+				) {
+					upcoming.drain(..=position);
+				}
+			}
+		}
+		self.upcoming = upcoming;
+		if self.priming {
+			if self.current_plan.as_ref().is_some_and(|current| {
+				current.same_track(&plan.current)
+			}) {
+				self.current_plan = Some(plan.current);
+			}
+		}
+		self.retain_next_preparation();
+	}
+
+	fn retain_next_preparation(&mut self) {
+		if let Some(mut prepared) = self.prepared_next.take() {
+			if let Some(next) = self.upcoming.front().cloned() {
+				if next.same_track(&prepared.plan) {
+					reconcile_prepared_source(&mut prepared, &next);
+					self.prepared_next = Some(prepared);
+				}
+			}
+		}
+		if self.prepared_next.is_some() {
+			self.pending_next = None;
+			return;
+		}
+		let keep_pending = (
+			self.pending_next
+			. as_ref()
+			. zip(self.upcoming.front())
+			. is_some_and(|(job, next)| next.same_track(&job.plan))
+		);
+		if !keep_pending {
+			self.pending_next = None;
+		}
+	}
+
+	fn switch_to_cached(&mut self, queue_id: u64, path: &Path) {
+		if let Some(active) = self.active.as_mut() {
+			if (
+				active.plan.queue_id == queue_id
+				&& matches!(active.plan.source, StreamSource::WebDav { .. })
+			) {
+				match active.stream.switch_to_file(path) {
+					Ok(()) => {
+						active.plan.source = StreamSource::Local { path: path.to_path_buf() };
+					}
+					Err(error) => log::warn!("could not switch active stream to cache: {error}"),
+				}
+			}
+		}
+		if let Some(prepared) = self.prepared_next.as_mut() {
+			if (
+				prepared.plan.queue_id == queue_id
+				&& matches!(prepared.plan.source, StreamSource::WebDav { .. })
+			) {
+				match prepared.stream.switch_to_file(path) {
+					Ok(()) => {
+						prepared.plan.source = StreamSource::Local {
+							path: path.to_path_buf(),
+						};
+					}
+					Err(error) => log::warn!("could not switch prepared stream to cache: {error}"),
+				}
+			}
+		}
+		if let Some(prepared) = self.prepared_current.as_mut() {
+			if (
+				prepared.plan.queue_id == queue_id
+				&& matches!(prepared.plan.source, StreamSource::WebDav { .. })
+			) {
+				match prepared.stream.switch_to_file(path) {
+					Ok(()) => {
+						prepared.plan.source = StreamSource::Local {
+							path: path.to_path_buf(),
+						};
+					}
+					Err(error) => log::warn!("could not switch prepared stream to cache: {error}"),
+				}
+			}
+		}
+		if let Some(current) = self.current_plan.as_mut() {
+			if (
+				current.queue_id == queue_id
+				&& matches!(current.source, StreamSource::WebDav { .. })
+			) {
+				current.source = StreamSource::Local { path: path.to_path_buf() };
+			}
+		}
+	}
+
+	fn ensure_next_job(&mut self) {
+		if self.prepared_next.is_some() || self.pending_next.is_some() {
+			return;
+		}
+		if self.upcoming.is_empty() && self.cycle && !self.cycle_template.is_empty() {
+			self.upcoming = self.cycle_template.iter().cloned().collect();
+		}
+		let Some(next) = self.upcoming.front().cloned() else {
+			return;
+		};
+		self.pending_next = Some(self.create_prepare_job(next, 0));
+	}
+
+	fn poll_pending_next(&mut self) {
+		let Some(job) = self.pending_next.take() else {
+			return;
+		};
+		let Some(result) = poll_job(&job) else {
+			self.pending_next = Some(job);
+			return;
+		};
+		let Some(next) = self.upcoming.front().cloned() else {
+			return;
+		};
+		if !next.same_track(&job.plan) {
+			return;
+		}
+		match result {
+			Ok(mut stream) => {
+				let plan = resolve_opened_plan(&mut stream, job.plan, &next);
+				self.prepared_next = Some(PreparedTrack {
+					plan,
 					stream,
-					pushed_done: false,
-					end_frame: None,
+					start_ms: 0,
 				});
 			}
 			Err(message) => {
-				let queue_id = plan.current.queue_id;
-				self.fail_without_active(queue_id, message);
+				self.upcoming.pop_front();
+				self.report_prefetch_error(&next, message);
+				self.ensure_next_job();
+			}
+		}
+	}
+
+	fn report_prefetch_error(&mut self, plan: &PlanItem, message: String) {
+		if self.cycle {
+			self.cycle = false;
+			self.upcoming.clear();
+			self.cycle_template.clear();
+		}
+		(
+			self.sink
+		)(AudioSignal::TrackError {
+			session: self.session,
+			queue_id: plan.queue_id,
+			message,
+			active: false,
+		});
+	}
+
+	fn poll_priming(&mut self) -> bool {
+		if self.prepared_current.is_none() {
+			let Some(job) = self.pending_current.take() else {
+				return false;
+			};
+			let Some(result) = poll_job(&job) else {
+				self.pending_current = Some(job);
+				return false;
+			};
+			match result {
+				Ok(mut stream) => {
+					let desired = (
+						self.current_plan.clone().unwrap_or_else(|| job.plan.clone())
+					);
+					let plan = resolve_opened_plan(&mut stream, job.plan, &desired);
+					self.prepared_current = Some(PreparedTrack {
+						plan,
+						stream,
+						start_ms: job.start_ms,
+					});
+				}
+				Err(message) => {
+					self.fail_without_active(job.plan.queue_id, message);
+					return false;
+				}
+			}
+		}
+		if (
+			self.wait_for_next
+			&& !self.upcoming.is_empty()
+			&& self.prepared_next.is_none()
+		) {
+			self.ensure_next_job();
+			return false;
+		}
+		let Some(prepared) = self.prepared_current.take() else {
+			return false;
+		};
+		let start_frame = self.produced_frames;
+		self.markers.push_back(StartMarker {
+			start_frame,
+			queue_id: prepared.plan.queue_id,
+			start_ms: prepared.start_ms,
+			duration_ms: prepared.stream.duration_ms,
+		});
+		self.active = Some(ActiveTrack::new(prepared.plan, prepared.stream));
+		self.priming = false;
+		self.wait_for_next = false;
+		self.current_plan = None;
+		self.ensure_next_job();
+		true
+	}
+
+	fn service_playback(&mut self) {
+		self.emit_signals();
+		if self.pending_next.is_some() {
+			self.poll_pending_next();
+		}
+		if self.priming {
+			if !self.poll_priming() {
+				self.emit_signals();
+				return;
+			}
+		}
+		if self.active.is_some() {
+			self.ensure_next_job();
+		}
+		if let Err(message) = self.fill_ring() {
+			let queue_id = self.active.as_ref().map(|active| active.plan.queue_id).unwrap_or(0);
+			self.fail_active(queue_id, message);
+			return;
+		}
+		self.emit_signals();
+	}
+
+	fn has_future_audio(&self) -> bool {
+		self.prepared_next.is_some()
+		|| self.pending_next.is_some()
+		|| !self.upcoming.is_empty()
+		|| (self.cycle && !self.cycle_template.is_empty())
+	}
+
+	fn fill_ring(&mut self) -> Result<(), String> {
+		loop {
+			let Some(mut active) = self.active.take() else {
+				break;
+			};
+			if !active.pushed_done {
+				let mut failure = None;
+				if let Some(producer) = self.producer.as_mut() {
+					loop {
+						if let Err(error) = active.stream.fill_pending(DECODE_TARGET_FRAMES) {
+							failure = Some(error);
+							break;
+						}
+						let vacant_frames = producer.vacant_len() / 2;
+						let pushed = active.stream.push_pending(producer, vacant_frames);
+						self.produced_frames += pushed as u64;
+						if active.stream.is_finished() {
+							active.pushed_done = true;
+							active.end_frame = Some(self.produced_frames);
+							break;
+						}
+						if pushed == 0 || producer.vacant_len() < 2 {
+							break;
+						}
+					}
+				} else {
+					active.pushed_done = true;
+					active.end_frame = Some(self.produced_frames);
+				}
+				if let Some(error) = failure {
+					self.active = Some(active);
+					return Err(error);
+				}
+			}
+			if !active.pushed_done {
+				self.active = Some(active);
+				break;
+			}
+			if let Some(prepared) = self.prepared_next.take() {
+				if self.upcoming.front().is_some_and(|next| {
+					next.same_track(&prepared.plan)
+				}) {
+					self.upcoming.pop_front();
+				}
+				let start_frame = self.produced_frames;
+				self.markers.push_back(StartMarker {
+					start_frame,
+					queue_id: prepared.plan.queue_id,
+					start_ms: prepared.start_ms,
+					duration_ms: prepared.stream.duration_ms,
+				});
+				self.active = Some(ActiveTrack::new(prepared.plan, prepared.stream));
+				continue;
+			}
+			if self.has_future_audio() {
+				self.active = Some(active);
+				break;
+			}
+			let end_frame = active.end_frame.unwrap_or(self.produced_frames);
+			self.drain_end = Some(end_frame);
+			break;
+		}
+		Ok(())
+	}
+
+	fn emit_signals(&mut self) {
+		let played = self.shared.played_frames();
+		while let Some(marker) = self.markers.front() {
+			if played < marker.start_frame {
+				break;
+			}
+			let marker = self.markers.pop_front().unwrap_or_else(|| unreachable!());
+			(
+				self.sink
+			)(AudioSignal::TrackStarted {
+				session: self.session,
+				queue_id: marker.queue_id,
+				start_frame: marker.start_frame,
+				start_ms: marker.start_ms,
+				duration_ms: marker.duration_ms,
+			});
+		}
+		if let Some(end_frame) = self.drain_end {
+			if played >= end_frame {
+				self.drain_end = None;
+				(self.sink)(AudioSignal::Ended { session: self.session });
 			}
 		}
 	}
@@ -364,156 +941,6 @@ impl AudioRuntime {
 		}
 		let _ = producer;
 		self.produced_frames = self.shared.played_frames();
-	}
-
-	fn emit_finished_events(&mut self) {
-		let played = self.shared.played_frames();
-		while let Some(event) = self.start_events.front() {
-			if played < event.start_frame {
-				break;
-			}
-			let event = self.start_events.pop_front().unwrap_or_else(|| unreachable!());
-			(
-				self.sink
-			)(AudioSignal::TrackStarted {
-				session: self.session,
-				queue_id: event.queue_id,
-				start_frame: event.start_frame,
-				start_ms: event.start_ms,
-				duration_ms: event.duration_ms,
-			});
-		}
-		let ended = (
-			self.active
-			. as_ref()
-			. is_some_and(|active| {
-				let reached_end = active.end_frame.is_some_and(|end| played >= end);
-				active.pushed_done && reached_end && !self.has_future_audio()
-			})
-		);
-		if ended {
-			self.active = None;
-			(self.sink)(AudioSignal::Ended { session: self.session });
-		}
-	}
-
-	fn has_future_audio(&self) -> bool {
-		self.prefetched.is_some()
-		|| !self.upcoming.is_empty()
-		|| (self.cycle && !self.cycle_template.is_empty())
-	}
-
-	fn service_playback(&mut self) {
-		self.emit_finished_events();
-		if self.active.is_none() {
-			return;
-		}
-		if let Err(message) = self.fill_active() {
-			let queue_id = self.active.as_ref().map(|active| active.plan.queue_id).unwrap_or(0);
-			self.fail_active(queue_id, message);
-			return;
-		}
-		self.ensure_prefetch();
-		let ready_to_promote = (
-			self.active.as_ref().is_some_and(|active| active.pushed_done)
-			&& self.prefetched.is_some()
-		);
-		if ready_to_promote {
-			self.promote_prefetched();
-			if let Err(message) = self.fill_active() {
-				let queue_id = self.active.as_ref().map(|active| active.plan.queue_id).unwrap_or(0);
-				self.fail_active(queue_id, message);
-				return;
-			}
-		}
-		self.emit_finished_events();
-	}
-
-	fn fill_active(&mut self) -> Result<(), String> {
-		let Self {
-			producer,
-			active,
-			produced_frames,
-			..
-		} = self;
-		let Some(producer) = producer.as_mut() else {
-			return Ok(());
-		};
-		let Some(active) = active.as_mut() else {
-			return Ok(());
-		};
-		if active.pushed_done {
-			return Ok(());
-		}
-		loop {
-			active.stream.fill_pending(DECODE_TARGET_FRAMES)?;
-			let vacant_frames = producer.vacant_len() / 2;
-			let pushed = active.stream.push_pending(producer, vacant_frames);
-			*produced_frames += pushed as u64;
-			if active.stream.is_finished() {
-				active.pushed_done = true;
-				active.end_frame = Some(*produced_frames);
-				break;
-			}
-			if pushed == 0 || producer.vacant_len() < 2 {
-				break;
-			}
-		}
-		Ok(())
-	}
-
-	fn ensure_prefetch(&mut self) {
-		if self.prefetched.is_some() || self.active.is_none() {
-			return;
-		}
-		if self.upcoming.is_empty() && self.cycle && !self.cycle_template.is_empty() {
-			self.upcoming = self.cycle_template.iter().cloned().collect();
-		}
-		let Some(next) = self.upcoming.front().cloned() else {
-			return;
-		};
-		match TrackStream::open(&next, self.output_rate, 0) {
-			Ok(stream) => {
-				self.prefetched = Some(OpenedItem { plan: next, stream });
-			}
-			Err(message) => {
-				self.upcoming.pop_front();
-				if self.cycle {
-					// Do not spin retrying a broken item in a looping queue.
-					self.cycle = false;
-					self.upcoming.clear();
-					self.cycle_template.clear();
-				}
-				(
-					self.sink
-				)(AudioSignal::TrackError {
-					session: self.session,
-					queue_id: next.queue_id,
-					message,
-					active: false,
-				});
-			}
-		}
-	}
-
-	fn promote_prefetched(&mut self) {
-		let Some(opened) = self.prefetched.take() else {
-			return;
-		};
-		self.upcoming.pop_front();
-		let start_frame = self.produced_frames;
-		self.start_events.push_back(StartEvent {
-			start_frame,
-			queue_id: opened.plan.queue_id,
-			start_ms: 0,
-			duration_ms: opened.stream.duration_ms,
-		});
-		self.active = Some(ActiveStream {
-			plan: opened.plan,
-			stream: opened.stream,
-			pushed_done: false,
-			end_frame: None,
-		});
 	}
 
 	fn rebuild_stream(&mut self, requested: Option<&str>, device_changed: bool) {
@@ -712,9 +1139,12 @@ mod tests {
 	use super::*;
 	use crate::audio::decoder::write_test_wav;
 	use crate::model::Track;
+	use std::io::{BufRead, BufReader, Write as _};
+	use std::net::{TcpListener, TcpStream};
+	use std::sync::atomic::AtomicBool;
 	use std::sync::mpsc::{Receiver as StdReceiver, channel as std_channel};
 
-	fn plan_item(queue_id: u64, path: &std::path::Path) -> PlanItem {
+	fn plan_item(queue_id: u64, path: &Path) -> PlanItem {
 		PlanItem {
 			queue_id,
 			track: Track::local(path),
@@ -723,23 +1153,9 @@ mod tests {
 		}
 	}
 
-	fn ack_next_flush(shared: &Arc<SharedControl>) -> thread::JoinHandle<()> {
-		let shared = shared.clone();
-		thread::spawn(move || {
-			let deadline = Instant::now() + Duration::from_secs(2);
-			while Instant::now() < deadline {
-				let generation = shared.flush_generation.load(Ordering::Acquire);
-				if generation > 0 {
-					shared.flush_acknowledged.store(generation, Ordering::Release);
-					return;
-				}
-				thread::sleep(Duration::from_millis(1));
-			}
-		})
-	}
-
 	fn setup_test_runtime(
 		capacity: usize,
+		output_rate: u32,
 	) -> (AudioRuntime, StdReceiver<AudioSignal>, HeapCons<f32>) {
 		let (signal_tx, signal_rx) = std_channel();
 		let sink: AudioSignalSink = Arc::new(move |signal| {
@@ -749,8 +1165,21 @@ mod tests {
 		let ring = HeapRb::<f32>::new(capacity);
 		let (producer, consumer) = ring.split();
 		runtime.producer = Some(producer);
-		runtime.output_rate = 48_000;
+		runtime.output_rate = output_rate;
 		(runtime, signal_rx, consumer)
+	}
+
+	fn ack_flushes(shared: &Arc<SharedControl>, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+		let shared = shared.clone();
+		thread::spawn(move || {
+			while !stop.load(Ordering::Acquire) {
+				let generation = shared.flush_generation.load(Ordering::Acquire);
+				if generation > shared.flush_acknowledged.load(Ordering::Acquire) {
+					shared.flush_acknowledged.store(generation, Ordering::Release);
+				}
+				thread::sleep(Duration::from_millis(1));
+			}
+		})
 	}
 
 	fn drain(consumer: &mut HeapCons<f32>, runtime: &AudioRuntime) -> Vec<[f32; 2]> {
@@ -766,6 +1195,27 @@ mod tests {
 		frames
 	}
 
+	fn callback_block(
+		consumer: &mut HeapCons<f32>,
+		runtime: &AudioRuntime,
+		frames: usize,
+	) -> (Vec<[f32; 2]>, usize) {
+		let mut output = Vec::with_capacity(frames);
+		let mut underrun = 0_usize;
+		for _ in 0..frames {
+			let mut frame = [0.0_f32; 2];
+			if consumer.pop_slice(&mut frame) < 2 {
+				underrun += 1;
+				output.push([0.0_f32; 2]);
+			} else {
+				output.push(frame);
+			}
+		}
+		let played = (frames - underrun) as u64;
+		runtime.shared.played_frames.fetch_add(played, Ordering::AcqRel);
+		(output, underrun)
+	}
+
 	fn collect_signals(
 		signals: &StdReceiver<AudioSignal>,
 		started: &mut Vec<(u64, u64)>,
@@ -777,10 +1227,128 @@ mod tests {
 					started.push((queue_id, start_frame));
 				}
 				AudioSignal::Ended { .. } => *ended = true,
-				AudioSignal::TrackError { message, .. } => panic!("unexpected audio error: {message}"),
+				AudioSignal::TrackError { message, .. } => {
+					panic!("unexpected audio error: {message}");
+				}
 				_ => {}
 			}
 		}
+	}
+
+	fn run_plan_to_end_at(
+		plan: AudioPlan,
+		capacity: usize,
+		output_rate: u32,
+	) -> (Vec<[f32; 2]>, Vec<(u64, u64)>) {
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(capacity, output_rate);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		runtime.handle_command(AudioCommand::Load(plan));
+		let mut output = Vec::new();
+		let mut started = Vec::new();
+		let mut ended = false;
+		for _ in 0..2_000 {
+			runtime.service_playback();
+			output.extend(drain(&mut consumer, &runtime));
+			collect_signals(&signals, &mut started, &mut ended);
+			if ended {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		assert!(ended, "playback should end");
+		(output, started)
+	}
+
+	fn run_plan_to_end(
+		plan: AudioPlan,
+		capacity: usize,
+	) -> (Vec<[f32; 2]>, Vec<(u64, u64)>) {
+		run_plan_to_end_at(plan, capacity, 48_000)
+	}
+
+	fn serve_audio_range(stream: &mut TcpStream, bytes: &[u8], delay: Duration) {
+		let Ok(clone) = stream.try_clone() else {
+			return;
+		};
+		let mut reader = BufReader::new(clone);
+		let mut line = String::new();
+		if reader.read_line(&mut line).unwrap_or(0) == 0 {
+			return;
+		}
+		let mut parts = line.split_whitespace();
+		let method = parts.next().unwrap_or("").to_string();
+		let mut range = None;
+		loop {
+			line.clear();
+			if reader.read_line(&mut line).unwrap_or(0) == 0 {
+				break;
+			}
+			let trimmed = line.trim_end_matches(['\r', '\n']);
+			if trimmed.is_empty() {
+				break;
+			}
+			if let Some((name, value)) = trimmed.split_once(':') {
+				if name.eq_ignore_ascii_case("range") {
+					range = Some(value.trim().to_string());
+				}
+			}
+		}
+		if !delay.is_zero() {
+			thread::sleep(delay);
+		}
+		if method == "HEAD" {
+			let response = format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+				bytes.len()
+			);
+			let _ = stream.write_all(response.as_bytes());
+			return;
+		}
+		if method == "GET" {
+			let (status, extra, body) = if let Some(spec) = range {
+				let spec = spec.strip_prefix("bytes=").unwrap_or("");
+				let (start, end) = spec.split_once('-').unwrap_or(("0", ""));
+				let start = start.parse::<usize>().unwrap_or(0).min(bytes.len());
+				let end = (
+					end
+					. parse::<usize>()
+					. map(|value| value.min(bytes.len().saturating_sub(1)))
+					. unwrap_or(bytes.len().saturating_sub(1))
+				);
+				let status = "206 Partial Content";
+				let extra = format!(
+					"Content-Range: bytes {start}-{end}/{}\r\n",
+					bytes.len(),
+				);
+				(status, extra, &bytes[start..=end])
+			} else {
+				("200 OK", String::new(), bytes)
+			};
+			let response = format!(
+				"HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+				body.len(),
+			);
+			let _ = stream.write_all(response.as_bytes());
+			let _ = stream.write_all(body);
+		}
+	}
+
+	fn spawn_audio_server(bytes: Vec<u8>, delay: Duration) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let address = listener.local_addr().unwrap();
+		thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else {
+					break;
+				};
+				let bytes = bytes.clone();
+				thread::spawn(move || serve_audio_range(&mut stream, &bytes, delay));
+			}
+		});
+		format!("http://{address}/track.mp3")
 	}
 
 	#[test]
@@ -792,9 +1360,6 @@ mod tests {
 		write_test_wav(&path_a, 44_100, &vec![0.25_f32; 4410], &vec![0.25_f32; 4410]);
 		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 4800], &vec![-0.25_f32; 4800]);
 		write_test_wav(&path_c, 96_000, &vec![0.5_f32; 4800], &vec![0.5_f32; 4800]);
-
-		let (mut runtime, signals, mut consumer) = setup_test_runtime(1_000_000);
-		let ack = ack_next_flush(&runtime.shared);
 		let plan = AudioPlan {
 			session: 1,
 			current: plan_item(11, &path_a),
@@ -802,45 +1367,47 @@ mod tests {
 			cycle: false,
 			start_ms: 0,
 		};
-		assert!(!runtime.handle_command(AudioCommand::Load(plan)));
-		ack.join().unwrap();
-
-		let mut output: Vec<[f32; 2]> = Vec::new();
-		let mut started = Vec::new();
-		let mut ended = false;
-		for _ in 0..30 {
-			runtime.service_playback();
-			output.extend(drain(&mut consumer, &runtime));
-			collect_signals(&signals, &mut started, &mut ended);
-			if ended {
-				break;
-			}
-		}
-		runtime.service_playback();
-		collect_signals(&signals, &mut started, &mut ended);
-
-		assert!(ended, "playback should end after the last track");
+		let (output, started) = run_plan_to_end(plan, 1_000_000);
 		assert_eq!(started, vec![(11, 0), (22, 4800), (33, 9600)]);
 		assert_eq!(output.len(), 12_000);
 		for frame in &output[..4800] {
 			assert!((frame[0] - 0.25).abs() < 0.001);
 		}
-		// The second track begins on the exact frame after the first ends: no
-		// silence, no overlap, and no resampling tail from the previous track.
 		for frame in &output[4800..9600] {
 			assert!((frame[0] + 0.25).abs() < 0.001);
 		}
 		for frame in &output[9600..12_000] {
 			assert!((frame[0] - 0.5).abs() < 0.001);
 		}
-		assert!((output[4799][0] - 0.25).abs() < 0.001);
-		assert!((output[4800][0] + 0.25).abs() < 0.001);
-		assert!((output[9599][0] + 0.25).abs() < 0.001);
-		assert!((output[9600][0] - 0.5).abs() < 0.001);
 	}
 
 	#[test]
-	fn updating_upcoming_without_restart_replaces_the_prefetched_track() {
+	fn local_transition_uses_exact_frames_at_192khz() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		write_test_wav(&path_a, 48_000, &vec![0.25_f32; 480], &vec![0.25_f32; 480]);
+		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 480], &vec![-0.25_f32; 480]);
+		let plan = AudioPlan {
+			session: 2,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b)],
+			cycle: false,
+			start_ms: 0,
+		};
+		let (output, started) = run_plan_to_end_at(plan, 1_000_000, 192_000);
+		assert_eq!(started, vec![(1, 0), (2, 1920)]);
+		assert_eq!(output.len(), 3840);
+		for frame in &output[..1920] {
+			assert!((frame[0] - 0.25).abs() < 0.002);
+		}
+		for frame in &output[1920..] {
+			assert!((frame[0] + 0.25).abs() < 0.002);
+		}
+	}
+
+	#[test]
+	fn updating_upcoming_without_restart_replaces_the_prepared_track() {
 		let directory = tempfile::tempdir().unwrap();
 		let path_a = directory.path().join("a.wav");
 		let path_b = directory.path().join("b.wav");
@@ -848,9 +1415,9 @@ mod tests {
 		write_test_wav(&path_a, 48_000, &vec![0.25_f32; 480], &vec![0.25_f32; 480]);
 		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 480], &vec![-0.25_f32; 480]);
 		write_test_wav(&path_c, 48_000, &vec![0.5_f32; 480], &vec![0.5_f32; 480]);
-
-		let (mut runtime, signals, mut consumer) = setup_test_runtime(1_000_000);
-		let ack = ack_next_flush(&runtime.shared);
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(400, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
 		let initial = AudioPlan {
 			session: 7,
 			current: plan_item(1, &path_a),
@@ -859,7 +1426,21 @@ mod tests {
 			start_ms: 0,
 		};
 		runtime.handle_command(AudioCommand::Load(initial));
-		ack.join().unwrap();
+		for _ in 0..500 {
+			runtime.service_playback();
+			if (
+				runtime.active.as_ref().is_some_and(|active| active.plan.queue_id == 1)
+				&& runtime.prepared_next.is_some()
+			) {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert_eq!(runtime.active.as_ref().map(|active| active.plan.queue_id), Some(1));
+		assert_eq!(
+			runtime.prepared_next.as_ref().map(|prepared| prepared.plan.queue_id),
+			Some(2),
+		);
 		let updated = AudioPlan {
 			session: 7,
 			current: plan_item(1, &path_a),
@@ -868,24 +1449,565 @@ mod tests {
 			start_ms: 0,
 		};
 		runtime.handle_command(AudioCommand::Load(updated));
-
-		let mut output = Vec::new();
+		assert_eq!(
+			runtime.prepared_next.as_ref().map(|prepared| prepared.plan.queue_id),
+			None,
+		);
+		let mut output = drain(&mut consumer, &runtime);
 		let mut started = Vec::new();
 		let mut ended = false;
-		for _ in 0..20 {
+		for _ in 0..500 {
 			runtime.service_playback();
 			output.extend(drain(&mut consumer, &runtime));
 			collect_signals(&signals, &mut started, &mut ended);
 			if ended {
 				break;
 			}
+			thread::sleep(Duration::from_millis(1));
 		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
 		assert!(ended);
-		assert_eq!(started.iter().map(|(queue_id, _)| *queue_id).collect::<Vec<_>>(), vec![1, 3]);
+		assert_eq!(
+			started.iter().map(|(queue_id, _)| *queue_id).collect::<Vec<_>>(),
+			vec![1, 3],
+		);
 		assert_eq!(output.len(), 960);
 		for frame in &output[480..] {
 			assert!((frame[0] - 0.5).abs() < 0.001);
 		}
+	}
+
+	#[test]
+	fn compressed_tracks_transition_without_padding_gaps() {
+		let directory = tempfile::tempdir().unwrap();
+		let paths = [
+			("a.mp3", include_bytes!("../../tests/fixtures/gapless_a.mp3").as_slice()),
+			("b.mp3", include_bytes!("../../tests/fixtures/gapless_b.mp3").as_slice()),
+			("a.ogg", include_bytes!("../../tests/fixtures/gapless_a.ogg").as_slice()),
+			("b.ogg", include_bytes!("../../tests/fixtures/gapless_b.ogg").as_slice()),
+		];
+		let mut local_paths = Vec::new();
+		for (name, bytes) in paths {
+			let path = directory.path().join(name);
+			std::fs::write(&path, bytes).unwrap();
+			local_paths.push(path);
+		}
+		let plan = AudioPlan {
+			session: 11,
+			current: plan_item(1, &local_paths[0]),
+			upcoming: vec![
+				plan_item(2, &local_paths[1]),
+				plan_item(3, &local_paths[2]),
+				plan_item(4, &local_paths[3]),
+			],
+			cycle: false,
+			start_ms: 0,
+		};
+		let (output, started) = run_plan_to_end(plan, 1_000_000);
+		assert_eq!(started, vec![(1, 0), (2, 12_000), (3, 24_000), (4, 36_000)]);
+		assert_eq!(output.len(), 48_000);
+	}
+
+	#[test]
+	fn boundary_silence_is_trimmed_between_tracks() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		let mut samples_a = vec![0.0_f32; 3600];
+		samples_a.extend(vec![0.25_f32; 240]);
+		samples_a.extend(vec![0.0_f32; 7200]);
+		let mut samples_b = vec![0.0_f32; 7200];
+		samples_b.extend(vec![-0.25_f32; 240]);
+		samples_b.extend(vec![0.0_f32; 3600]);
+		write_test_wav(&path_a, 48_000, &samples_a, &samples_a);
+		write_test_wav(&path_b, 48_000, &samples_b, &samples_b);
+		let plan = AudioPlan {
+			session: 12,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b)],
+			cycle: false,
+			start_ms: 0,
+		};
+		let (output, started) = run_plan_to_end(plan, 1_000_000);
+		assert_eq!(started, vec![(1, 0), (2, 240)]);
+		assert_eq!(output.len(), 480);
+		for frame in &output[..240] {
+			assert!((frame[0] - 0.25).abs() < 0.001);
+		}
+		for frame in &output[240..] {
+			assert!((frame[0] + 0.25).abs() < 0.001);
+		}
+	}
+
+	#[test]
+	fn cache_ready_switches_active_and_prepared_sources() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		write_test_wav(&path_a, 48_000, &vec![0.25_f32; 480], &vec![0.25_f32; 480]);
+		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 480], &vec![-0.25_f32; 480]);
+		let (mut runtime, _signals, _consumer) = setup_test_runtime(10_000, 48_000);
+		let mut active_plan = plan_item(1, &path_a);
+		let active_stream = TrackStream::open(&active_plan, 48_000, 0).unwrap();
+		active_plan.source = StreamSource::WebDav {
+			url: "http://cached/a.wav".to_string(),
+			username: String::new(),
+			password: String::new(),
+		};
+		runtime.active = Some(ActiveTrack::new(active_plan, active_stream));
+		let mut next_plan = plan_item(2, &path_b);
+		let next_stream = TrackStream::open(&next_plan, 48_000, 0).unwrap();
+		next_plan.source = StreamSource::WebDav {
+			url: "http://cached/b.wav".to_string(),
+			username: String::new(),
+			password: String::new(),
+		};
+		runtime.prepared_next = Some(PreparedTrack {
+			plan: next_plan,
+			stream: next_stream,
+			start_ms: 0,
+		});
+		runtime.handle_command(AudioCommand::CacheReady {
+			queue_id: 1,
+			path: path_a.clone(),
+		});
+		assert_eq!(
+			runtime.active.as_ref().unwrap().plan.source,
+			StreamSource::Local { path: path_a.clone() },
+		);
+		assert!(matches!(
+			runtime.prepared_next.as_ref().unwrap().plan.source,
+			StreamSource::WebDav { .. }
+		));
+		runtime.handle_command(AudioCommand::CacheReady {
+			queue_id: 2,
+			path: path_b.clone(),
+		});
+		assert_eq!(
+			runtime.prepared_next.as_ref().unwrap().plan.source,
+			StreamSource::Local { path: path_b.clone() },
+		);
+	}
+
+	#[test]
+	fn plan_update_after_promotion_does_not_duplicate_active_track() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		let path_c = directory.path().join("c.wav");
+		write_test_wav(&path_a, 48_000, &vec![0.25_f32; 480], &vec![0.25_f32; 480]);
+		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 480], &vec![-0.25_f32; 480]);
+		write_test_wav(&path_c, 48_000, &vec![0.5_f32; 480], &vec![0.5_f32; 480]);
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(1_000_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let plan = AudioPlan {
+			session: 12,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b), plan_item(3, &path_c)],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.as_ref().is_some_and(|active| active.plan.queue_id == 2) {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert_eq!(runtime.active.as_ref().map(|active| active.plan.queue_id), Some(2));
+		let stale = AudioPlan {
+			session: 12,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b), plan_item(3, &path_c)],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(stale));
+		let mut output = Vec::new();
+		let mut started = Vec::new();
+		let mut ended = false;
+		for _ in 0..500 {
+			runtime.service_playback();
+			output.extend(drain(&mut consumer, &runtime));
+			collect_signals(&signals, &mut started, &mut ended);
+			if ended {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		assert!(ended);
+		assert_eq!(
+			started.iter().map(|(queue_id, _)| *queue_id).collect::<Vec<_>>(),
+			vec![1, 2, 3],
+		);
+		assert_eq!(output.len(), 1440);
+	}
+
+	#[test]
+	fn webdav_mp3_cache_ready_keeps_gapless_transition() {
+		let bytes = include_bytes!("../../tests/fixtures/large_gapless.mp3").to_vec();
+		let url = spawn_audio_server(bytes.clone(), Duration::ZERO);
+		let directory = tempfile::tempdir().unwrap();
+		let cached = directory.path().join("cached.mp3");
+		std::fs::write(&cached, &bytes).unwrap();
+		let make_item = |queue_id: u64, source: StreamSource| PlanItem {
+			queue_id,
+			track: Track::local(Path::new("track.mp3")),
+			source,
+			duration_ms: None,
+		};
+		let local_source = || StreamSource::Local { path: cached.clone() };
+		let webdav_source = || StreamSource::WebDav {
+			url: url.clone(),
+			username: String::new(),
+			password: String::new(),
+		};
+		let run = |cache_step: Option<usize>| {
+			let (mut runtime, signals, mut consumer) = setup_test_runtime(96_000, 48_000);
+			let stop = Arc::new(AtomicBool::new(false));
+			let ack = ack_flushes(&runtime.shared, stop.clone());
+			let plan = AudioPlan {
+				session: 20,
+				current: make_item(1, webdav_source()),
+				upcoming: vec![make_item(2, webdav_source())],
+				cycle: false,
+				start_ms: 0,
+			};
+			runtime.handle_command(AudioCommand::Load(plan));
+			let mut output = Vec::new();
+			let mut started = Vec::new();
+			let mut ended = false;
+			for step in 0..200 {
+				runtime.service_playback();
+				if cache_step == Some(step) {
+					runtime.handle_command(AudioCommand::CacheReady {
+						queue_id: 1,
+						path: cached.clone(),
+					});
+					runtime.handle_command(AudioCommand::CacheReady {
+						queue_id: 2,
+						path: cached.clone(),
+					});
+					runtime.handle_command(AudioCommand::Load(AudioPlan {
+						session: 20,
+						current: make_item(1, local_source()),
+						upcoming: vec![make_item(2, local_source())],
+						cycle: false,
+						start_ms: 0,
+					}));
+				}
+				output.extend(drain(&mut consumer, &runtime));
+				collect_signals(&signals, &mut started, &mut ended);
+				if ended {
+					break;
+				}
+				thread::sleep(Duration::from_millis(1));
+			}
+			stop.store(true, Ordering::Release);
+			ack.join().unwrap();
+			(output, started)
+		};
+		let (baseline, baseline_started) = run(None);
+		for cache_step in [Some(2), Some(5)] {
+			let (actual, started) = run(cache_step);
+			assert_eq!(started, baseline_started);
+			assert_eq!(started, vec![(1, 0), (2, 384_000)]);
+			assert_eq!(actual.len(), baseline.len());
+			assert_eq!(actual, baseline);
+		}
+	}
+
+	#[test]
+	fn seek_near_end_preserves_prefetched_transition() {
+		let bytes = include_bytes!("../../tests/fixtures/large_gapless.mp3").to_vec();
+		let fast_url = spawn_audio_server(bytes.clone(), Duration::ZERO);
+		let directory = tempfile::tempdir().unwrap();
+		let cached = directory.path().join("cached.mp3");
+		std::fs::write(&cached, &bytes).unwrap();
+		let make_item = |queue_id: u64, source: StreamSource| PlanItem {
+			queue_id,
+			track: Track::local(Path::new("track.mp3")),
+			source,
+			duration_ms: None,
+		};
+		let local_source = || StreamSource::Local { path: cached.clone() };
+		let webdav_source = || StreamSource::WebDav {
+			url: fast_url.clone(),
+			username: String::new(),
+			password: String::new(),
+		};
+		let baseline_plan = AudioPlan {
+			session: 40,
+			current: make_item(1, local_source()),
+			upcoming: vec![make_item(2, local_source())],
+			cycle: false,
+			start_ms: 7_800,
+		};
+		let (baseline_output, baseline_started) = run_plan_to_end(baseline_plan, 96_000);
+		assert_eq!(baseline_started.len(), 2);
+		let tail_frames = baseline_started[1].1 - baseline_started[0].1;
+
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(96_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let initial_plan = AudioPlan {
+			session: 39,
+			current: make_item(1, webdav_source()),
+			upcoming: vec![make_item(2, webdav_source())],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(initial_plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(runtime.active.is_some());
+		while signals.try_recv().is_ok() {}
+		let seek_plan = AudioPlan {
+			session: 41,
+			current: make_item(1, webdav_source()),
+			upcoming: vec![make_item(2, webdav_source())],
+			cycle: false,
+			start_ms: 7_800,
+		};
+		runtime.handle_command(AudioCommand::Load(seek_plan));
+		consumer.clear();
+		let seek_start_frame = runtime.produced_frames;
+		let mut output = Vec::new();
+		let mut started = Vec::new();
+		let mut ended = false;
+		for _ in 0..500 {
+			runtime.service_playback();
+			output.extend(drain(&mut consumer, &runtime));
+			collect_signals(&signals, &mut started, &mut ended);
+			if ended {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		assert!(ended);
+		assert_eq!(output, baseline_output);
+		assert_eq!(started.len(), 2);
+		assert_eq!(started[0], (1, seek_start_frame));
+		assert_eq!(started[1], (2, seek_start_frame + tail_frames));
+	}
+
+	#[test]
+	fn seek_near_end_paced_callback_has_no_gap() {
+		let bytes = include_bytes!("../../tests/fixtures/large_gapless.mp3").to_vec();
+		let fast_url = spawn_audio_server(bytes.clone(), Duration::ZERO);
+		let slow_url = spawn_audio_server(bytes.clone(), Duration::from_millis(1_100));
+		let directory = tempfile::tempdir().unwrap();
+		let cached = directory.path().join("cached.mp3");
+		std::fs::write(&cached, &bytes).unwrap();
+		let make_item = |queue_id: u64, source: StreamSource| PlanItem {
+			queue_id,
+			track: Track::local(Path::new("track.mp3")),
+			source,
+			duration_ms: None,
+		};
+		let local_source = || StreamSource::Local { path: cached.clone() };
+		let fast_source = || StreamSource::WebDav {
+			url: fast_url.clone(),
+			username: String::new(),
+			password: String::new(),
+		};
+		let slow_source = || StreamSource::WebDav {
+			url: slow_url.clone(),
+			username: String::new(),
+			password: String::new(),
+		};
+		let baseline_plan = AudioPlan {
+			session: 80,
+			current: make_item(1, local_source()),
+			upcoming: vec![make_item(2, local_source())],
+			cycle: false,
+			start_ms: 6_000,
+		};
+		let (baseline_output, baseline_started) = run_plan_to_end(baseline_plan, 96_000);
+		assert_eq!(baseline_started.len(), 2);
+		let tail_frames = (baseline_started[1].1 - baseline_started[0].1) as usize;
+		let check_frames = tail_frames + 24_000;
+		assert!(baseline_output.len() >= check_frames);
+
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(96_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let initial_plan = AudioPlan {
+			session: 81,
+			current: make_item(1, fast_source()),
+			upcoming: vec![make_item(2, slow_source())],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(initial_plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(runtime.active.is_some());
+		assert!(runtime.pending_next.is_some());
+		while signals.try_recv().is_ok() {}
+		let seek_plan = AudioPlan {
+			session: 82,
+			current: make_item(1, fast_source()),
+			upcoming: vec![make_item(2, slow_source())],
+			cycle: false,
+			start_ms: 6_000,
+		};
+		let seek_started = Instant::now();
+		runtime.handle_command(AudioCommand::Load(seek_plan));
+		consumer.clear();
+		assert!(runtime.priming);
+		assert!(runtime.wait_for_next);
+		let seek_start_frame = runtime.produced_frames;
+		let mut collected = Vec::with_capacity(check_frames);
+		let mut started = Vec::new();
+		let mut ended = false;
+		let mut underrun_blocks = 0_usize;
+		let mut heard_audio = false;
+		for _ in 0..1_000 {
+			runtime.service_playback();
+			let (block, underrun) = callback_block(&mut consumer, &runtime, 480);
+			collect_signals(&signals, &mut started, &mut ended);
+			let real_frames = 480 - underrun;
+			if !heard_audio {
+				if real_frames == 0 {
+					thread::sleep(Duration::from_millis(10));
+					continue;
+				}
+				heard_audio = true;
+			}
+			if collected.len() < check_frames {
+				let gap_before_end = (
+					underrun > 0 && collected.len() + real_frames < check_frames
+				);
+				if gap_before_end {
+					underrun_blocks += 1;
+				}
+				let take = real_frames.min(check_frames - collected.len());
+				collected.extend_from_slice(&block[..take]);
+			}
+			if collected.len() >= check_frames {
+				break;
+			}
+			thread::sleep(Duration::from_millis(10));
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		runtime.service_playback();
+		collect_signals(&signals, &mut started, &mut ended);
+
+		assert!(heard_audio, "audio should start after prefetch finishes");
+		assert!(
+			seek_started.elapsed() < Duration::from_secs(8),
+			"seek priming should complete in test window",
+		);
+		assert_eq!(underrun_blocks, 0, "callback underrun inside the transition");
+		assert_eq!(collected.as_slice(), &baseline_output[..check_frames]);
+		assert_eq!(started.len(), 2);
+		assert_eq!(started[0], (1, seek_start_frame));
+		assert_eq!(started[1], (2, seek_start_frame + tail_frames as u64));
+	}
+
+	#[test]
+	fn reconcile_pending_webdav_source_to_local_cache() {
+		let bytes = include_bytes!("../../tests/fixtures/large_gapless.mp3").to_vec();
+		let url = spawn_audio_server(bytes, Duration::ZERO);
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("track.mp3");
+		std::fs::write(&path, include_bytes!("../../tests/fixtures/large_gapless.mp3")).unwrap();
+		let (mut runtime, _signals, _consumer) = setup_test_runtime(10_000, 48_000);
+		let mut desired = plan_item(2, &path);
+		desired.source = StreamSource::Local { path: path.clone() };
+		runtime.upcoming.push_back(desired);
+		let mut opened = plan_item(2, &path);
+		opened.source = StreamSource::WebDav {
+			url,
+			username: String::new(),
+			password: String::new(),
+		};
+		let stream = TrackStream::open(&opened, 48_000, 0).unwrap();
+		let (result_tx, result_rx) = std_channel();
+		result_tx.send(Ok(stream)).unwrap();
+		runtime.pending_next = Some(PrepJob {
+			plan: opened,
+			start_ms: 0,
+			result: result_rx,
+		});
+		runtime.poll_pending_next();
+		assert_eq!(
+			runtime.prepared_next.as_ref().unwrap().plan.source,
+			StreamSource::Local { path: path.clone() },
+		);
+	}
+
+	#[test]
+	fn prefetch_open_runs_off_service_thread() {
+		let bytes = include_bytes!("../../tests/fixtures/large_gapless.mp3").to_vec();
+		let url = spawn_audio_server(bytes.clone(), Duration::from_millis(500));
+		let directory = tempfile::tempdir().unwrap();
+		let local_path = directory.path().join("track.mp3");
+		std::fs::write(&local_path, &bytes).unwrap();
+		let (mut runtime, _signals, mut consumer) = setup_test_runtime(96_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let plan = AudioPlan {
+			session: 50,
+			current: plan_item(1, &local_path),
+			upcoming: vec![PlanItem {
+				queue_id: 2,
+				track: Track::local(Path::new("track.mp3")),
+				source: StreamSource::WebDav {
+					url,
+					username: String::new(),
+					password: String::new(),
+				},
+				duration_ms: None,
+			}],
+			cycle: false,
+			start_ms: 0,
+		};
+		let load_started = Instant::now();
+		runtime.handle_command(AudioCommand::Load(plan));
+		let load_elapsed = load_started.elapsed();
+		assert!(
+			load_elapsed < Duration::from_millis(250),
+			"loading blocked on prefetch: {load_elapsed:?}",
+		);
+		for _ in 0..500 {
+			let service_started = Instant::now();
+			runtime.service_playback();
+			let service_elapsed = service_started.elapsed();
+			assert!(
+				service_elapsed < Duration::from_millis(250),
+				"service playback blocked on prefetch: {service_elapsed:?}",
+			);
+			if runtime.active.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(runtime.active.is_some(), "local current track should start");
+		assert!(runtime.pending_next.is_some(), "slow next track should still be preparing");
+		let served = drain(&mut consumer, &runtime);
+		assert_eq!(served.len(), 48_000);
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
 	}
 
 	#[test]
@@ -895,9 +2017,9 @@ mod tests {
 		let path_b = directory.path().join("b.wav");
 		write_test_wav(&path_a, 48_000, &vec![0.25_f32; 240], &vec![0.25_f32; 240]);
 		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 240], &vec![-0.25_f32; 240]);
-
-		let (mut runtime, signals, mut consumer) = setup_test_runtime(200_000);
-		let ack = ack_next_flush(&runtime.shared);
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(200_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
 		let plan = AudioPlan {
 			session: 3,
 			current: plan_item(1, &path_a),
@@ -906,19 +2028,19 @@ mod tests {
 			start_ms: 0,
 		};
 		runtime.handle_command(AudioCommand::Load(plan));
-		ack.join().unwrap();
-
-		for _ in 0..60 {
+		for _ in 0..200 {
 			runtime.service_playback();
 			drain(&mut consumer, &runtime);
+			thread::sleep(Duration::from_millis(1));
 		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
 		let mut started = Vec::new();
 		while let Ok(signal) = signals.try_recv() {
 			if let AudioSignal::TrackStarted { queue_id, start_frame, .. } = signal {
 				started.push((queue_id, start_frame));
 			}
 		}
-		// The ring fills more than one cycle, so the loop must have wrapped.
 		assert!(started.len() >= 4, "started events: {started:?}");
 		assert_eq!(started[0], (1, 0));
 		assert_eq!(started[1], (2, 240));
@@ -927,9 +2049,73 @@ mod tests {
 	}
 
 	#[test]
+	fn seek_into_trailing_silence_starts_next_track_without_gap() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		let mut samples_a = vec![0.25_f32; 240];
+		samples_a.extend(vec![0.0_f32; 7200]);
+		let mut samples_b = vec![0.0_f32; 7200];
+		samples_b.extend(vec![-0.25_f32; 240]);
+		write_test_wav(&path_a, 48_000, &samples_a, &samples_a);
+		write_test_wav(&path_b, 48_000, &samples_b, &samples_b);
+		let (mut runtime, signals, mut consumer) = setup_test_runtime(96_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let initial_plan = AudioPlan {
+			session: 21,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b)],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(initial_plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		while signals.try_recv().is_ok() {}
+		let seek_plan = AudioPlan {
+			session: 22,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b)],
+			cycle: false,
+			start_ms: 100,
+		};
+		runtime.handle_command(AudioCommand::Load(seek_plan));
+		consumer.clear();
+		let mut output = drain(&mut consumer, &runtime);
+		let mut started = Vec::new();
+		let mut ended = false;
+		for _ in 0..500 {
+			runtime.service_playback();
+			output.extend(drain(&mut consumer, &runtime));
+			collect_signals(&signals, &mut started, &mut ended);
+			if ended {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		assert!(ended);
+		assert_eq!(output.len(), 240);
+		for frame in &output {
+			assert!((frame[0] + 0.25).abs() < 0.001);
+		}
+		assert_eq!(started.len(), 2);
+		assert_eq!(started[1].0, 2);
+		assert_eq!(started[0].1, started[1].1);
+	}
+
+	#[test]
 	fn missing_active_file_reports_an_error_instead_of_panicking() {
-		let (mut runtime, signals, _consumer) = setup_test_runtime(10_000);
-		let ack = ack_next_flush(&runtime.shared);
+		let (mut runtime, signals, _consumer) = setup_test_runtime(10_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
 		let plan = AudioPlan {
 			session: 9,
 			current: plan_item(5, &std::path::PathBuf::from("Z:/missing/legato-file.wav")),
@@ -938,15 +2124,23 @@ mod tests {
 			start_ms: 0,
 		};
 		runtime.handle_command(AudioCommand::Load(plan));
-		ack.join().unwrap();
-		let signal = signals.recv_timeout(Duration::from_secs(1)).unwrap();
-		match signal {
-			AudioSignal::TrackError { session, queue_id, active, .. } => {
-				assert_eq!(session, 9);
-				assert_eq!(queue_id, 5);
-				assert!(active);
+		let deadline = Instant::now() + Duration::from_secs(1);
+		let mut error = None;
+		while Instant::now() < deadline {
+			runtime.service_playback();
+			if let Ok(signal) = signals.try_recv() {
+				if let AudioSignal::TrackError { session, queue_id, active, message } = signal {
+					error = Some((session, queue_id, active, message));
+					break;
+				}
 			}
-			other => panic!("expected track error, got {other:?}"),
+			thread::sleep(Duration::from_millis(1));
 		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		let (session, queue_id, active, _) = error.expect("expected track error");
+		assert_eq!(session, 9);
+		assert_eq!(queue_id, 5);
+		assert!(active);
 	}
 }

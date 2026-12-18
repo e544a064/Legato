@@ -788,7 +788,12 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 }
 
 fn is_test_audio_path(path: &str) -> bool {
-	path.starts_with("/dav/Music/") && path.ends_with(".wav")
+	path.starts_with("/dav/Music/")
+	&& (
+		path.ends_with(".wav")
+		|| path.ends_with(".mp3")
+		|| path.ends_with(".ogg")
+	)
 }
 
 fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
@@ -1024,6 +1029,11 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 	);
 	assert_eq!(cache_files.len(), 1);
 	assert_eq!(std::fs::metadata(&cache_files[0]).unwrap().len(), wav.len() as u64);
+	assert!(engine.audio.commands().iter().any(|command| matches!(
+		command,
+		AudioCommand::CacheReady { queue_id, path }
+		if *queue_id == current_id && path == &cache_files[0]
+	)));
 
 	// Playing the same item again resolves to the cached local copy.
 	let previous_session = plan.session;
@@ -1177,6 +1187,80 @@ fn webdav_queue_prefetch_caches_lookahead_and_updates_plan() {
 			. is_some_and(|item| matches!(item.source, StreamSource::Local { .. }))
 		)
 	});
+}
+
+#[test]
+fn webdav_streaming_decodes_trimmed_compressed_tracks() {
+	let cases: [(&str, &[u8]); 2] = [
+		("Track One.mp3", include_bytes!("../tests/fixtures/gapless_a.mp3")),
+		("Track One.ogg", include_bytes!("../tests/fixtures/gapless_a.ogg")),
+	];
+	for (name, bytes) in cases {
+		let server = start_webdav_server(bytes.to_vec());
+		let input = MediaInput::Http {
+			url: server.file_url.clone(),
+			username: Some("user".to_string()),
+			password: Some("secret".to_string()),
+		};
+		let mut decoder = TrackDecoder::open(&input, name, 0).unwrap();
+		assert_eq!(decoder.sample_rate(), 44_100);
+		let mut chunk = Vec::new();
+		let mut total = 0_usize;
+		while decoder.next_chunk(&mut chunk).unwrap() {
+			total += chunk.len();
+		}
+		assert_eq!(total, 11_025, "{name} over HTTP should drop encoder delay and padding");
+	}
+}
+
+#[test]
+fn webdav_streaming_switches_to_cached_file_without_glitch() {
+	let bytes = include_bytes!("../tests/fixtures/large_gapless.mp3");
+	let server = start_webdav_server(bytes.to_vec());
+	let input = MediaInput::Http {
+		url: server.file_url.clone(),
+		username: Some("user".to_string()),
+		password: Some("secret".to_string()),
+	};
+	let streaming = TrackDecoder::open(&input, "Track One.mp3", 0).unwrap();
+	let directory = tempfile::tempdir().unwrap();
+	let short = directory.path().join("short.mp3");
+	std::fs::write(&short, &bytes[..bytes.len() - 1]).unwrap();
+	assert!(streaming.switch_to_file(&short).is_err());
+
+	let cached = directory.path().join("cached.mp3");
+	std::fs::write(&cached, bytes).unwrap();
+	let mut local = (
+		TrackDecoder::open(
+			&MediaInput::File { path: cached.clone() },
+			"cached.mp3",
+			0,
+		)
+		. unwrap()
+	);
+	let mut expected = Vec::new();
+	let mut chunk = Vec::new();
+	while local.next_chunk(&mut chunk).unwrap() {
+		expected.extend(chunk.iter().copied());
+	}
+
+	for switch_after in [0_usize, 2] {
+		let mut streaming = TrackDecoder::open(&input, "Track One.mp3", 0).unwrap();
+		let mut actual = Vec::new();
+		let mut chunks = 0_usize;
+		loop {
+			if chunks == switch_after {
+				streaming.switch_to_file(&cached).unwrap();
+			}
+			if !streaming.next_chunk(&mut chunk).unwrap() {
+				break;
+			}
+			actual.extend(chunk.iter().copied());
+			chunks += 1;
+		}
+		assert_eq!(actual.len(), expected.len());
+		assert_eq!(actual, expected);
+	}
 }
 
 #[tokio::test]

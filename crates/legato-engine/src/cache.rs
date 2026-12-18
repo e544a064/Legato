@@ -221,6 +221,7 @@ pub async fn download_to_cache(
 			let next = match cancel.as_mut() {
 				Some(receiver) => {
 					tokio::select! {
+						biased;
 						_ = &mut *receiver => {
 							drop(file);
 							let _ = tokio::fs::remove_file(&temp_path).await;
