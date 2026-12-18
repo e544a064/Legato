@@ -13,6 +13,8 @@ pub enum UiMouseButton {
 	Left,
 	Right,
 	Middle,
+	Back,
+	Forward,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,6 +485,10 @@ impl Ui {
 	}
 
 	fn pointer_down(&mut self, x: f32, y: f32, button: UiMouseButton) {
+		if let Some(command) = mouse_navigation(button, self.view) {
+			self.engine.send(command);
+			return;
+		}
 		if button == UiMouseButton::Right {
 			self.open_context_menu(x, y);
 			return;
@@ -1281,6 +1287,17 @@ enum TrackMenuAction {
 	AddToQueue,
 }
 
+fn mouse_navigation(button: UiMouseButton, view: MainView) -> Option<Command> {
+	if view != MainView::Explorer {
+		return None;
+	}
+	match button {
+		UiMouseButton::Back => Some(Command::GoBack),
+		UiMouseButton::Forward => Some(Command::GoForward),
+		_ => None,
+	}
+}
+
 /// Text fields are single-line. Clipboard text from terminals and editors often
 /// carries line breaks, so those (and other control characters) are removed on
 /// paste, matching what typing would allow. Spaces and Unicode are preserved.
@@ -1291,6 +1308,21 @@ fn sanitize_single_line_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mouse_side_buttons_navigate_only_in_explorer() {
+		assert!(matches!(
+			mouse_navigation(UiMouseButton::Back, MainView::Explorer),
+			Some(Command::GoBack)
+		));
+		assert!(matches!(
+			mouse_navigation(UiMouseButton::Forward, MainView::Explorer),
+			Some(Command::GoForward)
+		));
+		assert!(mouse_navigation(UiMouseButton::Back, MainView::Queue).is_none());
+		assert!(mouse_navigation(UiMouseButton::Forward, MainView::Settings).is_none());
+		assert!(mouse_navigation(UiMouseButton::Left, MainView::Explorer).is_none());
+	}
 
 	#[test]
 	fn pasted_text_drops_line_breaks_and_control_characters() {

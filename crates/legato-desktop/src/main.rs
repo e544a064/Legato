@@ -415,11 +415,8 @@ impl ApplicationHandler<UserEvent> for App {
 				self.send_ui_input(UiInput::PointerLeft);
 			}
 			WindowEvent::MouseInput { state, button, .. } => {
-				let button = match button {
-					MouseButton::Left => UiMouseButton::Left,
-					MouseButton::Right => UiMouseButton::Right,
-					MouseButton::Middle => UiMouseButton::Middle,
-					MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => return,
+				let Some(button) = ui_mouse_button(button) else {
+					return;
 				};
 				let (x, y) = self.cursor_position;
 				let input = if state == ElementState::Pressed {
@@ -474,6 +471,17 @@ impl ApplicationHandler<UserEvent> for App {
 	}
 }
 
+fn ui_mouse_button(button: MouseButton) -> Option<UiMouseButton> {
+	match button {
+		MouseButton::Left => Some(UiMouseButton::Left),
+		MouseButton::Right => Some(UiMouseButton::Right),
+		MouseButton::Middle => Some(UiMouseButton::Middle),
+		MouseButton::Back => Some(UiMouseButton::Back),
+		MouseButton::Forward => Some(UiMouseButton::Forward),
+		MouseButton::Other(_) => None,
+	}
+}
+
 fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bool {
 	let no_alt = !modifiers.alt_key();
 	let primary_modifier = if cfg!(target_os = "macos") {
@@ -520,6 +528,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mouse_buttons_map_to_ui_buttons() {
+		assert_eq!(ui_mouse_button(MouseButton::Left), Some(UiMouseButton::Left));
+		assert_eq!(ui_mouse_button(MouseButton::Right), Some(UiMouseButton::Right));
+		assert_eq!(ui_mouse_button(MouseButton::Middle), Some(UiMouseButton::Middle));
+		assert_eq!(ui_mouse_button(MouseButton::Back), Some(UiMouseButton::Back));
+		assert_eq!(ui_mouse_button(MouseButton::Forward), Some(UiMouseButton::Forward));
+		assert_eq!(ui_mouse_button(MouseButton::Other(3)), None);
+	}
 
 	#[test]
 	fn paste_uses_the_platform_primary_modifier() {

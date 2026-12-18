@@ -11,7 +11,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 - **Local music folders.** Add any number of folders in Settings; they appear under **Local** in the sidebar and open in a folder browser.
 - **WebDAV streaming**, including a **Koofr preset**. Servers are listed under **Remote**; browsing uses `PROPFIND`, playback streams with HTTP range requests, and played tracks are copied into a local cache for fast replay.
 - **Scoped WebDAV folders.** A connection can specify an optional folder relative to the server URL (for example `Music` or `Music/Legato`). That folder becomes the root of the remote source: the sidebar entry opens directly into it, breadcrumbs stop at the connection name, and the server's parent folders are never exposed. Leave the folder blank to use the whole server/URL as before.
-- **Explorer.** Navigate folders with breadcrumbs, back/forward/refresh, keyboard Up/Down/Enter, and single-track actions:
+- **Explorer.** Navigate folders with breadcrumbs, back/forward/refresh (including mouse back/forward buttons), keyboard Up/Down/Enter, and single-track actions:
   - double-click or Enter: **Play now** (insert directly after the current track and switch to it)
   - **Play next** (insert after the current track without switching)
   - **Add to queue** (append)
@@ -144,7 +144,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 42 tests, all headless and hardware-independent:
+The current suite has 44 tests, all headless and hardware-independent:
 
 - **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -153,6 +153,7 @@ The current suite has 42 tests, all headless and hardware-independent:
 - **Engine integration (5 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
+- **Mouse navigation input (2 tests):** desktop mouse-button mapping for Back/Forward and UI navigation that sends Back/Forward only while Explorer is active.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
 
 What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs.
