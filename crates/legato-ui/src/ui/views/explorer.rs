@@ -162,6 +162,7 @@ impl Ui {
 		let content_height = count as f32 * EXPLORER_ROW_HEIGHT;
 		let max_scroll = (content_height - list_rect.h + 8.0).max(0.0);
 		self.explorer_scroll = self.explorer_scroll.clamp(0.0, max_scroll);
+		self.remember_explorer_scroll();
 		self.add_scroll_area(list_rect, crate::ui::ScrollTarget::Explorer, max_scroll);
 
 		let current_track_id = snapshot.queue.current().map(|entry| entry.track.id.clone());

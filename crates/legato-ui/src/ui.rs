@@ -1,8 +1,16 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use legato_engine::EngineHandle;
-use legato_engine::model::{AppSnapshot, Command, ExplorerLocation, PlaybackStatus, Track};
+use legato_engine::model::{
+	AppSnapshot,
+	Command,
+	ExplorerLocation,
+	PlaybackStatus,
+	SourceKey,
+	Track,
+};
 
 use crate::paint::{Align, Painter, Rect};
 
@@ -237,6 +245,62 @@ pub(crate) struct Layout {
 	pub bottom: Rect,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ExplorerScrollAnchor {
+	location: ExplorerLocation,
+	first_index: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExplorerScrollMemory {
+	anchors: HashMap<SourceKey, ExplorerScrollAnchor>,
+}
+
+impl ExplorerScrollMemory {
+	fn remember(&mut self, location: &ExplorerLocation, first_index: usize) {
+		self.anchors.insert(
+			location.source_key(),
+			ExplorerScrollAnchor {
+				location: location.clone(),
+				first_index,
+			},
+		);
+	}
+
+	fn restore_scroll(&self, location: &ExplorerLocation) -> f32 {
+		self
+		. anchors
+		. get(&location.source_key())
+		. filter(|anchor| &anchor.location == location)
+		. map_or(0.0, |anchor| {
+			anchor.first_index as f32 * views::EXPLORER_ROW_HEIGHT
+		})
+	}
+
+	fn prune(&mut self, snapshot: &AppSnapshot) {
+		self.anchors.retain(|key, _| match key {
+			SourceKey::Local(id) => {
+				snapshot
+				. settings
+				. local_roots
+				. iter()
+				. any(|root| &root.id == id)
+			}
+			SourceKey::WebDav(id) => {
+				snapshot
+				. settings
+				. remotes
+				. iter()
+				. any(|remote| &remote.id == id)
+			}
+		});
+	}
+}
+
+fn first_visible_explorer_index(scroll: f32) -> usize {
+	(scroll.max(0.0) / views::EXPLORER_ROW_HEIGHT).floor() as usize
+}
+
 pub struct Ui {
 	pub(crate) engine: EngineHandle,
 	pub(crate) snapshot: Arc<AppSnapshot>,
@@ -257,6 +321,7 @@ pub struct Ui {
 
 	pub(crate) sidebar_scroll: f32,
 	pub(crate) explorer_scroll: f32,
+	pub(crate) explorer_scroll_memory: ExplorerScrollMemory,
 	pub(crate) queue_scroll: f32,
 	pub(crate) settings_scroll: f32,
 
@@ -310,6 +375,7 @@ impl Ui {
 			last_click: None,
 			sidebar_scroll: 0.0,
 			explorer_scroll: 0.0,
+			explorer_scroll_memory: ExplorerScrollMemory::default(),
 			queue_scroll: 0.0,
 			settings_scroll: 0.0,
 			explorer_location,
@@ -348,11 +414,26 @@ impl Ui {
 		let previous_location = self.snapshot.explorer.location.clone();
 		let new_location = snapshot.explorer.location.clone();
 		if previous_location != new_location {
+			let previous_key = previous_location.as_ref().map(ExplorerLocation::source_key);
+			let new_key = new_location.as_ref().map(ExplorerLocation::source_key);
+			if self.view == MainView::Explorer {
+				self.remember_explorer_scroll();
+			}
+			if previous_key.is_some() && previous_key == new_key {
+				if let Some(location) = &new_location {
+					self.explorer_scroll_memory.remember(location, 0);
+				}
+				self.explorer_scroll = 0.0;
+			} else {
+				self.explorer_scroll = new_location.as_ref().map_or(0.0, |location| {
+					self.explorer_scroll_memory.restore_scroll(location)
+				});
+			}
 			self.explorer_location = new_location;
 			self.explorer_selected = None;
-			self.explorer_scroll = 0.0;
 			self.context_menu = None;
 		}
+		self.explorer_scroll_memory.prune(&snapshot);
 		if let Some(selected) = self.explorer_selected {
 			if selected >= snapshot.explorer.entries.len() {
 				self.explorer_selected = None;
@@ -377,6 +458,21 @@ impl Ui {
 		}
 		self.snapshot = snapshot;
 		self.snapshot_received_at = Instant::now();
+	}
+
+	fn remember_explorer_scroll(&mut self) {
+		if (
+			self.snapshot.explorer.loading
+			|| self.snapshot.explorer.error.is_some()
+			|| self.snapshot.explorer.entries.is_empty()
+		) {
+			return;
+		}
+		let Some(location) = self.snapshot.explorer.location.as_ref() else {
+			return;
+		};
+		let first_index = first_visible_explorer_index(self.explorer_scroll);
+		self.explorer_scroll_memory.remember(location, first_index);
 	}
 
 	pub fn cursor(&self) -> CursorKind {
@@ -698,6 +794,7 @@ impl Ui {
 			}
 			ScrollTarget::Explorer => {
 				self.explorer_scroll = (self.explorer_scroll + delta).clamp(0.0, area.max_scroll);
+				self.remember_explorer_scroll();
 			}
 			ScrollTarget::Queue => {
 				self.queue_scroll = (self.queue_scroll + delta).clamp(0.0, area.max_scroll);
@@ -880,6 +977,7 @@ impl Ui {
 			self.explorer_scroll = bottom - rect.h;
 		}
 		self.explorer_scroll = self.explorer_scroll.max(0.0);
+		self.remember_explorer_scroll();
 	}
 
 	fn submit_field(&mut self, field: Field) {
@@ -915,6 +1013,9 @@ impl Ui {
 	}
 
 	fn open_settings(&mut self, tab: SettingsTab) {
+		if self.view == MainView::Explorer {
+			self.remember_explorer_scroll();
+		}
 		self.view = MainView::Settings;
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
@@ -923,6 +1024,9 @@ impl Ui {
 	}
 
 	fn show_queue(&mut self) {
+		if self.view == MainView::Explorer {
+			self.remember_explorer_scroll();
+		}
 		self.view = MainView::Queue;
 		self.context_menu = None;
 		self.focused = None;
@@ -930,6 +1034,9 @@ impl Ui {
 
 	fn show_explorer(&mut self) {
 		self.view = MainView::Explorer;
+		self.explorer_scroll = self.snapshot.explorer.location.as_ref().map_or(0.0, |location| {
+			self.explorer_scroll_memory.restore_scroll(location)
+		});
 		self.context_menu = None;
 		self.focused = None;
 	}
@@ -1021,7 +1128,6 @@ impl Ui {
 			Action::OpenLocalRoot { root_id } => {
 				self.show_explorer();
 				self.explorer_selected = None;
-				self.explorer_scroll = 0.0;
 				self.engine.send(Command::OpenSource(ExplorerLocation::Local {
 					root_id,
 					relative: String::new(),
@@ -1041,7 +1147,6 @@ impl Ui {
 				};
 				self.show_explorer();
 				self.explorer_selected = None;
-				self.explorer_scroll = 0.0;
 				let root_url = remote.root_url().unwrap_or_else(|_| remote.url.clone());
 				self.engine.send(Command::OpenSource(ExplorerLocation::WebDav {
 					url: root_url.clone(),
@@ -1322,6 +1427,105 @@ mod tests {
 		assert!(mouse_navigation(UiMouseButton::Back, MainView::Queue).is_none());
 		assert!(mouse_navigation(UiMouseButton::Forward, MainView::Settings).is_none());
 		assert!(mouse_navigation(UiMouseButton::Left, MainView::Explorer).is_none());
+	}
+
+	#[test]
+	fn explorer_scroll_memory_restores_first_visible_item_per_source() {
+		let local_album = ExplorerLocation::Local {
+			root_id: "local".to_string(),
+			relative: "Album".to_string(),
+		};
+		let local_root = ExplorerLocation::Local {
+			root_id: "local".to_string(),
+			relative: String::new(),
+		};
+		let local_other = ExplorerLocation::Local {
+			root_id: "other".to_string(),
+			relative: String::new(),
+		};
+		let remote = ExplorerLocation::WebDav {
+			server_id: "remote".to_string(),
+			url: "https://example.test/dav/".to_string(),
+			crumbs: Vec::new(),
+		};
+		let mut memory = ExplorerScrollMemory::default();
+		assert_eq!(memory.restore_scroll(&local_album), 0.0);
+		assert_eq!(first_visible_explorer_index(0.0), 0);
+		assert_eq!(
+			first_visible_explorer_index(views::EXPLORER_ROW_HEIGHT * 4.0 + 1.0),
+			4,
+		);
+		memory.remember(&local_album, 5);
+		assert_eq!(
+			memory.restore_scroll(&local_album),
+			5.0 * views::EXPLORER_ROW_HEIGHT,
+		);
+		memory.remember(&local_other, 2);
+		memory.remember(&remote, 7);
+		assert_eq!(
+			memory.restore_scroll(&local_other),
+			2.0 * views::EXPLORER_ROW_HEIGHT,
+		);
+		assert_eq!(
+			memory.restore_scroll(&remote),
+			7.0 * views::EXPLORER_ROW_HEIGHT,
+		);
+		// A different folder in the same source must not inherit the old anchor.
+		assert_eq!(memory.restore_scroll(&local_root), 0.0);
+		memory.remember(&local_root, 3);
+		assert_eq!(memory.restore_scroll(&local_album), 0.0);
+		assert_eq!(
+			memory.restore_scroll(&local_root),
+			3.0 * views::EXPLORER_ROW_HEIGHT,
+		);
+	}
+
+	#[test]
+	fn explorer_scroll_memory_prunes_removed_sources() {
+		use legato_engine::model::{LocalRoot, RemoteConfig};
+		use std::path::PathBuf;
+
+		let keep_local = ExplorerLocation::Local {
+			root_id: "keep".to_string(),
+			relative: String::new(),
+		};
+		let removed_local = ExplorerLocation::Local {
+			root_id: "removed".to_string(),
+			relative: String::new(),
+		};
+		let keep_remote = ExplorerLocation::WebDav {
+			server_id: "keep".to_string(),
+			url: "https://example.test/keep/".to_string(),
+			crumbs: Vec::new(),
+		};
+		let removed_remote = ExplorerLocation::WebDav {
+			server_id: "removed".to_string(),
+			url: "https://example.test/removed/".to_string(),
+			crumbs: Vec::new(),
+		};
+		let mut memory = ExplorerScrollMemory::default();
+		memory.remember(&keep_local, 1);
+		memory.remember(&removed_local, 2);
+		memory.remember(&keep_remote, 3);
+		memory.remember(&removed_remote, 4);
+		let mut snapshot = AppSnapshot::default();
+		snapshot.settings.local_roots.push(LocalRoot {
+			id: "keep".to_string(),
+			name: "Keep".to_string(),
+			path: PathBuf::from("C:/Music"),
+		});
+		snapshot.settings.remotes.push(RemoteConfig {
+			id: "keep".to_string(),
+			name: "Keep".to_string(),
+			url: "https://example.test/keep/".to_string(),
+			folder: String::new(),
+			username: String::new(),
+		});
+		memory.prune(&snapshot);
+		assert!(memory.restore_scroll(&keep_local) > 0.0);
+		assert!(memory.restore_scroll(&keep_remote) > 0.0);
+		assert_eq!(memory.restore_scroll(&removed_local), 0.0);
+		assert_eq!(memory.restore_scroll(&removed_remote), 0.0);
 	}
 
 	#[test]
