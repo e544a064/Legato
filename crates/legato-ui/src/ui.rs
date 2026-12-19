@@ -1022,7 +1022,7 @@ impl Ui {
 				self.show_explorer();
 				self.explorer_selected = None;
 				self.explorer_scroll = 0.0;
-				self.engine.send(Command::OpenLocation(ExplorerLocation::Local {
+				self.engine.send(Command::OpenSource(ExplorerLocation::Local {
 					root_id,
 					relative: String::new(),
 				}));
@@ -1043,7 +1043,7 @@ impl Ui {
 				self.explorer_selected = None;
 				self.explorer_scroll = 0.0;
 				let root_url = remote.root_url().unwrap_or_else(|_| remote.url.clone());
-				self.engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
+				self.engine.send(Command::OpenSource(ExplorerLocation::WebDav {
 					url: root_url.clone(),
 					crumbs: vec![legato_engine::model::Crumb {
 						name: remote.name.clone(),

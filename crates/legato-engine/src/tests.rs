@@ -19,6 +19,7 @@ use crate::engine::{
 use crate::model::{
 	AppSnapshot,
 	Command,
+	Crumb,
 	ExplorerLocation,
 	NoticeKind,
 	PlaybackStatus,
@@ -636,6 +637,167 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 	assert!(snapshot.notice.as_ref().unwrap().message.contains("b.wav"));
 }
 
+#[test]
+fn local_source_remembers_last_folder_when_reopened() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("Music");
+	write_wav(&music.join("Album").join("deep.wav"), 48_000, 480, 0.25);
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::AddLocalRoot { path: music.to_string_lossy().into_owned() });
+	let snapshot = engine.wait_for(
+		"local root added",
+		|snapshot| snapshot.settings.local_roots.len() == 1,
+	);
+	let root_id = snapshot.settings.local_roots[0].id.clone();
+	let root = ExplorerLocation::Local {
+		root_id,
+		relative: String::new(),
+	};
+	engine.send(Command::OpenLocation(root.clone()));
+	let snapshot = engine.wait_for("root listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& !snapshot.explorer.entries.is_empty()
+	});
+	let album = snapshot.explorer.entries[0].location.clone().unwrap();
+	engine.send(Command::OpenLocation(album.clone()));
+	let snapshot = engine.wait_for("album listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.title == "Album"
+	});
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
+
+	engine.send(Command::OpenSource(root.clone()));
+	let snapshot = engine.wait_for("local source memory restored", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&album)
+	});
+	assert_eq!(snapshot.explorer.title, "Album");
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
+
+	engine.send(Command::OpenLocation(root.clone()));
+	let snapshot = engine.wait_for("explicit local root", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&root)
+	});
+	assert_eq!(snapshot.explorer.title, "Music");
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+
+	engine.send(Command::OpenSource(root.clone()));
+	let snapshot = engine.wait_for("local source root remembered", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&root)
+	});
+	assert_eq!(snapshot.explorer.title, "Music");
+	engine.shutdown();
+}
+
+#[test]
+fn remote_source_remembers_last_folder_and_resets_when_config_changes() {
+	let wav = wav_bytes(48_000, 480, 0.25);
+	let server = start_webdav_server(wav.clone());
+	let temp = tempfile::tempdir().unwrap();
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::SaveRemote {
+		id: None,
+		name: "Test Dav".to_string(),
+		url: server.base_url.clone(),
+		folder: "Music".to_string(),
+		username: "user".to_string(),
+		password: "secret".to_string(),
+	});
+	let snapshot = engine.wait_for("remote saved", |snapshot| snapshot.settings.remotes.len() == 1);
+	let remote_id = snapshot.settings.remotes[0].id.clone();
+	let root = ExplorerLocation::WebDav {
+		server_id: remote_id.clone(),
+		url: server.music_url.clone(),
+		crumbs: Vec::new(),
+	};
+	engine.send(Command::OpenLocation(root.clone()));
+	let snapshot = engine.wait_for("remote root listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.entries.len() == 1
+	});
+	assert_eq!(snapshot.explorer.title, "Test Dav");
+	let album = ExplorerLocation::WebDav {
+		server_id: remote_id.clone(),
+		url: server.album_url.clone(),
+		crumbs: vec![
+			Crumb {
+				name: "Test Dav".to_string(),
+				url: server.music_url.clone(),
+			},
+			Crumb {
+				name: "Album".to_string(),
+				url: server.album_url.clone(),
+			},
+		],
+	};
+	engine.send(Command::OpenLocation(album.clone()));
+	let snapshot = engine.wait_for("remote album listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&album)
+	});
+	assert_eq!(snapshot.explorer.title, "Album");
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
+
+	engine.send(Command::OpenSource(root.clone()));
+	let snapshot = engine.wait_for("remote source memory restored", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&album)
+	});
+	assert_eq!(snapshot.explorer.title, "Album");
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
+
+	engine.send(Command::OpenLocation(root.clone()));
+	let snapshot = engine.wait_for("explicit remote root", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&root)
+	});
+	assert_eq!(snapshot.explorer.title, "Test Dav");
+
+	engine.send(Command::OpenLocation(album.clone()));
+	engine.wait_for("remote album reopened", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&album)
+	});
+	engine.send(Command::SaveRemote {
+		id: Some(remote_id.clone()),
+		name: "Test Dav".to_string(),
+		url: server.base_url.clone(),
+		folder: String::new(),
+		username: "user".to_string(),
+		password: String::new(),
+	});
+	engine.wait_for("remote root changed", |snapshot| {
+		snapshot.settings.remotes.iter().any(|remote| {
+			remote.id == remote_id && remote.folder.is_empty()
+		})
+	});
+	let new_root = ExplorerLocation::WebDav {
+		server_id: remote_id,
+		url: server.base_url.clone(),
+		crumbs: Vec::new(),
+	};
+	engine.send(Command::OpenSource(new_root.clone()));
+	let snapshot = engine.wait_for("changed remote opens new root", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.location.as_ref() == Some(&new_root)
+	});
+	assert_eq!(snapshot.explorer.title, "Test Dav");
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+	engine.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // Minimal WebDAV + range server for integration tests.
 // ---------------------------------------------------------------------------
@@ -643,6 +805,7 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 struct TestWebDav {
 	base_url: String,
 	music_url: String,
+	album_url: String,
 	file_url: String,
 }
 
@@ -652,6 +815,7 @@ fn start_webdav_server(file_bytes: Vec<u8>) -> TestWebDav {
 	let server = TestWebDav {
 		base_url: format!("http://{address}/dav/"),
 		music_url: format!("http://{address}/dav/Music/"),
+		album_url: format!("http://{address}/dav/Music/Album/"),
 		file_url: format!("http://{address}/dav/Music/Track%20One.wav"),
 	};
 	let server_file = file_bytes;
@@ -725,6 +889,7 @@ fn handle_connection(mut stream: TcpStream, file_bytes: &[u8]) {
 			let xml = match path.as_str() {
 				"/dav/" => root_multistatus(),
 				"/dav/Music/" => music_multistatus(),
+				"/dav/Music/Album/" => album_multistatus(),
 				_ => {
 					send_response(
 						&mut stream,
@@ -837,6 +1002,14 @@ fn music_multistatus() -> String {
   <d:response><d:href>/dav/Music/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:displayname>Music</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
   <d:response><d:href>/dav/Music/Track%20One.wav</d:href><d:propstat><d:prop><d:getcontenttype>audio/wav</d:getcontenttype><d:getcontentlength>40000</d:getcontentlength><d:displayname>Track One.wav</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
   <d:response><d:href>/dav/Music/cover.jpg</d:href><d:propstat><d:prop><d:getcontenttype>image/jpeg</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#
+	. to_string()
+}
+
+fn album_multistatus() -> String {
+	r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/Music/Album/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:displayname>Album</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
 </d:multistatus>"#
 	. to_string()
 }

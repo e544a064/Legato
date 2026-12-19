@@ -240,7 +240,20 @@ pub enum ExplorerLocation {
 	},
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SourceKey {
+	Local(String),
+	WebDav(String),
+}
+
 impl ExplorerLocation {
+	pub(crate) fn source_key(&self) -> SourceKey {
+		match self {
+			Self::Local { root_id, .. } => SourceKey::Local(root_id.clone()),
+			Self::WebDav { server_id, .. } => SourceKey::WebDav(server_id.clone()),
+		}
+	}
+
 	pub fn local_root_id(&self) -> Option<&str> {
 		match self {
 			Self::Local { root_id, .. } => Some(root_id),
@@ -377,6 +390,7 @@ impl Default for AppSnapshot {
 #[derive(Clone, Debug)]
 pub enum Command {
 	OpenLocation(ExplorerLocation),
+	OpenSource(ExplorerLocation),
 	GoBack,
 	GoForward,
 	RefreshExplorer,

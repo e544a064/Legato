@@ -42,6 +42,7 @@ use crate::model::{
 	QueueEntry,
 	RemoteConfig,
 	Settings,
+	SourceKey,
 	Track,
 	TrackLocator,
 	is_audio_file,
@@ -321,6 +322,7 @@ struct Engine {
 	active_output_device: Option<String>,
 
 	explorer_location: Option<ExplorerLocation>,
+	source_locations: HashMap<SourceKey, ExplorerLocation>,
 	explorer_title: String,
 	explorer_breadcrumbs: Vec<Breadcrumb>,
 	explorer_entries: Vec<ExplorerEntry>,
@@ -439,6 +441,7 @@ impl Engine {
 			audio_devices: Vec::new(),
 			active_output_device: None,
 			explorer_location: None,
+			source_locations: HashMap::new(),
 			explorer_title: String::new(),
 			explorer_breadcrumbs: Vec::new(),
 			explorer_entries: Vec::new(),
@@ -912,6 +915,10 @@ impl Engine {
 			Command::OpenLocation(location) => {
 				self.navigate(location, true, true);
 			}
+			Command::OpenSource(root) => {
+				let location = self.resolve_source_location(root);
+				self.navigate(location, true, true);
+			}
 			Command::GoBack => {
 				if let Some(previous) = self.back_stack.pop() {
 					if let Some(current) = self.explorer_location.take() {
@@ -1280,6 +1287,7 @@ impl Engine {
 			return;
 		}
 		self.save_settings();
+		self.source_locations.remove(&SourceKey::Local(id.to_string()));
 		self.back_stack.retain(|location| location.local_root_id() != Some(id));
 		self.forward_stack.retain(|location| location.local_root_id() != Some(id));
 		if self.explorer_location.as_ref().and_then(ExplorerLocation::local_root_id) == Some(id) {
@@ -1363,6 +1371,12 @@ impl Engine {
 			}
 		}
 
+		let remote_changed = existing.as_ref().is_some_and(|remote| {
+			remote.url != normalized
+			|| remote.folder != normalized_folder
+			|| remote.name != display_name
+			|| remote.username != trimmed_username
+		});
 		let config = RemoteConfig {
 			id: remote_id.clone(),
 			name: display_name.clone(),
@@ -1370,6 +1384,9 @@ impl Engine {
 			folder: normalized_folder,
 			username: trimmed_username,
 		};
+		if existing.is_none() || remote_changed {
+			self.source_locations.remove(&SourceKey::WebDav(remote_id.clone()));
+		}
 		match self.settings.remotes.iter_mut().find(|remote| remote.id == remote_id) {
 			Some(slot) => *slot = config,
 			None => self.settings.remotes.push(config),
@@ -1388,6 +1405,7 @@ impl Engine {
 			return;
 		}
 		self.passwords.remove(id);
+		self.source_locations.remove(&SourceKey::WebDav(id.to_string()));
 		if let Err(error) = self.secret_store.delete(&remote_secret_key(id)) {
 			log::warn!("could not remove remote credential: {error}");
 		}
@@ -1542,6 +1560,17 @@ impl Engine {
 		self.explorer_seq += 1;
 	}
 
+	fn resolve_source_location(&mut self, root: ExplorerLocation) -> ExplorerLocation {
+		let key = root.source_key();
+		if let Some(remembered) = self.source_locations.get(&key).cloned() {
+			if self.describe_location(&remembered).prepared.is_ok() {
+				return remembered;
+			}
+			self.source_locations.remove(&key);
+		}
+		root
+	}
+
 	fn navigate(&mut self, location: ExplorerLocation, push_history: bool, clear_forward: bool) {
 		if push_history {
 			let same = self.explorer_location.as_ref() == Some(&location);
@@ -1676,6 +1705,12 @@ impl Engine {
 		self.explorer_error = None;
 		self.explorer_entries.clear();
 		let description = self.describe_location(&location);
+		let key = location.source_key();
+		if description.prepared.is_ok() {
+			self.source_locations.insert(key, location);
+		} else {
+			self.source_locations.remove(&key);
+		}
 		self.explorer_title = description.title;
 		self.explorer_breadcrumbs = description.breadcrumbs;
 		self.explorer_seq += 1;
@@ -1710,6 +1745,10 @@ impl Engine {
 					}
 					Err(error) => {
 						self.explorer_entries.clear();
+						if let Some(location) = &self.explorer_location {
+							let key = location.source_key();
+							self.source_locations.remove(&key);
+						}
 						self.explorer_error = Some(error);
 					}
 				}
