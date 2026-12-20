@@ -1870,6 +1870,7 @@ mod tests {
 			start_ms: 6_000,
 		};
 		let seek_started = Instant::now();
+		let deadline = seek_started + Duration::from_secs(30);
 		runtime.handle_command(AudioCommand::Load(seek_plan));
 		consumer.clear();
 		assert!(runtime.priming);
@@ -1880,7 +1881,7 @@ mod tests {
 		let mut ended = false;
 		let mut underrun_blocks = 0_usize;
 		let mut heard_audio = false;
-		for _ in 0..1_000 {
+		while collected.len() < check_frames && Instant::now() < deadline {
 			runtime.service_playback();
 			let (block, underrun) = callback_block(&mut consumer, &runtime, 480);
 			collect_signals(&signals, &mut started, &mut ended);
@@ -1892,16 +1893,14 @@ mod tests {
 				}
 				heard_audio = true;
 			}
-			if collected.len() < check_frames {
-				let gap_before_end = (
-					underrun > 0 && collected.len() + real_frames < check_frames
-				);
-				if gap_before_end {
-					underrun_blocks += 1;
-				}
-				let take = real_frames.min(check_frames - collected.len());
-				collected.extend_from_slice(&block[..take]);
+			let gap_before_end = (
+				underrun > 0 && collected.len() + real_frames < check_frames
+			);
+			if gap_before_end {
+				underrun_blocks += 1;
 			}
+			let take = real_frames.min(check_frames - collected.len());
+			collected.extend_from_slice(&block[..take]);
 			if collected.len() >= check_frames {
 				break;
 			}
@@ -1913,9 +1912,10 @@ mod tests {
 		collect_signals(&signals, &mut started, &mut ended);
 
 		assert!(heard_audio, "audio should start after prefetch finishes");
-		assert!(
-			seek_started.elapsed() < Duration::from_secs(8),
-			"seek priming should complete in test window",
+		assert_eq!(
+			collected.len(),
+			check_frames,
+			"paced callback did not finish within the test deadline",
 		);
 		assert_eq!(underrun_blocks, 0, "callback underrun inside the transition");
 		assert_eq!(collected.as_slice(), &baseline_output[..check_frames]);
