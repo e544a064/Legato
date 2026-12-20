@@ -24,6 +24,12 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          # ubuntu-latest ships a Microsoft apt source that can return 403 for
+          # new Ubuntu releases; Legato only needs Ubuntu packages.
+          files=$(sudo grep -rlF 'packages.microsoft.com' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null || true)
+          if [ -n "$files" ]; then
+            echo "$files" | xargs -r sudo rm -f
+          fi
           sudo apt-get update
           sudo apt-get install -y \
             libasound2-dev \
