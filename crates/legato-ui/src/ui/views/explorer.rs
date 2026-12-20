@@ -385,7 +385,6 @@ impl Ui {
 			"Refresh",
 			Some(Icon::Refresh),
 			Some(Action::Refresh),
-			false,
 		);
 	}
 
@@ -429,14 +428,12 @@ impl Ui {
 			first,
 			Some(Icon::Refresh),
 			Some(Action::Refresh),
-			false,
 		);
 		self.draw_secondary_button(
 			Rect::new(start_x + first_w + gap, y, second_w, 40.0),
 			second,
 			Some(Icon::Settings),
 			Some(Action::ShowSettings { tab: crate::ui::SettingsTab::Connections }),
-			false,
 		);
 	}
 }

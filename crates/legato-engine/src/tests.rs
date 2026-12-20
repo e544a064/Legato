@@ -487,12 +487,21 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(snapshot.queue.current().unwrap().id, current_id);
 	assert_eq!(snapshot.queue.current_index, Some(3));
 
-	// Clearing stops playback and empties the queue.
+	// Clearing while playing keeps only the current track and continues playback.
+	let stops_before = engine.audio.stop_count();
+	let loads_before = engine.audio.loads().len();
+	let session_before = engine.audio.last_plan().session;
 	engine.send(Command::ClearQueue);
-	let snapshot = engine.wait_for("queue cleared", |snapshot| snapshot.queue.items.is_empty());
-	assert_eq!(snapshot.playback.status, PlaybackStatus::Stopped);
-	assert_eq!(snapshot.playback.position_ms, 0);
-	assert!(engine.audio.stop_count() >= 1);
+	let snapshot = engine.wait_for("queue cleared", |snapshot| snapshot.queue.items.len() == 1);
+	assert_eq!(snapshot.queue.current().unwrap().id, current_id);
+	assert_eq!(snapshot.queue.current_index, Some(0));
+	assert_eq!(snapshot.playback.status, PlaybackStatus::Playing);
+	assert_eq!(engine.audio.stop_count(), stops_before);
+	assert_eq!(engine.audio.loads().len(), loads_before + 1);
+	let plan = engine.audio.last_plan();
+	assert_eq!(plan.session, session_before);
+	assert_eq!(plan.current.queue_id, current_id);
+	assert!(plan.upcoming.is_empty());
 
 	// Removing the local root resets the explorer if it was showing that root.
 	engine.send(Command::OpenLocation(ExplorerLocation::Local {
@@ -509,6 +518,86 @@ fn local_folders_queue_transport_and_settings_flow() {
 		|snapshot| snapshot.settings.local_roots.is_empty(),
 	);
 	assert!(snapshot.explorer.location.is_none());
+}
+
+#[test]
+fn clear_queue_while_paused_keeps_current_track_and_paused_state() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("music");
+	let a = Track::local(&music.join("a.wav"));
+	let b = Track::local(&music.join("b.wav"));
+	let c = Track::local(&music.join("c.wav"));
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::AddToQueue { track: a });
+	engine.send(Command::AddToQueue { track: b });
+	engine.send(Command::AddToQueue { track: c });
+	let snapshot = engine.wait_for("queue filled", |snapshot| snapshot.queue.items.len() == 3);
+	let b_id = snapshot.queue.items[1].id;
+	engine.send(Command::PlayQueueItem { queue_id: b_id });
+	engine.wait_for("playing b", |snapshot| {
+		snapshot.playback.status == PlaybackStatus::Playing
+		&& snapshot.queue.current_index == Some(1)
+	});
+	engine.send(Command::PlayPause);
+	engine.wait_for("paused", |snapshot| snapshot.playback.status == PlaybackStatus::Paused);
+	let stops_before = engine.audio.stop_count();
+	let loads_before = engine.audio.loads().len();
+	let session_before = engine.audio.last_plan().session;
+	engine.send(Command::ClearQueue);
+	let snapshot = engine.wait_for("queue cleared", |snapshot| snapshot.queue.items.len() == 1);
+	assert_eq!(snapshot.queue.items[0].id, b_id);
+	assert_eq!(snapshot.queue.current_index, Some(0));
+	assert_eq!(snapshot.playback.status, PlaybackStatus::Paused);
+	assert!(engine.audio.paused());
+	assert_eq!(engine.audio.stop_count(), stops_before);
+	assert_eq!(engine.audio.loads().len(), loads_before + 1);
+	let plan = engine.audio.last_plan();
+	assert_eq!(plan.session, session_before);
+	assert_eq!(plan.current.queue_id, b_id);
+	assert!(plan.upcoming.is_empty());
+	engine.shutdown();
+}
+
+#[test]
+fn clear_queue_when_stopped_empties_the_queue() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("music");
+	let a = Track::local(&music.join("a.wav"));
+	let b = Track::local(&music.join("b.wav"));
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::AddToQueue { track: a });
+	engine.send(Command::AddToQueue { track: b });
+	engine.wait_for("queue filled", |snapshot| snapshot.queue.items.len() == 2);
+	engine.send(Command::ClearQueue);
+	let snapshot = engine.wait_for("queue cleared", |snapshot| snapshot.queue.items.is_empty());
+	assert_eq!(snapshot.queue.current_index, None);
+	assert_eq!(snapshot.playback.status, PlaybackStatus::Stopped);
+	assert_eq!(snapshot.playback.position_ms, 0);
+	engine.shutdown();
+}
+
+#[test]
+fn clear_queue_with_only_the_active_track_is_a_no_op() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("music");
+	let a = Track::local(&music.join("a.wav"));
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::AddToQueue { track: a });
+	let snapshot = engine.wait_for("track queued", |snapshot| snapshot.queue.items.len() == 1);
+	let a_id = snapshot.queue.items[0].id;
+	engine.send(Command::PlayQueueItem { queue_id: a_id });
+	engine.wait_for("playing", |snapshot| snapshot.playback.status == PlaybackStatus::Playing);
+	let revision_before = engine.handle.latest().revision;
+	let loads_before = engine.audio.loads().len();
+	engine.send(Command::ClearQueue);
+	std::thread::sleep(Duration::from_millis(50));
+	let snapshot = engine.handle.latest();
+	assert_eq!(snapshot.revision, revision_before);
+	assert_eq!(snapshot.queue.items.len(), 1);
+	assert_eq!(snapshot.queue.current().unwrap().id, a_id);
+	assert_eq!(snapshot.playback.status, PlaybackStatus::Playing);
+	assert_eq!(engine.audio.loads().len(), loads_before);
+	engine.shutdown();
 }
 
 #[test]

@@ -178,6 +178,8 @@ pub(crate) enum Action {
 	QueueRemove(u64),
 	QueueDragStart(u64),
 	ClearQueue,
+	ConfirmClearQueue,
+	DismissClearQueue,
 	TransportPlayPause,
 	TransportNext,
 	TransportPrevious,
@@ -331,6 +333,7 @@ pub struct Ui {
 	pub(crate) queue_selected: Option<u64>,
 	pub(crate) queue_geometry: Option<QueueGeometry>,
 	pub(crate) context_menu: Option<ContextMenu>,
+	pub(crate) clear_queue_confirm: bool,
 
 	pub(crate) seek_rect: Rect,
 	pub(crate) volume_rect: Rect,
@@ -384,6 +387,7 @@ impl Ui {
 			queue_selected: None,
 			queue_geometry: None,
 			context_menu: None,
+			clear_queue_confirm: false,
 			seek_rect: Rect::default(),
 			volume_rect: Rect::default(),
 			focused: None,
@@ -458,6 +462,9 @@ impl Ui {
 		}
 		self.snapshot = snapshot;
 		self.snapshot_received_at = Instant::now();
+		if self.clear_queue_confirm && clear_queue_prompt(&self.snapshot).is_none() {
+			self.clear_queue_confirm = false;
+		}
 	}
 
 	fn remember_explorer_scroll(&mut self) {
@@ -528,7 +535,7 @@ impl Ui {
 			}
 			UiInput::Wheel { x, y, delta_y } => {
 				self.pointer = (x, y);
-				if self.context_menu.is_some() {
+				if self.context_menu.is_some() || self.clear_queue_confirm {
 					return;
 				}
 				self.handle_wheel(x, y, delta_y);
@@ -581,6 +588,9 @@ impl Ui {
 	}
 
 	fn pointer_down(&mut self, x: f32, y: f32, button: UiMouseButton) {
+		if self.clear_queue_confirm && button != UiMouseButton::Left {
+			return;
+		}
 		if let Some(command) = mouse_navigation(button, self.view) {
 			self.engine.send(command);
 			return;
@@ -911,6 +921,12 @@ impl Ui {
 					self.cycle_focus(shift);
 				}
 				_ => {}
+			}
+			return;
+		}
+		if self.clear_queue_confirm {
+			if key == KeyInput::Escape {
+				self.clear_queue_confirm = false;
 			}
 			return;
 		}
@@ -1251,7 +1267,20 @@ impl Ui {
 			}
 			Action::QueueDragStart(_) => {}
 			Action::ClearQueue => {
-				self.engine.send(Command::ClearQueue);
+				if clear_queue_prompt(&self.snapshot).is_some() {
+					self.clear_queue_confirm = true;
+					self.context_menu = None;
+					self.focused = None;
+				}
+			}
+			Action::ConfirmClearQueue => {
+				if self.clear_queue_confirm {
+					self.clear_queue_confirm = false;
+					self.engine.send(Command::ClearQueue);
+				}
+			}
+			Action::DismissClearQueue => {
+				self.clear_queue_confirm = false;
 			}
 			Action::TransportPlayPause => {
 				self.engine.send(Command::PlayPause);
@@ -1392,6 +1421,28 @@ enum TrackMenuAction {
 	AddToQueue,
 }
 
+pub(crate) fn clear_queue_prompt(snapshot: &AppSnapshot) -> Option<String> {
+	let count = snapshot.queue.items.len();
+	if count == 0 {
+		return None;
+	}
+	match snapshot.playback.status {
+		PlaybackStatus::Playing | PlaybackStatus::Paused => {
+			if count <= 1 {
+				return None;
+			}
+			Some("Remove all other tracks from the queue? The current track will remain.".to_string())
+		}
+		PlaybackStatus::Stopped => {
+			if count == 1 {
+				Some("Remove the track from the queue?".to_string())
+			} else {
+				Some(format!("Remove all {count} tracks from the queue?"))
+			}
+		}
+	}
+}
+
 fn mouse_navigation(button: UiMouseButton, view: MainView) -> Option<Command> {
 	if view != MainView::Explorer {
 		return None;
@@ -1413,6 +1464,41 @@ fn sanitize_single_line_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn clear_queue_prompt_reflects_playback_state_and_track_count() {
+		let mut snapshot = AppSnapshot::default();
+		assert_eq!(clear_queue_prompt(&snapshot), None);
+		snapshot
+		. queue
+		. items
+		. push(legato_engine::model::QueueEntry {
+			id: 1,
+			track: Track::local(std::path::Path::new("C:/music/a.wav")),
+		});
+		assert_eq!(
+			clear_queue_prompt(&snapshot),
+			Some("Remove the track from the queue?".to_string()),
+		);
+		snapshot
+		. queue
+		. items
+		. push(legato_engine::model::QueueEntry {
+			id: 2,
+			track: Track::local(std::path::Path::new("C:/music/b.wav")),
+		});
+		assert_eq!(
+			clear_queue_prompt(&snapshot),
+			Some("Remove all 2 tracks from the queue?".to_string()),
+		);
+		snapshot.playback.status = PlaybackStatus::Playing;
+		let playing = "Remove all other tracks from the queue? The current track will remain.";
+		assert_eq!(clear_queue_prompt(&snapshot), Some(playing.to_string()));
+		snapshot.playback.status = PlaybackStatus::Paused;
+		assert_eq!(clear_queue_prompt(&snapshot), Some(playing.to_string()));
+		snapshot.queue.items.truncate(1);
+		assert_eq!(clear_queue_prompt(&snapshot), None);
+	}
 
 	#[test]
 	fn mouse_side_buttons_navigate_only_in_explorer() {

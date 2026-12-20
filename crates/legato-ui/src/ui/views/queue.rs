@@ -5,7 +5,16 @@ use legato_engine::model::{format_duration, AppSnapshot, PlaybackStatus};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, ActiveInteraction, CursorKind, Layout, QueueGeometry, ScrollTarget, Ui};
+use crate::ui::{
+	Action,
+	ActiveInteraction,
+	CursorKind,
+	Layout,
+	QueueGeometry,
+	ScrollTarget,
+	Ui,
+	clear_queue_prompt,
+};
 
 use super::QUEUE_ROW_HEIGHT;
 
@@ -41,14 +50,25 @@ impl Ui {
 			Align::Left,
 		);
 
-		let clear_width = 104.0;
-		let clear_action = if count > 0 { Some(Action::ClearQueue) } else { None };
+		let clear_label = "Clear queue";
+		let clear_width = (
+			self
+			. painter
+			. measure_text(clear_label, 13.5, w500())
+			+ 17.0
+			+ 7.0
+			+ 30.0
+		);
+		let clear_action = if clear_queue_prompt(snapshot).is_some() {
+			Some(Action::ClearQueue)
+		} else {
+			None
+		};
 		self.draw_secondary_button(
 			Rect::new(area.right() - 24.0 - clear_width, area.y + 30.0, clear_width, 36.0),
-			"Clear queue",
+			clear_label,
 			Some(Icon::Trash),
 			clear_action,
-			true,
 		);
 
 		let list_rect = Rect::new(
@@ -289,5 +309,84 @@ impl Ui {
 				Align::Center,
 			);
 		}
+	}
+
+	pub(super) fn draw_clear_queue_dialog(
+		&mut self,
+		layout: &Layout,
+		snapshot: &Arc<AppSnapshot>,
+	) {
+		let Some(message) = clear_queue_prompt(snapshot) else {
+			return;
+		};
+		self.add_hotspot(
+			Rect::new(0.0, 0.0, layout.width, layout.height),
+			Action::DismissClearQueue,
+			CursorKind::Default,
+		);
+		let padding = 26.0;
+		let width = 420.0_f32.min(layout.width - 48.0).max(260.0);
+		let content_width = width - padding * 2.0;
+		let title_height = 28.0;
+		let message_style = style(13.5, w400(), theme::TEXT_SECONDARY);
+		let message_lines = self.wrap_lines(&message, message_style, content_width);
+		let line_height = message_style.size * 1.5;
+		let message_height = message_lines.len() as f32 * line_height;
+		let gap_title = 10.0;
+		let gap_buttons = 24.0;
+		let button_height = 38.0;
+		let height = (
+			padding + title_height + gap_title + message_height + gap_buttons
+			+ button_height + padding
+		);
+		let card = Rect::new(
+			(layout.width - width) * 0.5,
+			(layout.height - height) * 0.5,
+			width,
+			height,
+		);
+		self.painter.rect(
+			Rect::new(0.0, 0.0, layout.width, layout.height),
+			Color::alpha(0x000000, 0.58),
+		);
+		self.painter.shadow(card, 16.0);
+		self.painter.rounded_rect(card, 16.0, theme::ELEVATED);
+		self.draw_rounded_border(card, 16.0, theme::BORDER);
+		self.painter.text_in(
+			Rect::new(card.x + padding, card.y + padding, content_width, title_height),
+			"Clear queue?",
+			style(19.0, w700(), theme::TEXT),
+			Align::Left,
+		);
+		let mut message_y = card.y + padding + title_height + gap_title;
+		for line in &message_lines {
+			self.painter.text_in(
+				Rect::new(card.x + padding, message_y, content_width, line_height),
+				line,
+				message_style,
+				Align::Left,
+			);
+			message_y += line_height;
+		}
+		let cancel_label = "Cancel";
+		let confirm_label = "Clear queue";
+		let cancel_width = self.painter.measure_text(cancel_label, 13.5, w500()) + 44.0;
+		let confirm_width = self.painter.measure_text(confirm_label, 13.5, w600()) + 44.0;
+		let button_gap = 10.0;
+		let button_y = card.bottom() - padding - button_height;
+		let confirm_x = card.right() - padding - confirm_width;
+		let cancel_x = confirm_x - button_gap - cancel_width;
+		self.draw_secondary_button(
+			Rect::new(cancel_x, button_y, cancel_width, button_height),
+			cancel_label,
+			None,
+			Some(Action::DismissClearQueue),
+		);
+		self.draw_primary_button(
+			Rect::new(confirm_x, button_y, confirm_width, button_height),
+			confirm_label,
+			None,
+			Action::ConfirmClearQueue,
+		);
 	}
 }

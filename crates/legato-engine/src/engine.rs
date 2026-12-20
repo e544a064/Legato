@@ -1101,6 +1101,16 @@ impl Engine {
 		if self.queue.is_empty() {
 			return;
 		}
+		if self.active_audio_session.is_some() {
+			if !self.queue.retain_current() {
+				return;
+			}
+			self.save_queue();
+			self.send_plan_update();
+			self.reset_cache_prefetch();
+			self.emit();
+			return;
+		}
 		self.queue.clear();
 		self.save_queue();
 		self.stop_transport();

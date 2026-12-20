@@ -310,6 +310,29 @@ impl Queue {
 		self.current = None;
 	}
 
+	/// Keeps only the current track, making it the first item. Returns whether
+	/// any other items were removed. Without a current track the queue is
+	/// emptied.
+	pub fn retain_current(&mut self) -> bool {
+		let Some(current_id) = (
+			self
+			. current
+			. and_then(|index| self.items.get(index))
+			. map(|item| item.id)
+		) else {
+			let had_items = !self.items.is_empty();
+			self.items.clear();
+			self.current = None;
+			return had_items;
+		};
+		let had_other_items = self.items.iter().any(|item| item.id != current_id);
+		if had_other_items {
+			self.items.retain(|item| item.id == current_id);
+		}
+		self.current = Some(0);
+		had_other_items
+	}
+
 	/// Updates the current index when the audio thread reports that a queued
 	/// item became audible. Returns the new index when the item exists.
 	pub fn on_started(&mut self, queue_id: u64) -> Option<usize> {
@@ -539,6 +562,25 @@ mod tests {
 		assert_eq!(labels(&queue), vec!["3.wav", "0.wav", "1.wav", "2.wav"]);
 		assert_eq!(queue.current_id(), current);
 		assert_eq!(queue.current_index(), Some(3));
+	}
+
+	#[test]
+	fn retain_current_keeps_only_the_current_track() {
+		let mut queue = Queue::default();
+		let tracks = tracks(4);
+		queue.add_to_queue(&tracks);
+		let items = queue.snapshot().items;
+		queue.jump_to(items[2].id);
+		let current = queue.current_id();
+		assert!(queue.retain_current());
+		assert_eq!(labels(&queue), vec!["2.wav"]);
+		assert_eq!(queue.current_id(), current);
+		assert_eq!(queue.current_index(), Some(0));
+		assert!(!queue.retain_current());
+		assert_eq!(labels(&queue), vec!["2.wav"]);
+		queue.clear();
+		assert!(!queue.retain_current());
+		assert!(queue.snapshot().items.is_empty());
 	}
 
 	#[test]

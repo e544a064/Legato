@@ -16,7 +16,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
   - **Play next** (insert after the current track without switching)
   - **Add to queue** (append)
   - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected.
-- **Queue view.** Current track highlight, next-track display, remove, clear, and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
+- **Queue view.** Current track highlight, next-track display, remove, clear with a confirmation dialog (clearing while a track is playing or paused keeps that track and continues playback), and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
 - **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
 - **Gapless playback.** The next queued track is prepared off the audio thread while the current one plays and appended to the same continuous output stream at an exact frame marker; seeks prime the current seek position and next track atomically before publishing audio. MP3 and Ogg Vorbis encoder delay/padding and boundary silence are trimmed, same-rate tracks pass through without resampling, mixed sample rates use a streaming cubic resampler, and boundary-silence trimming keeps queued transitions seamless on files with silent intros or tails.
@@ -149,9 +149,9 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 71 tests, all headless and hardware-independent:
+The current suite has 76 tests, all headless and hardware-independent:
 
-- **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
+- **Queue logic (14 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, retaining only the current track, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
 - **Decoder and audio pipeline (8 tests):** WAV decode and sample-accurate seek; mixed-rate gapless transitions with real files and ring-buffer draining, including an exact 192 kHz boundary; boundary-silence trimming between queued tracks; prefetch replacement on plan update; gapless repeat-all wrap; missing-file error signalling.
 - **Compressed gapless trimming (3 tests):** MP3 and Ogg Vorbis fixtures decode exact trimmed frame counts from local files and WebDAV range streaming, seek with trimmed durations, and transition between compressed tracks without padding gaps.
@@ -159,7 +159,8 @@ The current suite has 71 tests, all headless and hardware-independent:
 - **Explorer scroll memory (2 tests):** first-visible-item anchors are remembered independently per source, restored only for the matching folder, and pruned when a source is removed.
 - **Per-source navigation memory (2 tests):** local and WebDAV sources restore their last visited folder when reopened, explicit root navigation updates that memory, and changing a remote configuration resets its remembered path to the new root.
 - **WebDAV parsing and folder helpers (6 tests):** namespaced multistatus parsing with failed-propstat handling, URL normalization, percent-decoded names, folder-path normalization (slashes, spaces, Unicode, `.`/`..` rejection), effective root URL composition (including encoded base paths), and legacy settings without a folder field.
-- **Engine integration (5 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
+- **Engine integration (8 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, clearing the queue while playing or paused while preserving the current track and keeping playback state, clearing an inactive queue completely, a no-op clear with only the active track, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
+- **Clear queue prompt (1 test):** the confirmation message reflects playback state and track count, and the action is unavailable when nothing would be removed.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
@@ -175,7 +176,7 @@ A manual UI checklist for a release candidate:
 1. Add a folder, reopen it, queue a track with **Add to queue**, start another with double-click, confirm the inserted track plays directly after the current one.
 2. Confirm **Play next** inserts without switching and **Next in queue** updates.
 3. Pause/resume, seek by clicking and dragging the progress bar, mute and change volume.
-4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue (playback stops).
+4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue while playing (confirm the dialog, the current track remains and playback continues), then clear while stopped (the queue empties).
 5. Add a WebDAV server with an optional folder, test, save, browse, stream, then play again to confirm the cached copy is used. Confirm the connection opens directly into that folder and has no breadcrumb above the connection name.
 6. Restart the app and confirm settings and queue are restored without playback starting.
 

@@ -250,43 +250,29 @@ impl Ui {
 		id
 	}
 
+	pub(super) fn draw_rounded_border(&mut self, rect: Rect, radius: f32, color: Color) {
+		let r = radius.min(rect.w * 0.5).min(rect.h * 0.5);
+		let points = rounded_outline(rect, r);
+		self.painter.polyline(&points, 1.0, color, true);
+	}
+
 	pub(super) fn draw_secondary_button(
 		&mut self,
 		rect: Rect,
 		label: &str,
 		icon: Option<Icon>,
 		action: Option<Action>,
-		danger: bool,
 	) -> u64 {
 		let id = self.reserve_id();
 		let hovered = action.is_some() && self.is_hovered(id);
-		let base = if danger { theme::DANGER } else { theme::TEXT };
 		let bg = if hovered {
-			if danger { theme::DANGER_SOFT } else { theme::HOVER_STRONG }
+			theme::HOVER_STRONG
 		} else {
 			Color::alpha(0xffffff, 0.025)
 		};
-		let border = if hovered && danger { theme::DANGER.with_alpha(0.45) } else { theme::BORDER };
 		self.painter.rounded_rect(rect, 10.0, bg);
-		self.painter.polyline(
-			&[
-				(rect.x + 10.0, rect.y + 0.5),
-				(rect.right() - 10.0, rect.y + 0.5),
-				(rect.right() - 0.5, rect.y + 10.0),
-				(rect.right() - 0.5, rect.bottom() - 10.0),
-				(rect.right() - 10.0, rect.bottom() - 0.5),
-				(rect.x + 10.0, rect.bottom() - 0.5),
-				(rect.x + 0.5, rect.bottom() - 10.0),
-				(rect.x + 0.5, rect.y + 10.0),
-			],
-			1.0,
-			border,
-			true,
-		);
-		let color = match action {
-			Some(_) => if hovered { base } else if danger { theme::DANGER } else { theme::TEXT },
-			None => theme::TEXT_FAINT,
-		};
+		self.draw_rounded_border(rect, 10.0, theme::BORDER);
+		let color = if action.is_some() { theme::TEXT } else { theme::TEXT_FAINT };
 		let text_style = style(13.5, w500(), color);
 		let label_width = self.painter.measure_text(label, text_style.size, text_style.weight);
 		let icon_width = if icon.is_some() { 17.0 } else { 0.0 };
@@ -294,7 +280,14 @@ impl Ui {
 		let total = icon_width + gap + label_width;
 		let start_x = rect.x + (rect.w - total) * 0.5;
 		if let Some(icon) = icon {
-			icons::draw(&mut self.painter, start_x + 8.0, rect.y + rect.h * 0.5, icon, 15.0, color);
+			icons::draw(
+				&mut self.painter,
+				start_x + icon_width * 0.5,
+				rect.y + rect.h * 0.5,
+				icon,
+				15.0,
+				color,
+			);
 		}
 		self.painter.text_in(
 			Rect::new(start_x + icon_width + gap, rect.y, label_width + 2.0, rect.h),
@@ -689,7 +682,6 @@ impl Ui {
 			second_label,
 			Some(Icon::Cloud),
 			Some(Action::WelcomeConnections),
-			false,
 		);
 		y += 70.0;
 		self.painter.text_in(
@@ -710,6 +702,9 @@ impl Ui {
 	}
 
 	fn overlay_occluders(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) -> Vec<Rect> {
+		if self.clear_queue_confirm {
+			return vec![Rect::new(0.0, 0.0, layout.width, layout.height)];
+		}
 		let mut occluders = Vec::new();
 		if let Some(rect) = self.drag_overlay_rect(layout, snapshot) {
 			occluders.push(expand_overlay_rect(rect, OVERLAY_OCCLUDER_MARGIN));
@@ -751,6 +746,10 @@ impl Ui {
 	}
 
 	fn draw_overlays(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
+		if self.clear_queue_confirm {
+			self.draw_clear_queue_dialog(layout, snapshot);
+			return;
+		}
 		// Floating row while dragging a queue item
 		if let Some(rect) = self.drag_overlay_rect(layout, snapshot) {
 			if let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = self.active.clone() {
@@ -937,6 +936,53 @@ fn context_menu_rect(layout: &Layout, menu: &ContextMenu) -> Rect {
 	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 3.0 + 10.0;
 	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
 	. clamp_within(layout.width - 8.0, layout.height - 8.0)
+}
+
+fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
+	if radius <= 0.5 {
+		return vec![
+			(rect.x, rect.y),
+			(rect.right(), rect.y),
+			(rect.right(), rect.bottom()),
+			(rect.x, rect.bottom()),
+		];
+	}
+	let segments = 6;
+	let corners = [
+		(
+			rect.x + radius,
+			rect.y + radius,
+			std::f32::consts::PI,
+			1.5 * std::f32::consts::PI,
+		),
+		(
+			rect.right() - radius,
+			rect.y + radius,
+			1.5 * std::f32::consts::PI,
+			2.0 * std::f32::consts::PI,
+		),
+		(
+			rect.right() - radius,
+			rect.bottom() - radius,
+			0.0,
+			0.5 * std::f32::consts::PI,
+		),
+		(
+			rect.x + radius,
+			rect.bottom() - radius,
+			0.5 * std::f32::consts::PI,
+			std::f32::consts::PI,
+		),
+	];
+	let mut points = Vec::with_capacity(4 * (segments + 1));
+	for (cx, cy, start, end) in corners {
+		for step in 0..=segments {
+			let t = step as f32 / segments as f32;
+			let angle = start + (end - start) * t;
+			points.push((cx + angle.cos() * radius, cy + angle.sin() * radius));
+		}
+	}
+	points
 }
 
 fn expand_overlay_rect(rect: Rect, margin: f32) -> Rect {

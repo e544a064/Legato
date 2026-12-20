@@ -302,7 +302,6 @@ impl Ui {
 			koofr_label,
 			Some(Icon::Cloud),
 			Some(Action::KoofrPreset),
-			false,
 		);
 		y += 42.0 + 16.0;
 
@@ -310,7 +309,7 @@ impl Ui {
 			let form_height = self.remote_form_height();
 			let card = Rect::new(x, y, width, form_height);
 			self.painter.rounded_rect(card, 14.0, theme::ELEVATED);
-			self.draw_outer_border(card, 14.0, theme::BORDER);
+			self.draw_rounded_border(card, 14.0, theme::BORDER);
 			self.painter.text_in(
 				Rect::new(card.x + 18.0, card.y + 18.0, 300.0, 22.0),
 				"Connection details",
@@ -349,7 +348,6 @@ impl Ui {
 				preset_label,
 				Some(Icon::Cloud),
 				Some(Action::KoofrPreset),
-				false,
 			);
 			self.draw_text_field(
 				Rect::new(inner_x, card.y + 166.0, inner_w, 40.0),
@@ -428,7 +426,6 @@ impl Ui {
 				test_label,
 				Some(Icon::Wifi),
 				Some(Action::RemoteTestForm),
-				false,
 			);
 			let save_label = "Save";
 			let save_w = 88.0;
@@ -439,7 +436,6 @@ impl Ui {
 				cancel_label,
 				None,
 				Some(Action::RemoteCancelForm),
-				false,
 			);
 			self.draw_primary_button(
 				Rect::new(card.right() - 18.0 - save_w, button_y, save_w, 38.0),
@@ -572,7 +568,7 @@ impl Ui {
 					},
 				);
 				if selected {
-					self.draw_outer_border(row, 12.0, theme::ACCENT.with_alpha(0.45));
+					self.draw_rounded_border(row, 12.0, theme::ACCENT.with_alpha(0.45));
 				}
 				let center_y = row.y + row.h * 0.5;
 				let radio_x = row.x + 24.0;
@@ -717,7 +713,7 @@ impl Ui {
 					if hovered { theme::HOVER_STRONG } else { theme::ELEVATED },
 				);
 				if !hovered {
-					self.draw_outer_border(rect, 9.0, theme::BORDER_SOFT);
+					self.draw_rounded_border(rect, 9.0, theme::BORDER_SOFT);
 				}
 			}
 			self.painter.text_in(
@@ -759,7 +755,6 @@ impl Ui {
 			"Reset",
 			None,
 			Some(Action::CacheDirReset),
-			false,
 		);
 		self.draw_primary_button(
 			Rect::new(x + input_rect.w + 8.0 + reset_w + 8.0, y, apply_w, 42.0),
@@ -781,7 +776,7 @@ impl Ui {
 
 		let about = Rect::new(x, y, width, 82.0);
 		self.painter.rounded_rect(about, 12.0, Color::alpha(0xffffff, 0.025));
-		self.draw_outer_border(about, 12.0, theme::BORDER_SOFT);
+		self.draw_rounded_border(about, 12.0, theme::BORDER_SOFT);
 		self.painter.text_in(
 			Rect::new(about.x + 18.0, about.y + 12.0, about.w - 36.0, 22.0),
 			&format!("Legato v{}", snapshot.version),
@@ -805,12 +800,6 @@ impl Ui {
 	// ------------------------------------------------------------------
 	// Shared settings widgets
 	// ------------------------------------------------------------------
-
-	fn draw_outer_border(&mut self, rect: Rect, radius: f32, color: Color) {
-		let r = radius.min(rect.w * 0.5).min(rect.h * 0.5);
-		let points = rounded_outline(rect, r);
-		self.painter.polyline(&points, 1.0, color, true);
-	}
 
 	fn row_icon_button(
 		&mut self,
@@ -866,7 +855,7 @@ impl Ui {
 		} else {
 			theme::BORDER
 		};
-		self.draw_outer_border(rect, 10.0, border);
+		self.draw_rounded_border(rect, 10.0, border);
 
 		let text_rect = Rect::new(rect.x + 12.0, rect.y, rect.w - 24.0, rect.h);
 		let display = if masked {
@@ -909,53 +898,6 @@ impl Ui {
 		}
 		self.push_hotspot(id, rect, Action::Focus(field), CursorKind::Text);
 	}
-}
-
-fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
-	if radius <= 0.5 {
-		return vec![
-			(rect.x, rect.y),
-			(rect.right(), rect.y),
-			(rect.right(), rect.bottom()),
-			(rect.x, rect.bottom()),
-		];
-	}
-	let segments = 6;
-	let corners = [
-		(
-			rect.x + radius,
-			rect.y + radius,
-			std::f32::consts::PI,
-			1.5 * std::f32::consts::PI,
-		),
-		(
-			rect.right() - radius,
-			rect.y + radius,
-			1.5 * std::f32::consts::PI,
-			2.0 * std::f32::consts::PI,
-		),
-		(
-			rect.right() - radius,
-			rect.bottom() - radius,
-			0.0,
-			0.5 * std::f32::consts::PI,
-		),
-		(
-			rect.x + radius,
-			rect.bottom() - radius,
-			0.5 * std::f32::consts::PI,
-			std::f32::consts::PI,
-		),
-	];
-	let mut points = Vec::with_capacity(4 * (segments + 1));
-	for (cx, cy, start, end) in corners {
-		for step in 0..=segments {
-			let t = step as f32 / segments as f32;
-			let angle = start + (end - start) * t;
-			points.push((cx + angle.cos() * radius, cy + angle.sin() * radius));
-		}
-	}
-	points
 }
 
 fn format_cache_size(limit_mb: u64) -> String {
