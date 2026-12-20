@@ -142,4 +142,4 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 - A WebDAV test suite against multiple real server implementations (Apache mod_dav, nginx, Nextcloud, Koofr, rclone serve webdav).
 - Windows CI smoke test that launches the desktop binary long enough to initialize the window/GPU and exits cleanly, once a headless-capable GitHub runner setup is available.
 - Dependency refresh to a newer wgpu/winit/glyphon generation, after which Windows can evaluate returning to DX12 as the primary backend and adding Metal-specific polish.
-- Packaging, code signing and release automation after v0.1 stabilizes.
+- Code signing/notarization and native installers (Windows installer/MSIX, Linux Flatpak/AppImage) remain future work; tagged releases publish portable archives and a macOS app bundle.

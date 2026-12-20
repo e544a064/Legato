@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const APP_NAME: &str = "Legato";
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = match option_env!("LEGATO_VERSION") {
+	Some(version) => version,
+	None => env!("CARGO_PKG_VERSION"),
+};
 pub const KOOFR_WEBDAV_URL: &str = "https://app.koofr.net/dav/Koofr/";
 pub const CACHE_LIMIT_CHOICES_MB: [u64; 5] = [256, 512, 1024, 2048, 4096];
 

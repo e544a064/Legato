@@ -58,6 +58,16 @@ cargo run -p legato-desktop
 
 On Windows the release binary is `target\release\legato.exe` and opens without a console window. Debug builds keep the console so engine logs are visible.
 
+### Prebuilt releases
+
+Tagged releases are published on the [GitHub Releases page](https://github.com/e544a064/Legato/releases) as versioned archives:
+
+- **Windows:** `legato-<version>-windows-x86_64.zip` contains `legato.exe`, `README.md`, `LICENSE`, and `OFL.txt`. Extract it and run `legato.exe`. The binary is not code-signed, so Windows SmartScreen may show a warning.
+- **macOS:** `legato-<version>-macos-universal.zip` contains `Legato.app` (universal Apple Silicon/Intel binary) plus `README.md`, `LICENSE`, and `OFL.txt`. The app is ad-hoc signed but not notarized, so the first launch may require right-clicking the app and choosing **Open**, or running `xattr -dr com.apple.quarantine Legato.app`.
+- **Linux:** `legato-<version>-linux-x86_64.tar.gz` contains the `legato` executable plus `README.md`, `LICENSE`, and `OFL.txt`. It requires the GTK 3, AppIndicator, ALSA and X11/Wayland runtime libraries and a panel or extension that hosts AppIndicator or StatusNotifier items for the tray icon.
+
+Each release also includes `SHA256SUMS.txt`. Release archives are built from the tagged revision; the version in their filenames and in the app's About dialog comes from the release tag.
+
 For the first track: open **Settings → Music folders**, enter or paste a folder path, press Enter or click **Add folder**, then click the new folder in the sidebar and hover a track.
 
 ### Koofr over WebDAV
