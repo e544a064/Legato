@@ -24,7 +24,20 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Window, WindowId};
+
+const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../resources/icon-256.rgba");
+const WINDOW_ICON_SIZE: u32 = 256;
+
+fn window_icon() -> Option<Icon> {
+	match Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE) {
+		Ok(icon) => Some(icon),
+		Err(error) => {
+			log::warn!("could not create the window icon: {error}");
+			None
+		}
+	}
+}
 
 enum UserEvent {
 	Snapshot(Arc<AppSnapshot>),
@@ -167,6 +180,7 @@ impl App {
 			. with_title(WINDOW_TITLE)
 			. with_inner_size(LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
 			. with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+			. with_window_icon(window_icon())
 		);
 		let window = Arc::new(
 			event_loop.create_window(attributes).context("could not create the Legato window")?,

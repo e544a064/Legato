@@ -16,6 +16,9 @@ use lyon::math::point;
 use lyon::path::Path;
 use lyon::tessellation::{
 	BuffersBuilder,
+	FillOptions,
+	FillTessellator,
+	FillVertex,
 	LineCap,
 	LineJoin,
 	StrokeOptions,
@@ -731,6 +734,37 @@ impl Painter {
 			&path,
 			&options,
 			&mut BuffersBuilder::new(&mut geometry, |vertex: StrokeVertex| vertex.position()),
+		);
+		if result.is_err() {
+			return;
+		}
+		let base = self.vertices.len() as u32;
+		for vertex in geometry.vertices {
+			self.push_vertex(vertex.x, vertex.y, color, clip);
+		}
+		for index in geometry.indices {
+			self.indices.push(base + index);
+		}
+	}
+
+	pub fn fill_polygon(&mut self, points: &[(f32, f32)], color: Color) {
+		if points.len() < 3 {
+			return;
+		}
+		let clip = self.clip_array();
+		let mut builder = Path::builder();
+		builder.begin(point(points[0].0, points[0].1));
+		for (x, y) in &points[1..] {
+			builder.line_to(point(*x, *y));
+		}
+		builder.close();
+		let path = builder.build();
+		let mut geometry: VertexBuffers<lyon::math::Point, u32> = VertexBuffers::new();
+		let mut tessellator = FillTessellator::new();
+		let result = tessellator.tessellate_path(
+			&path,
+			&FillOptions::default(),
+			&mut BuffersBuilder::new(&mut geometry, |vertex: FillVertex| vertex.position()),
 		);
 		if result.is_err() {
 			return;

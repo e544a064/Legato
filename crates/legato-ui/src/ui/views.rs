@@ -319,7 +319,7 @@ impl Ui {
 		// Brand mark
 		let brand_rect = Rect::new(22.0, 22.0, 30.0, 30.0);
 		self.painter.rounded_rect_gradient(brand_rect, 9.0, theme::ACCENT_BRIGHT, theme::ACCENT);
-		icons::draw(&mut self.painter, 37.0, 37.0, Icon::MusicNote, 18.0, theme::ACCENT_DARK);
+		icons::draw(&mut self.painter, 37.0, 37.0, Icon::CClef, 24.0, theme::ACCENT_DARK);
 		self.painter.text(62.0, 23.0, "Legato", style(21.0, w700(), theme::TEXT));
 
 		let row_x = 12.0;
@@ -650,8 +650,8 @@ impl Ui {
 		let mut y = area.y + 108.0;
 		let tile = Rect::new(center_x - 42.0, y, 84.0, 84.0);
 		self.painter.shadow(tile, 24.0);
-		self.painter.rounded_rect_gradient(tile, 24.0, Color::hex(0x44392a), Color::hex(0x29251f));
-		icons::draw(&mut self.painter, center_x, y + 42.0, Icon::MusicNote, 40.0, theme::ACCENT);
+		self.painter.rounded_rect_gradient(tile, 24.0, theme::ACCENT_BRIGHT, theme::ACCENT);
+		icons::draw(&mut self.painter, center_x, y + 42.0, Icon::CClef, 68.0, theme::ACCENT_DARK);
 		y += 108.0;
 		self.painter.text_in(
 			Rect::new(area.x + 24.0, y, area.w - 48.0, 34.0),
