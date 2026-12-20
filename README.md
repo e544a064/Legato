@@ -17,6 +17,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
   - **Add to queue** (append)
   - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected.
 - **Queue view.** Current track highlight, next-track display, remove, clear, and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
+- **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
 - **Gapless playback.** The next queued track is prepared off the audio thread while the current one plays and appended to the same continuous output stream at an exact frame marker; seeks prime the current seek position and next track atomically before publishing audio. MP3 and Ogg Vorbis encoder delay/padding and boundary silence are trimmed, same-rate tracks pass through without resampling, mixed sample rates use a streaming cubic resampler, and boundary-silence trimming keeps queued transitions seamless on files with silent intros or tails.
 - **Text fields** support typing, Backspace, Enter, Tab, IME commits and clipboard paste (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS, and `Shift+Insert` on Windows/Linux). Pasted line breaks and control characters are stripped; spaces and Unicode are preserved. Settings paste works in every textbox: folder path, WebDAV display name/URL/folder/username/password, and cache folder.
@@ -74,11 +75,12 @@ Streaming/range download, PROPFIND parsing, authentication failures and caching 
 ### Linux build dependencies (Ubuntu/Debian)
 
 ```bash
-sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev pkg-config
+sudo apt-get install -y libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+  libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev pkg-config
 ```
 
-The CI workflow installs the same packages. WebDAV credential storage links a vendored static `libdbus` on Linux, so `libdbus-1-dev` is not required.
+The CI workflow installs the same packages. WebDAV credential storage links a vendored static `libdbus` on Linux, so `libdbus-1-dev` is not required. Linux tray support uses AppIndicator, so a desktop panel/extension that hosts AppIndicator or StatusNotifier items is needed to display the tray icon.
 
 ## Storage locations
 
@@ -147,7 +149,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 69 tests, all headless and hardware-independent:
+The current suite has 71 tests, all headless and hardware-independent:
 
 - **Queue logic (13 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -163,6 +165,7 @@ The current suite has 69 tests, all headless and hardware-independent:
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
 - **Portable path resolution (4 tests):** `portable.txt` beside the executable selects `<executable folder>/data` and its cache, platform defaults remain when absent, a directory named `portable.txt` is ignored, and environment overrides take precedence.
 - **Mouse navigation input (2 tests):** desktop mouse-button mapping for Back/Forward and UI navigation that sends Back/Forward only while Explorer is active.
+- **Tray integration (2 tests):** tray clicks open the window only on left click, and tray menu IDs map to Show, Quit, or ignore.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
 
 What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs.

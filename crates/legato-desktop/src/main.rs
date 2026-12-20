@@ -26,8 +26,22 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{
+	Icon as TrayIconGlyph,
+	MouseButton as TrayMouseButton,
+	MouseButtonState as TrayMouseButtonState,
+	TrayIcon,
+	TrayIconBuilder,
+	TrayIconEvent,
+};
+
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../resources/icon-256.rgba");
 const WINDOW_ICON_SIZE: u32 = 256;
+const TRAY_ICON_RGBA: &[u8] = include_bytes!("../resources/icon-tray.rgba");
+const TRAY_ICON_SIZE: u32 = 32;
+const TRAY_SHOW_ID: &str = "legato.show";
+const TRAY_QUIT_ID: &str = "legato.quit";
 
 fn window_icon() -> Option<Icon> {
 	match Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE) {
@@ -41,6 +55,41 @@ fn window_icon() -> Option<Icon> {
 
 enum UserEvent {
 	Snapshot(Arc<AppSnapshot>),
+	Tray(TrayIconEvent),
+	Menu(MenuEvent),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayMenuAction {
+	Show,
+	Quit,
+	Ignore,
+}
+
+fn tray_click_opens_window(
+	button: TrayMouseButton,
+	button_state: TrayMouseButtonState,
+) -> bool {
+	matches!(button, TrayMouseButton::Left)
+	&& matches!(button_state, TrayMouseButtonState::Up)
+}
+
+fn tray_double_click_opens_window(button: TrayMouseButton) -> bool {
+	matches!(button, TrayMouseButton::Left)
+}
+
+fn tray_menu_action(
+	event: &MenuEvent,
+	show_id: Option<&MenuId>,
+	quit_id: Option<&MenuId>,
+) -> TrayMenuAction {
+	if quit_id.is_some_and(|id| id == &event.id) {
+		TrayMenuAction::Quit
+	} else if show_id.is_some_and(|id| id == &event.id) {
+		TrayMenuAction::Show
+	} else {
+		TrayMenuAction::Ignore
+	}
 }
 
 struct Gpu {
@@ -60,6 +109,9 @@ struct App {
 	modifiers: ModifiersState,
 	last_cursor_icon: Option<CursorIcon>,
 	clipboard: Option<arboard::Clipboard>,
+	tray_icon: Option<TrayIcon>,
+	tray_show_id: Option<MenuId>,
+	tray_quit_id: Option<MenuId>,
 }
 
 impl App {
@@ -75,6 +127,97 @@ impl App {
 			modifiers: ModifiersState::empty(),
 			last_cursor_icon: None,
 			clipboard: None,
+			tray_icon: None,
+			tray_show_id: None,
+			tray_quit_id: None,
+		}
+	}
+
+	fn install_tray(&mut self) -> Result<()> {
+		if self.tray_icon.is_some() {
+			return Ok(());
+		}
+		let show_item = MenuItem::with_id(TRAY_SHOW_ID, "Show Legato", true, None);
+		let quit_item = MenuItem::with_id(TRAY_QUIT_ID, "Quit Legato", true, None);
+		let separator = PredefinedMenuItem::separator();
+		let menu = Menu::new();
+		menu
+		. append(&show_item)
+		. map_err(|error| anyhow!("could not build tray menu: {error}"))?;
+		menu
+		. append(&separator)
+		. map_err(|error| anyhow!("could not build tray menu: {error}"))?;
+		menu
+		. append(&quit_item)
+		. map_err(|error| anyhow!("could not build tray menu: {error}"))?;
+		let icon = (
+			TrayIconGlyph::from_rgba(TRAY_ICON_RGBA.to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+			. map_err(|error| anyhow!("could not create tray icon: {error}"))?
+		);
+		let tray = (
+			TrayIconBuilder::new()
+			. with_tooltip(WINDOW_TITLE)
+			. with_icon(icon)
+			. with_menu(Box::new(menu))
+			. with_menu_on_left_click(false)
+			. with_menu_on_right_click(true)
+			. build()
+			. map_err(|error| anyhow!("could not create tray icon: {error}"))?
+		);
+		self.tray_show_id = Some(show_item.id().clone());
+		self.tray_quit_id = Some(quit_item.id().clone());
+		self.tray_icon = Some(tray);
+		Ok(())
+	}
+
+	fn show_window(&mut self) {
+		let Some(window) = &self.window else {
+			return;
+		};
+		window.set_visible(true);
+		window.set_minimized(false);
+		window.focus_window();
+		window.request_redraw();
+	}
+
+	fn hide_window(&self) {
+		if let Some(window) = &self.window {
+			window.set_visible(false);
+		}
+	}
+
+	fn quit(&mut self, event_loop: &ActiveEventLoop) {
+		self.tray_icon.take();
+		self.engine.shutdown();
+		event_loop.exit();
+	}
+
+	fn handle_tray_event(&mut self, event: TrayIconEvent) {
+		match event {
+			TrayIconEvent::Click { button, button_state, .. } => {
+				if tray_click_opens_window(button, button_state) {
+					self.show_window();
+				}
+			}
+			TrayIconEvent::DoubleClick { button, .. } => {
+				if tray_double_click_opens_window(button) {
+					self.show_window();
+				}
+			}
+			_ => {}
+		}
+	}
+
+	fn handle_menu_event(&mut self, event_loop: &ActiveEventLoop, event: MenuEvent) {
+		let action = tray_menu_action(
+			&event,
+			self.tray_show_id.as_ref(),
+			self.tray_quit_id.as_ref(),
+		);
+		match action {
+			TrayMenuAction::Show => self.show_window(),
+			TrayMenuAction::Quit => self.quit(event_loop),
+			TrayMenuAction::Ignore => {}
 		}
 	}
 
@@ -202,6 +345,9 @@ impl App {
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
 		self.ui = Some(ui);
+		if let Err(error) = self.install_tray() {
+			log::warn!("{error:#}");
+		}
 		window.request_redraw();
 		Ok(())
 	}
@@ -367,7 +513,7 @@ impl ApplicationHandler<UserEvent> for App {
 		}
 	}
 
-	fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
 		match event {
 			UserEvent::Snapshot(snapshot) => {
 				self.snapshot = snapshot.clone();
@@ -375,9 +521,13 @@ impl ApplicationHandler<UserEvent> for App {
 					ui.set_snapshot(snapshot);
 				}
 				if let Some(window) = &self.window {
-					window.request_redraw();
+					if window.is_visible().unwrap_or(true) {
+						window.request_redraw();
+					}
 				}
 			}
+			UserEvent::Tray(event) => self.handle_tray_event(event),
+			UserEvent::Menu(event) => self.handle_menu_event(event_loop, event),
 		}
 	}
 
@@ -389,8 +539,11 @@ impl ApplicationHandler<UserEvent> for App {
 	) {
 		match event {
 			WindowEvent::CloseRequested => {
-				self.engine.shutdown();
-				event_loop.exit();
+				if self.tray_icon.is_some() {
+					self.hide_window();
+				} else {
+					self.quit(event_loop);
+				}
 			}
 			WindowEvent::Resized(PhysicalSize { width, height }) => {
 				self.resize(width, height);
@@ -467,7 +620,17 @@ impl ApplicationHandler<UserEvent> for App {
 	}
 
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-		let continuous = self.ui.as_ref().is_some_and(Ui::needs_continuous_redraw);
+		#[cfg(target_os = "linux")]
+		while gtk::events_pending() {
+			gtk::main_iteration_do(false);
+		}
+		let visible = (
+			self
+			. window
+			. as_ref()
+			. is_none_or(|window| window.is_visible().unwrap_or(true))
+		);
+		let continuous = visible && self.ui.as_ref().is_some_and(Ui::needs_continuous_redraw);
 		if continuous {
 			event_loop.set_control_flow(
 				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)),
@@ -475,6 +638,10 @@ impl ApplicationHandler<UserEvent> for App {
 			if let Some(window) = &self.window {
 				window.request_redraw();
 			}
+		} else if cfg!(target_os = "linux") {
+			event_loop.set_control_flow(
+				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50)),
+			);
 		} else {
 			event_loop.set_control_flow(ControlFlow::Wait);
 		}
@@ -518,6 +685,16 @@ fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bo
 	false
 }
 
+#[cfg(target_os = "linux")]
+fn init_tray_backend() {
+	if let Err(error) = gtk::init() {
+		log::warn!("could not initialize GTK for the tray icon: {error}");
+	}
+}
+
+#[cfg(not(target_os = "linux"))]
+fn init_tray_backend() {}
+
 fn main() -> Result<()> {
 	env_logger::Builder::from_env(
 		env_logger::Env::default().default_filter_or(
@@ -526,6 +703,7 @@ fn main() -> Result<()> {
 	)
 	. format_timestamp_millis()
 	. init();
+	init_tray_backend();
 	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context(
 		"could not create the event loop",
 	)?;
@@ -534,6 +712,14 @@ fn main() -> Result<()> {
 	let engine = legato_engine::spawn(EngineConfig::native(), move |snapshot| {
 		let _ = engine_proxy.send_event(UserEvent::Snapshot(snapshot));
 	});
+	let tray_proxy = event_loop.create_proxy();
+	TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+		let _ = tray_proxy.send_event(UserEvent::Tray(event));
+	}));
+	let menu_proxy = event_loop.create_proxy();
+	MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+		let _ = menu_proxy.send_event(UserEvent::Menu(event));
+	}));
 	let mut app = App::new(engine);
 	event_loop.run_app(&mut app).context("the event loop stopped unexpectedly")?;
 	Ok(())
@@ -542,6 +728,54 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn tray_clicks_open_the_window_only_on_left_click() {
+		assert!(tray_click_opens_window(
+			TrayMouseButton::Left,
+			TrayMouseButtonState::Up,
+		));
+		assert!(!tray_click_opens_window(
+			TrayMouseButton::Left,
+			TrayMouseButtonState::Down,
+		));
+		assert!(!tray_click_opens_window(
+			TrayMouseButton::Right,
+			TrayMouseButtonState::Up,
+		));
+		assert!(tray_double_click_opens_window(TrayMouseButton::Left));
+		assert!(!tray_double_click_opens_window(TrayMouseButton::Right));
+	}
+
+	#[test]
+	fn tray_menu_actions_map_show_and_quit() {
+		let show_id = MenuId::new(TRAY_SHOW_ID);
+		let quit_id = MenuId::new(TRAY_QUIT_ID);
+		assert_eq!(
+			tray_menu_action(
+				&MenuEvent { id: show_id.clone() },
+				Some(&show_id),
+				Some(&quit_id),
+			),
+			TrayMenuAction::Show,
+		);
+		assert_eq!(
+			tray_menu_action(
+				&MenuEvent { id: quit_id.clone() },
+				Some(&show_id),
+				Some(&quit_id),
+			),
+			TrayMenuAction::Quit,
+		);
+		assert_eq!(
+			tray_menu_action(
+				&MenuEvent { id: MenuId::new("other") },
+				Some(&show_id),
+				Some(&quit_id),
+			),
+			TrayMenuAction::Ignore,
+		);
+	}
 
 	#[test]
 	fn mouse_buttons_map_to_ui_buttons() {
