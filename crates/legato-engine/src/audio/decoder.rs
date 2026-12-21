@@ -1,7 +1,9 @@
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+use crate::documents::{DocumentProvider, ReadSeek};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
@@ -16,7 +18,36 @@ use super::http_source::{HttpRangeSource, SharedHttpSource};
 
 pub enum MediaInput {
 	File { path: std::path::PathBuf },
+	Document { uri: String, provider: Arc<dyn DocumentProvider> },
 	Http { url: String, username: Option<String>, password: Option<String> },
+}
+
+struct DocumentSource {
+	inner: Box<dyn ReadSeek>,
+	seekable: bool,
+	byte_len: Option<u64>,
+}
+
+impl Read for DocumentSource {
+	fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+		self.inner.read(buf)
+	}
+}
+
+impl Seek for DocumentSource {
+	fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+		self.inner.seek(pos)
+	}
+}
+
+impl MediaSource for DocumentSource {
+	fn is_seekable(&self) -> bool {
+		self.seekable
+	}
+
+	fn byte_len(&self) -> Option<u64> {
+		self.byte_len
+	}
 }
 
 pub struct TrackDecoder {
@@ -48,6 +79,25 @@ impl TrackDecoder {
 				(
 					Box::new(file),
 					extension_of(name_hint).or_else(|| extension_of(&path.to_string_lossy())),
+					None,
+				)
+			}
+			MediaInput::Document { uri, provider } => {
+				let mut reader = provider.open_document(uri)?;
+				let start = reader.stream_position().ok();
+				let seekable = start.is_some();
+				let byte_len = if seekable { reader.seek(SeekFrom::End(0)).ok() } else { None };
+				if let Some(start) = start {
+					let _ = reader.seek(SeekFrom::Start(start));
+				}
+				let source = DocumentSource {
+					inner: reader,
+					seekable,
+					byte_len,
+				};
+				(
+					Box::new(source),
+					extension_of(name_hint),
 					None,
 				)
 			}

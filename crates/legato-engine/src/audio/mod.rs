@@ -16,6 +16,9 @@ pub(crate) enum StreamSource {
 	Local {
 		path: PathBuf,
 	},
+	Saf {
+		uri: String,
+	},
 	WebDav {
 		url: String,
 		username: String,

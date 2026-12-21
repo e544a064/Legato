@@ -2331,6 +2331,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "legato-android"
+version = "0.1.0"
+dependencies = [
+ "jni 0.21.1",
+ "legato-engine",
+ "legato-ui",
+ "log",
+ "pollster",
+ "serde_json",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "legato-desktop"
 version = "0.1.0"
 dependencies = [

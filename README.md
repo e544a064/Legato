@@ -1,6 +1,6 @@
 # Legato
 
-Legato is a cross-platform desktop music player written in Rust. The engine is UI-agnostic and the desktop interface is a custom widget layer drawn directly with `wgpu`, so the player is not tied to a particular GUI framework and can be reused from mobile shells later.
+Legato is a cross-platform music player written in Rust, with desktop and Android shells. The engine is UI-agnostic and the interface is a custom widget layer drawn directly with `wgpu`.
 
 The current release is **v0.1.0**, a Windows-first vertical slice that also compiles and is tested on Linux and macOS in CI.
 
@@ -8,7 +8,8 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 
 ## What works in v0.1
 
-- **Local music folders.** Add any number of folders in Settings; they appear under **Local** in the sidebar and open in a folder browser.
+- **Local music folders.** Add any number of folders in Settings; they appear under **Local** in the sidebar (or Sources on Android) and open in a folder browser. On Android, folders are chosen through the system Storage Access Framework picker, the tree permission is persisted, and audio documents are read through the document provider.
+- **Android app.** A touch-first mobile layout with four bottom-navigation tabs (Queue, Library placeholder, Sources, Settings), a now-playing bar with transport and seek, grouped Local/Remote Sources, tap-to-select track actions, long-press context menus, drag scrolling and seeking, and system back hierarchy. Playback continues in the background through a MediaSession foreground service with notification and lock-screen/headset controls, audio focus, and a playback wake lock. WebDAV passwords use Android Keystore-backed encryption, and local folders use persisted SAF tree URIs.
 - **WebDAV streaming**, including a **Koofr preset**. Servers are listed under **Remote**; browsing uses `PROPFIND`, playback streams with HTTP range requests, and played tracks are copied into a local cache for fast replay. The current queue item and next three queued tracks are prefetched into the cache within the cache budget, even while stopped; the current track and prefetched lookahead are protected from LRU eviction, and active playback switches seamlessly to the cached file as soon as its download completes.
 - **Scoped WebDAV folders.** A connection can specify an optional folder relative to the server URL (for example `Music` or `Music/Legato`). That folder becomes the root of the remote source: the sidebar entry opens directly into it, breadcrumbs stop at the connection name, and the server's parent folders are never exposed. Leave the folder blank to use the whole server/URL as before.
 - **Explorer.** Navigate folders with breadcrumbs, back/forward/refresh (including mouse back/forward buttons), keyboard Up/Down/Enter, and single-track actions. Each local folder and WebDAV connection remembers its last visited folder and first visible list item when you switch to Queue, Settings, or another source, while explicit root breadcrumbs still return to the root:
@@ -23,12 +24,12 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 - **Loudness normalization.** Tracks are matched to −14 LUFS with a −1 dBTP true-peak ceiling and a +12 dB maximum boost cap using EBU R128 K-weighted integrated loudness. Local files are analyzed as soon as they enter the queue, cached WebDAV files as soon as their cache download completes, and results are stored in `loudness.json`. Uncached WebDAV streams start immediately at unity gain; once caching and analysis finish while the track is playing, its gain is applied with frame-accurate volume-bar compensation so the audible level does not jump. The **Normalize track loudness** toggle in Settings → Audio is on by default.
 - **Text fields** support typing, Backspace, Enter, Tab, IME commits and clipboard paste (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS, and `Shift+Insert` on Windows/Linux). Pasted line breaks and control characters are stripped; spaces and Unicode are preserved. Settings paste works in every textbox: folder path, WebDAV display name/URL/folder/username/password, and cache folder.
 - **Settings.**
-  - Music folders: add and remove local roots.
+  - Music folders: add and remove local roots; on Android, choose SAF folders with the system picker.
   - WebDAV: add/edit/remove/test connections, optional folder inside the server, Koofr preset, optional "Use Koofr preset" action inside the form. Folder paths accept `/` or `\`, ignore surrounding slashes/spaces, percent-encode spaces and Unicode in requests, and reject `.`/`..` segments.
   - Audio: choose the output device from the system's available devices and toggle **Normalize track loudness**.
   - Storage: cache usage, cache limit (256 MB to 4 GB), and cache folder.
 - **Persistence.** Settings, queue, current selection, shuffle/repeat modes, volume and active output device are stored in the platform data directory. Restoring the app does not start playback automatically.
-- **Credentials.** WebDAV passwords are stored only in the operating system credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in `settings.json` or in UI snapshots.
+- **Credentials.** WebDAV passwords are stored only in the operating system credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux, Android Keystore), never in `settings.json` or in UI snapshots.
 
 ### Deliberately not in v0.1
 
@@ -93,6 +94,20 @@ sudo apt-get install -y libasound2-dev libgtk-3-dev libayatana-appindicator3-dev
 
 The CI workflow installs the same packages. WebDAV credential storage links a vendored static `libdbus` on Linux, so `libdbus-1-dev` is not required. Linux tray support uses AppIndicator, so a desktop panel/extension that hosts AppIndicator or StatusNotifier items is needed to display the tray icon.
 
+### Android build
+
+The Android project lives in `android/` and builds the `legato-android` Rust library through Gradle. It needs JDK 17, Android SDK 35, NDK 27, Rust Android targets and `cargo-ndk`.
+
+```powershell
+$env:JAVA_HOME = '<JDK 17>'
+$env:ANDROID_HOME = '<Android SDK>'
+$env:ANDROID_NDK_HOME = '<Android SDK>/ndk/27.0.12077973'
+cd android
+./gradlew.bat :app:assembleDebug
+```
+
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The shell uses `io.github.e544a064.legato`, targets API 35 with a minimum of API 26, and packages `arm64-v8a` and `x86_64` native libraries. On desktop, `LEGATO_MOBILE_PREVIEW=1` launches the same mobile presentation in a phone-sized window for layout work without an emulator.
+
 ## Storage locations
 
 | Platform | Data (settings, queue) | Default cache |
@@ -100,6 +115,7 @@ The CI workflow installs the same packages. WebDAV credential storage links a ve
 | Windows | `%APPDATA%\Legato` | `%LOCALAPPDATA%\Legato\cache` |
 | macOS | `~/Library/Application Support/Legato` | `~/Library/Caches/Legato/cache` |
 | Linux | `$XDG_DATA_HOME/Legato` (usually `~/.local/share/Legato`) | `$XDG_CACHE_HOME/Legato/cache` (usually `~/.cache/Legato/cache`) |
+| Android | app internal files `/legato` | app internal files `/legato-cache` |
 | Portable (`portable.txt` next to executable) | `<executable folder>/data` | `<executable folder>/data/cache` |
 
 To enable portable mode, place an empty file named `portable.txt` next to the executable (for example beside `legato.exe`). On the next launch, settings, queue, and the default cache are stored under the `data` folder beside the executable instead of the platform locations above. The executable folder must be writable. Portable mode only changes the default folders: an explicitly chosen cache folder in **Settings → Storage** still takes effect, and WebDAV passwords remain in the operating system credential store. Remove `portable.txt` to return to the platform locations.
@@ -118,17 +134,20 @@ crates/
                     CPAL output stream, gapless schedule, prefetch/commit logic
     webdav.rs       PROPFIND + multistatus parsing, URL normalization, auth
     cache.rs        streaming cache download, size accounting, LRU-style pruning
+    documents.rs    document-provider abstraction for Android SAF trees
     secrets.rs      OS credential store abstraction (keyring) and memory test store
     engine.rs       command/event coordinator, persistence, explorer navigation
-  legato-ui/        custom widgets, layout, theme, vector icons and wgpu 2D renderer
+  legato-ui/        custom widgets, desktop and mobile layouts, theme, icons, wgpu renderer
   legato-desktop/   winit application shell, input translation, window and GPU setup
+  legato-android/   Android cdylib shell, JNI bridge, SAF and Keystore providers
+android/            Gradle/Kotlin Android project, MediaSession foreground service
 ```
 
 ### Engine boundary
 
 `legato-ui` and `legato-desktop` never touch audio, files or the network directly. The UI sends `Command` values through `EngineHandle` and receives immutable `AppSnapshot` values on a callback. The engine runs on its own thread with a Tokio runtime; the desktop shell forwards snapshots to the winit event loop through an `EventLoopProxy`.
 
-The engine does not depend on `wgpu` or `winit`. The UI crate does not depend on `winit`, desktop paths or window handles. A mobile shell can therefore own the window/audio-session lifecycle and reuse the same engine and UI renderer.
+The engine does not depend on `wgpu` or `winit`. The UI crate does not depend on `winit`, desktop paths or window handles. It has desktop and mobile presentation modes with safe-area insets and touch input; the Android shell reuses the same engine and renderer while Kotlin owns SAF picking, credential encryption and the foreground media service.
 
 ### Gapless pipeline
 
@@ -160,7 +179,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 99 tests, all headless and hardware-independent:
+The current suite has 100 tests, all headless and hardware-independent:
 
 - **Queue logic (14 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, retaining only the current track, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -177,6 +196,7 @@ The current suite has 99 tests, all headless and hardware-independent:
 - **Loudness analysis (5 tests):** K-weighting coefficients match the 48 kHz reference; integrated loudness tracks level and gates silence; true-peak detection finds inter-sample peaks; gain respects target, peak ceiling and boost cap; WAV analysis and cache fingerprints round-trip.
 - **Loudness normalization (6 tests):** gain events apply at exact output frames; late gain overrides compensate the volume bar once and expire at the track end; compensation clamps at full volume; the audio runtime schedules overrides and emits applied-volume signals; local queue analysis applies cached gain and persists the settings toggle; late local analysis emits a gain command and compensates the volume bar.
 - **Track reveal (6 tests):** local tracks resolve to their containing folder with nested roots preferred; removed or outside roots are unavailable; WebDAV tracks resolve within a scoped root with decoded folder crumbs; missing or outside WebDAV sources are unavailable; reveal matching finds the track row; reveal scroll centers the row and clamps at list bounds.
+- **SAF document sources (1 test):** adding a persisted SAF tree, listing folders/tracks through the document provider, resolving SAF explorer locations, playing through a SAF descriptor, caching loudness analysis, and releasing the tree on removal.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
@@ -185,7 +205,7 @@ The current suite has 99 tests, all headless and hardware-independent:
 - **Tray integration (2 tests):** tray clicks open the window only on left click, and tray menu IDs map to Show, Quit, or ignore.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
 
-What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs.
+What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, Android device/emulator runs, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs. An Android API 35 emulator smoke test covered SAF folder selection, browsing, playback through Oboe, foreground MediaSession controls, background playback, touch reveal/back navigation and a desktop mobile-layout preview.
 
 A manual UI checklist for a release candidate:
 
@@ -196,6 +216,7 @@ A manual UI checklist for a release candidate:
 5. Add a WebDAV server with an optional folder, test, save, browse, stream, then play again to confirm the cached copy is used. Confirm the connection opens directly into that folder and has no breadcrumb above the connection name.
 6. Restart the app and confirm settings and queue are restored without playback starting.
 7. Toggle **Normalize track loudness** in Settings → Audio, confirm quiet and loud tracks play at matched loudness, and confirm an uncached WebDAV track compensates the volume bar without an audible jump once analysis finishes.
+8. On Android, pick a local folder with the SAF picker, browse and play a track, confirm the foreground media notification and lock-screen controls work after going Home, scrub the seek bar and return through Back from a nested folder to Sources and Queue. Confirm the SAF folder and queue survive restarting the app.
 
 ## Style
 
@@ -209,6 +230,6 @@ All Rust code follows the hand-maintained conventions in [rust-style-differences
 
 ## Roadmap and license
 
-See [ROADMAP.md](ROADMAP.md) for the v0.1 → v1.0 plan, including Library aggregation, bulk queue operations, tray support, mobile shells, and audio/format expansion.
+See [ROADMAP.md](ROADMAP.md) for the v0.1 → v1.0 plan, including Library aggregation, bulk queue operations, iOS/mobile follow-ups, and audio/format expansion.
 
 Legato is licensed under GPL-3.0-only. The bundled Inter font is licensed under the SIL Open Font License 1.1; see `crates/legato-ui/assets/fonts/OFL.txt`.

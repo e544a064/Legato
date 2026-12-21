@@ -1,0 +1,1088 @@
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::FromRawFd;
+use std::os::raw::{c_char, c_int};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use jni::objects::{GlobalRef, JClass, JString, JValue};
+use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
+use legato_engine::documents::{
+	DocumentEntry,
+	DocumentInfo,
+	DocumentProvider,
+	ReadSeek,
+};
+use legato_engine::model::{Command, PlaybackStatus};
+use legato_engine::{EngineConfig, EngineHandle};
+use legato_ui::{
+	KeyInput,
+	PlatformRequest,
+	TouchPhase,
+	Ui,
+	UiInput,
+	UiInsets,
+	UiLayout,
+	UiScreen,
+};
+use serde_json::Value;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, Ime, KeyEvent, TouchPhase as WinitTouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::platform::android::activity::AndroidApp;
+use winit::platform::android::EventLoopBuilderExtAndroid;
+use winit::window::{Window, WindowId};
+
+const CACHE_PREFIX: &str = "legato-cache";
+
+static VM: OnceLock<JavaVM> = OnceLock::new();
+static BRIDGE_CLASS_REF: OnceLock<GlobalRef> = OnceLock::new();
+static ENGINE: OnceLock<EngineHandle> = OnceLock::new();
+static BACK_PRESSED: AtomicBool = AtomicBool::new(false);
+static DESTROY_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LAST_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn screen_code(screen: UiScreen) -> u8 {
+	match screen {
+		UiScreen::Queue => 0,
+		UiScreen::Sources => 1,
+		UiScreen::Explorer => 2,
+		UiScreen::Settings => 3,
+	}
+}
+
+fn screen_from_code(code: u8) -> UiScreen {
+	match code {
+		1 => UiScreen::Sources,
+		2 => UiScreen::Explorer,
+		3 => UiScreen::Settings,
+		_ => UiScreen::Queue,
+	}
+}
+
+#[link(name = "log")]
+unsafe extern "C" {
+	fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+}
+
+fn android_log(priority: c_int, message: &str) {
+	let tag = CString::new("Legato").unwrap_or_default();
+	let text = CString::new(message).unwrap_or_default();
+	unsafe {
+		__android_log_write(priority, tag.as_ptr(), text.as_ptr());
+	}
+}
+
+fn log_error(message: impl AsRef<str>) {
+	android_log(6, message.as_ref());
+}
+
+fn java_vm() -> Option<&'static JavaVM> {
+	VM.get()
+}
+
+fn with_java_env<R>(
+	callback: impl FnOnce(&mut JNIEnv) -> Result<R, jni::errors::Error>,
+) -> Option<R> {
+	let vm = java_vm()?;
+	let mut guard = vm.attach_current_thread().ok()?;
+	callback(&mut guard).ok()
+}
+
+fn bridge_class<'local>(
+	env: &mut JNIEnv<'local>,
+) -> Result<JClass<'local>, jni::errors::Error> {
+	let class = BRIDGE_CLASS_REF.get().ok_or(
+		jni::errors::Error::JniCall(jni::errors::JniError::Unknown),
+	)?;
+	let local = env.new_local_ref(class.as_obj())?;
+	Ok(JClass::from(local))
+}
+
+fn bridge_strings(
+	method: &str,
+	signature: &str,
+	arguments: &[&str],
+) -> Option<String> {
+	with_java_env(|env| {
+		let mut strings = Vec::new();
+		for argument in arguments {
+			strings.push(env.new_string(*argument)?);
+		}
+		let mut values = Vec::new();
+		for string in &strings {
+			values.push(JValue::Object(string.as_ref()));
+		}
+		let class = bridge_class(env)?;
+		let result = env.call_static_method(&class, method, signature, &values)?;
+		let object = result.l()?;
+		let string = JString::from(object);
+		let text = env.get_string(&string)?;
+		Ok(String::from(text))
+	})
+}
+
+fn bridge_string(method: &str, signature: &str, arguments: &[&str]) -> Option<String> {
+	bridge_strings(method, signature, arguments)
+}
+
+fn bridge_bool(method: &str, signature: &str, arguments: &[&str]) -> Option<bool> {
+	with_java_env(|env| {
+		let mut strings = Vec::new();
+		for argument in arguments {
+			strings.push(env.new_string(*argument)?);
+		}
+		let mut values = Vec::new();
+		for string in &strings {
+			values.push(JValue::Object(string.as_ref()));
+		}
+		let class = bridge_class(env)?;
+		env
+		. call_static_method(&class, method, signature, &values)?
+		. z()
+	})
+}
+
+fn bridge_void(method: &str, signature: &str, arguments: &[&str]) -> Option<()> {
+	with_java_env(|env| {
+		let mut strings = Vec::new();
+		for argument in arguments {
+			strings.push(env.new_string(*argument)?);
+		}
+		let mut values = Vec::new();
+		for string in &strings {
+			values.push(JValue::Object(string.as_ref()));
+		}
+		let class = bridge_class(env)?;
+		env.call_static_method(&class, method, signature, &values)?;
+		Ok(())
+	})
+}
+
+fn bridge_bool_arg(method: &str, value: bool) -> Option<()> {
+	with_java_env(|env| {
+		let class = bridge_class(env)?;
+		env.call_static_method(
+			&class,
+			method,
+			"(Z)V",
+			&[JValue::Bool(value as jboolean)],
+		)?;
+		Ok(())
+	})
+}
+
+fn bridge_open_document(uri: &str) -> i32 {
+	with_java_env(|env| {
+		let argument = env.new_string(uri)?;
+		let class = bridge_class(env)?;
+		env
+		. call_static_method(
+			&class,
+			"openDocument",
+			"(Ljava/lang/String;)I",
+			&[JValue::Object(argument.as_ref())],
+		)?
+		. i()
+	})
+	. unwrap_or(-1)
+}
+
+fn jstring_value(env: &mut JNIEnv, value: &JString) -> Option<String> {
+	env.get_string(value).ok().map(String::from)
+}
+
+fn return_jstring(env: &mut JNIEnv, value: String) -> jstring {
+	env
+	. new_string(value)
+	. map(|text| text.into_raw())
+	. unwrap_or(std::ptr::null_mut())
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+	let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+	for byte in bytes {
+		hash ^= *byte as u64;
+		hash = hash.wrapping_mul(0x0100_0000_01b3);
+	}
+	hash
+}
+
+struct AndroidDocuments {
+	cache_dir: PathBuf,
+}
+
+impl AndroidDocuments {
+	fn materialize(&self, uri: &str, mut file: File) -> Result<Box<dyn ReadSeek>, String> {
+		if file.stream_position().is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+			return Ok(Box::new(file));
+		}
+		let mut bytes = Vec::new();
+		file
+		. read_to_end(&mut bytes)
+		. map_err(|error| format!("could not read document: {error}"))?;
+		std::fs::create_dir_all(&self.cache_dir)
+		. map_err(|error| format!("could not create document cache: {error}"))?;
+		let path = (
+			self
+			. cache_dir
+			. join(format!("saf-{:016x}.bin", fnv1a64(uri.as_bytes())))
+		);
+		let mut cached = (
+			File::create(&path)
+			. map_err(|error| format!("could not create document cache file: {error}"))?
+		);
+		cached
+		. write_all(&bytes)
+		. map_err(|error| format!("could not cache document: {error}"))?;
+		let reader = (
+			File::open(&path)
+			. map_err(|error| format!("could not open cached document: {error}"))?
+		);
+		Ok(Box::new(reader))
+	}
+}
+
+impl DocumentProvider for AndroidDocuments {
+	fn list_documents(
+		&self,
+		tree_uri: &str,
+		parent_document_id: &str,
+	) -> Result<Vec<DocumentEntry>, String> {
+		let response = (
+			bridge_strings(
+				"listDocuments",
+				"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+				&[tree_uri, parent_document_id],
+			)
+			. ok_or_else(|| "could not list document folder".to_string())?
+		);
+		let value: Value = (
+			serde_json::from_str(&response)
+			. map_err(|error| format!("invalid document list response: {error}"))?
+		);
+		if let Some(error) = value.get("error").and_then(Value::as_str) {
+			return Err(error.to_string());
+		}
+		let array = (
+			value
+			. as_array()
+			. ok_or_else(|| "invalid document list response".to_string())?
+		);
+		let mut entries = Vec::new();
+		for item in array {
+			let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+			let document_id = (
+				item
+				. get("document_id")
+				. and_then(Value::as_str)
+				. unwrap_or("")
+				. to_string()
+			);
+			let uri = item.get("uri").and_then(Value::as_str).unwrap_or("").to_string();
+			if name.is_empty() || document_id.is_empty() || uri.is_empty() {
+				continue;
+			}
+			entries.push(DocumentEntry {
+				name,
+				document_id,
+				uri,
+				is_dir: item.get("is_dir").and_then(Value::as_bool).unwrap_or(false),
+				size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+				modified_ms: item.get("modified_ms").and_then(Value::as_u64),
+			});
+		}
+		Ok(entries)
+	}
+
+	fn root_info(&self, tree_uri: &str) -> Result<DocumentInfo, String> {
+		let response = (
+			bridge_strings(
+				"rootInfo",
+				"(Ljava/lang/String;)Ljava/lang/String;",
+				&[tree_uri],
+			)
+			. ok_or_else(|| "could not read the selected folder".to_string())?
+		);
+		let value: Value = (
+			serde_json::from_str(&response)
+			. map_err(|error| format!("invalid folder response: {error}"))?
+		);
+		if let Some(error) = value.get("error").and_then(Value::as_str) {
+			return Err(error.to_string());
+		}
+		let name = value.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+		let document_id = (
+			value
+			. get("document_id")
+			. and_then(Value::as_str)
+			. unwrap_or("")
+			. to_string()
+		);
+		if name.is_empty() || document_id.is_empty() {
+			return Err("The selected folder has no name.".to_string());
+		}
+		Ok(DocumentInfo {
+			name,
+			document_id,
+			size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
+			modified_ms: value.get("modified_ms").and_then(Value::as_u64),
+		})
+	}
+
+	fn fingerprint(&self, uri: &str) -> Result<String, String> {
+		let value = (
+			bridge_string(
+				"documentFingerprint",
+				"(Ljava/lang/String;)Ljava/lang/String;",
+				&[uri],
+			)
+			. unwrap_or_default()
+		);
+		if value.is_empty() {
+			Err("could not read document metadata".to_string())
+		} else {
+			Ok(value)
+		}
+	}
+
+	fn open_document(&self, uri: &str) -> Result<Box<dyn ReadSeek>, String> {
+		let descriptor = bridge_open_document(uri);
+		if descriptor < 0 {
+			return Err(format!("could not open document: {uri}"));
+		}
+		let file = unsafe { File::from_raw_fd(descriptor) };
+		self.materialize(uri, file)
+	}
+
+	fn release_tree(&self, tree_uri: &str) {
+		let _ = bridge_void(
+			"releaseTree",
+			"(Ljava/lang/String;)V",
+			&[tree_uri],
+		);
+	}
+}
+
+struct AndroidSecretStore;
+
+impl legato_engine::secrets::SecretStore for AndroidSecretStore {
+	fn get(&self, key: &str) -> Result<Option<String>, String> {
+		let value = (
+			bridge_string(
+				"secretGet",
+				"(Ljava/lang/String;)Ljava/lang/String;",
+				&[key],
+			)
+			. ok_or_else(|| "credential store unavailable".to_string())?
+		);
+		if let Some(stored) = value.strip_prefix('1') {
+			Ok(Some(stored.to_string()))
+		} else if value == "0" {
+			Ok(None)
+		} else {
+			Err("could not read the credential store".to_string())
+		}
+	}
+
+	fn set(&self, key: &str, value: &str) -> Result<(), String> {
+		let success = (
+			bridge_bool(
+				"secretSet",
+				"(Ljava/lang/String;Ljava/lang/String;)Z",
+				&[key, value],
+			)
+			. unwrap_or(false)
+		);
+		if success {
+			Ok(())
+		} else {
+			Err("could not save to the credential store".to_string())
+		}
+	}
+
+	fn delete(&self, key: &str) -> Result<(), String> {
+		let success = (
+			bridge_bool(
+				"secretDelete",
+				"(Ljava/lang/String;)Z",
+				&[key],
+			)
+			. unwrap_or(false)
+		);
+		if success {
+			Ok(())
+		} else {
+			Err("could not remove the credential".to_string())
+		}
+	}
+}
+
+fn ensure_engine(app: &AndroidApp) -> EngineHandle {
+	if let Some(handle) = ENGINE.get() {
+		return handle.clone();
+	}
+	let base = (
+		app
+		. internal_data_path()
+		. unwrap_or_else(|| PathBuf::from("/data/local/tmp/legato"))
+	);
+	let data_dir = base.join("legato");
+	let cache_dir = base.join(CACHE_PREFIX);
+	let _ = std::fs::create_dir_all(&data_dir);
+	let _ = std::fs::create_dir_all(&cache_dir);
+	let config = EngineConfig {
+		data_dir,
+		cache_dir: cache_dir.clone(),
+		secret_store: Arc::new(AndroidSecretStore),
+		documents: Arc::new(AndroidDocuments {
+			cache_dir: cache_dir.clone(),
+		}),
+	};
+	let handle = legato_engine::spawn(config, |snapshot| {
+		let playing = snapshot.playback.status == PlaybackStatus::Playing;
+		let _ = with_java_env(|env| {
+			let class = bridge_class(env)?;
+			env.call_static_method(
+				&class,
+				"onPlaybackUpdate",
+				"(Z)V",
+				&[JValue::Bool(playing as jboolean)],
+			)?;
+			Ok(())
+		});
+	});
+	let _ = ENGINE.set(handle.clone());
+	handle
+}
+
+fn playback_snapshot_json() -> String {
+	let Some(engine) = ENGINE.get() else {
+		return serde_json::json!({
+			"status": "stopped",
+			"position_ms": 0,
+			"duration_ms": 0,
+			"title": "Nothing playing",
+			"subtitle": "Pick a track to begin",
+			"next_title": "Queue is empty",
+			"next_subtitle": "",
+		})
+		. to_string();
+	};
+	let snapshot = engine.latest();
+	let current = snapshot.queue.current();
+	let next = snapshot.queue.next();
+	let status = match snapshot.playback.status {
+		PlaybackStatus::Stopped => "stopped",
+		PlaybackStatus::Playing => "playing",
+		PlaybackStatus::Paused => "paused",
+	};
+	serde_json::json!({
+		"status": status,
+		"position_ms": snapshot.playback.position_ms,
+		"duration_ms": snapshot.playback.duration_ms,
+		"title": current.map(|entry| entry.track.display_title()).unwrap_or("Nothing playing"),
+		"subtitle": current.map(|entry| entry.track.display_subtitle()).unwrap_or("Pick a track to begin"),
+		"next_title": next.map(|entry| entry.track.display_title()).unwrap_or("Queue is empty"),
+		"next_subtitle": next.map(|entry| entry.track.display_subtitle()).unwrap_or(""),
+		"revision": snapshot.revision,
+	})
+	. to_string()
+}
+
+fn media_command(command: &str, value: i64) {
+	let Some(engine) = ENGINE.get() else {
+		return;
+	};
+	let status = engine.latest().playback.status;
+	match command {
+		"play" => {
+			if status != PlaybackStatus::Playing {
+				engine.send(Command::PlayPause);
+			}
+		}
+		"pause" => {
+			if status == PlaybackStatus::Playing {
+				engine.send(Command::PlayPause);
+			}
+		}
+		"toggle" => engine.send(Command::PlayPause),
+		"next" => engine.send(Command::Next),
+		"previous" => engine.send(Command::Previous),
+		"seek" => engine.send(Command::Seek {
+			position_ms: value.max(0) as u64,
+		}),
+		"stop" => {
+			if status == PlaybackStatus::Playing {
+				engine.send(Command::PlayPause);
+			}
+		}
+		_ => {}
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeInit<'local>(
+	mut env: JNIEnv<'local>,
+	class: JClass<'local>,
+) {
+	if BRIDGE_CLASS_REF.get().is_some() {
+		return;
+	}
+	if let Ok(reference) = env.new_global_ref(class) {
+		let _ = BRIDGE_CLASS_REF.set(reference);
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativePlaybackSnapshot<'local>(
+	mut env: JNIEnv<'local>,
+	_class: JClass<'local>,
+) -> jstring {
+	return_jstring(&mut env, playback_snapshot_json())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeMediaCommand<'local>(
+	mut env: JNIEnv<'local>,
+	_class: JClass<'local>,
+	command: JString<'local>,
+	value: jlong,
+) {
+	if let Some(command) = jstring_value(&mut env, &command) {
+		media_command(&command, value as i64);
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackPressed<'local>(
+	_env: JNIEnv<'local>,
+	_class: JClass<'local>,
+) {
+	BACK_PRESSED.store(true, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeActivityDestroyed<'local>(
+	_env: JNIEnv<'local>,
+	_class: JClass<'local>,
+) {
+	DESTROY_REQUESTED.store(true, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeSafTreePicked<'local>(
+	mut env: JNIEnv<'local>,
+	_class: JClass<'local>,
+	uri: JString<'local>,
+) {
+	let Some(uri) = jstring_value(&mut env, &uri) else {
+		return;
+	};
+	if let Some(engine) = ENGINE.get() {
+		engine.send(Command::AddSafRoot { uri });
+	}
+}
+
+struct Gpu {
+	surface: wgpu::Surface<'static>,
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	config: wgpu::SurfaceConfiguration,
+}
+
+struct AndroidUi {
+	engine: EngineHandle,
+	window: Option<Arc<Window>>,
+	gpu: Option<Gpu>,
+	ui: Option<Ui>,
+	last_revision: u64,
+	last_ime: bool,
+	last_screen: UiScreen,
+}
+
+impl AndroidUi {
+	fn new(engine: EngineHandle) -> Self {
+		Self {
+			engine,
+			window: None,
+			gpu: None,
+			ui: None,
+			last_revision: 0,
+			last_ime: false,
+			last_screen: screen_from_code(LAST_SCREEN.load(Ordering::Acquire)),
+		}
+	}
+
+	fn create_gpu(window: Arc<Window>) -> Result<Gpu, String> {
+		let size = window.inner_size();
+		let width = size.width.max(1);
+		let height = size.height.max(1);
+		let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+			backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+			..Default::default()
+		});
+		let surface = (
+			instance
+			. create_surface(window)
+			. map_err(|error| format!("could not create the rendering surface: {error}"))?
+		);
+		let adapter = (
+			pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+				power_preference: wgpu::PowerPreference::LowPower,
+				compatible_surface: Some(&surface),
+				force_fallback_adapter: false,
+			}))
+			. ok_or_else(|| "no suitable GPU adapter was found".to_string())?
+		);
+		let (device, queue) = (
+			pollster::block_on(adapter.request_device(
+				&wgpu::DeviceDescriptor {
+					label: Some("legato device"),
+					required_features: wgpu::Features::empty(),
+					required_limits: adapter.limits(),
+					memory_hints: wgpu::MemoryHints::default(),
+				},
+				None,
+			))
+			. map_err(|error| format!("could not create the GPU device: {error}"))?
+		);
+		let capabilities = surface.get_capabilities(&adapter);
+		let format = (
+			capabilities
+			. formats
+			. iter()
+			. copied()
+			. find(
+				|format| matches!(
+					format,
+					wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm,
+				),
+			)
+			. or_else(|| capabilities.formats.first().copied())
+			. ok_or_else(|| "the rendering surface has no supported formats".to_string())?
+		);
+		let alpha_mode = (
+			capabilities
+			. alpha_modes
+			. iter()
+			. copied()
+			. find(|mode| *mode == wgpu::CompositeAlphaMode::Opaque)
+			. unwrap_or(capabilities.alpha_modes[0])
+		);
+		let config = wgpu::SurfaceConfiguration {
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+			format,
+			width,
+			height,
+			present_mode: wgpu::PresentMode::Fifo,
+			desired_maximum_frame_latency: 1,
+			alpha_mode,
+			view_formats: vec![],
+		};
+		surface.configure(&device, &config);
+		Ok(Gpu {
+			surface,
+			device,
+			queue,
+			config,
+		})
+	}
+
+	fn resume(&mut self, event_loop: &ActiveEventLoop) {
+		if self.window.is_some() {
+			return;
+		}
+		let attributes = Window::default_attributes().with_title("Legato");
+		let window = match event_loop.create_window(attributes) {
+			Ok(window) => Arc::new(window),
+			Err(error) => {
+				log_error(format!("could not create window: {error}"));
+				return;
+			}
+		};
+		let gpu = match Self::create_gpu(window.clone()) {
+			Ok(gpu) => gpu,
+			Err(error) => {
+				log_error(error);
+				return;
+			}
+		};
+		let scale = window.scale_factor();
+		let snapshot = self.engine.latest();
+		let format = gpu.config.format;
+		let mut ui = Ui::new(
+			self.engine.clone(),
+			snapshot.clone(),
+			&gpu.device,
+			&gpu.queue,
+			format,
+			scale,
+		);
+		ui.set_layout(UiLayout::Mobile);
+		ui.restore_screen(self.last_screen);
+		ui.set_snapshot(snapshot);
+		self.last_revision = self.engine.latest().revision;
+		self.window = Some(window.clone());
+		self.gpu = Some(gpu);
+		self.ui = Some(ui);
+		self.update_insets();
+		window.request_redraw();
+	}
+
+	fn suspended(&mut self) {
+		if let Some(ui) = self.ui.as_ref() {
+			self.last_screen = ui.current_screen();
+			LAST_SCREEN.store(screen_code(self.last_screen), Ordering::Release);
+		}
+		self.ui = None;
+		self.gpu = None;
+		self.window = None;
+	}
+
+	fn update_insets(&mut self) {
+		let Some(window) = self.window.as_ref() else {
+			return;
+		};
+		let Some(ui) = self.ui.as_mut() else {
+			return;
+		};
+		let raw = (
+			bridge_string("safeInsets", "()Ljava/lang/String;", &[])
+			. unwrap_or_else(|| "0,0,0,0".to_string())
+		);
+		let values: Vec<i32> = (
+			raw
+			. split(',')
+			. filter_map(|value| value.trim().parse::<i32>().ok())
+			. collect()
+		);
+		if values.len() != 4 {
+			ui.set_insets(UiInsets::default());
+			return;
+		}
+		let scale = window.scale_factor().max(0.25) as f32;
+		let insets = UiInsets {
+			left: values[0].max(0) as f32 / scale,
+			top: values[1].max(0) as f32 / scale,
+			right: values[2].max(0) as f32 / scale,
+			bottom: values[3].max(0) as f32 / scale,
+		};
+		ui.set_insets(insets);
+	}
+
+	fn resize(&mut self, width: u32, height: u32) {
+		if width == 0 || height == 0 {
+			return;
+		}
+		let Some(gpu) = self.gpu.as_mut() else {
+			return;
+		};
+		if gpu.config.width != width || gpu.config.height != height {
+			gpu.config.width = width;
+			gpu.config.height = height;
+			gpu.surface.configure(&gpu.device, &gpu.config);
+		}
+	}
+
+	fn send_input(&mut self, input: UiInput) {
+		let mut request_redraw = false;
+		if let Some(ui) = self.ui.as_mut() {
+			ui.handle_input(input);
+			request_redraw = true;
+		}
+		self.process_platform_requests();
+		self.sync_ime();
+		if request_redraw {
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+		}
+	}
+
+	fn process_platform_requests(&mut self) {
+		let requests = (
+			self
+			. ui
+			. as_mut()
+			. map(Ui::take_platform_requests)
+			. unwrap_or_default()
+		);
+		for request in requests {
+			match request {
+				PlatformRequest::PickSafFolder => {
+					let _ = with_java_env(|env| {
+						let class = bridge_class(env)?;
+						env.call_static_method(
+							&class,
+							"requestSafFolderPicker",
+							"()V",
+							&[],
+						)?;
+						Ok(())
+					});
+				}
+			}
+		}
+	}
+
+	fn sync_ime(&mut self) {
+		let wants = self.ui.as_ref().is_some_and(Ui::wants_text_input);
+		if wants == self.last_ime {
+			return;
+		}
+		self.last_ime = wants;
+		if let Some(window) = &self.window {
+			window.set_ime_allowed(wants);
+		}
+		let _ = bridge_bool_arg("showKeyboard", wants);
+	}
+
+	fn sync_engine(&mut self) {
+		let snapshot = self.engine.latest();
+		if snapshot.revision == self.last_revision {
+			return;
+		}
+		self.last_revision = snapshot.revision;
+		if let Some(ui) = self.ui.as_mut() {
+			ui.set_snapshot(snapshot);
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+		}
+	}
+
+	fn render(&mut self) {
+		let Some(window) = self.window.clone() else {
+			return;
+		};
+		let Some(gpu) = self.gpu.as_mut() else {
+			return;
+		};
+		let Some(ui) = self.ui.as_mut() else {
+			return;
+		};
+		let frame = match gpu.surface.get_current_texture() {
+			Ok(frame) => frame,
+			Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+				gpu.surface.configure(&gpu.device, &gpu.config);
+				window.request_redraw();
+				return;
+			}
+			Err(wgpu::SurfaceError::Timeout) => {
+				window.request_redraw();
+				return;
+			}
+			Err(wgpu::SurfaceError::OutOfMemory) => {
+				log_error("the GPU ran out of memory while presenting a frame");
+				return;
+			}
+		};
+		let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+		let mut encoder = (
+			gpu
+			. device
+			. create_command_encoder(
+				&wgpu::CommandEncoderDescriptor { label: Some("legato frame") },
+			)
+		);
+		ui.paint(
+			&gpu.device,
+			&gpu.queue,
+			&mut encoder,
+			&view,
+			gpu.config.width,
+			gpu.config.height,
+		);
+		gpu.queue.submit(Some(encoder.finish()));
+		frame.present();
+	}
+
+	fn handle_back(&mut self) -> bool {
+		let handled = self.ui.as_mut().is_some_and(Ui::handle_back);
+		if handled {
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+		} else {
+			let _ = with_java_env(|env| {
+				let class = bridge_class(env)?;
+				env.call_static_method(&class, "finishActivity", "()V", &[])?;
+				Ok(())
+			});
+		}
+		handled
+	}
+
+	fn handle_key(&mut self, event: &KeyEvent) {
+		if event.state != ElementState::Pressed {
+			return;
+		}
+		if matches!(&event.logical_key, Key::Named(NamedKey::BrowserBack)) {
+			self.handle_back();
+			return;
+		}
+		let key = match &event.logical_key {
+			Key::Named(NamedKey::Backspace) => Some(KeyInput::Backspace),
+			Key::Named(NamedKey::Enter) => Some(KeyInput::Enter),
+			Key::Named(NamedKey::Escape) => Some(KeyInput::Escape),
+			Key::Named(NamedKey::Tab) => Some(KeyInput::Tab),
+			Key::Named(NamedKey::Space) => Some(KeyInput::Space),
+			Key::Named(NamedKey::ArrowUp) => Some(KeyInput::Up),
+			Key::Named(NamedKey::ArrowDown) => Some(KeyInput::Down),
+			Key::Named(NamedKey::ArrowLeft) => Some(KeyInput::Left),
+			Key::Named(NamedKey::ArrowRight) => Some(KeyInput::Right),
+			Key::Named(NamedKey::Home) => Some(KeyInput::Home),
+			Key::Named(NamedKey::End) => Some(KeyInput::End),
+			Key::Character(value) if value == " " => Some(KeyInput::Space),
+			Key::Character(value) => Some(KeyInput::Character(value.to_string())),
+			_ => None,
+		};
+		if let Some(key) = key {
+			self.send_input(UiInput::Key {
+				key,
+				ctrl: false,
+				shift: false,
+				repeat: false,
+			});
+		}
+	}
+}
+
+impl ApplicationHandler for AndroidUi {
+	fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+		self.resume(event_loop);
+	}
+
+	fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+		self.suspended();
+	}
+
+	fn window_event(
+		&mut self,
+		_event_loop: &ActiveEventLoop,
+		_window_id: WindowId,
+		event: WindowEvent,
+	) {
+		match event {
+			WindowEvent::Resized(size) => {
+				self.resize(size.width, size.height);
+				self.update_insets();
+				if let Some(window) = &self.window {
+					window.request_redraw();
+				}
+			}
+			WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+				if let Some(ui) = self.ui.as_mut() {
+					ui.set_scale_factor(scale_factor);
+				}
+				if let Some(window) = self.window.clone() {
+					let size = window.inner_size();
+					self.resize(size.width, size.height);
+					self.update_insets();
+					window.request_redraw();
+				}
+			}
+			WindowEvent::RedrawRequested => {
+				self.sync_engine();
+				self.render();
+			}
+			WindowEvent::Touch(touch) => {
+				let scale = (
+					self
+					. window
+					. as_ref()
+					. map(|window| window.scale_factor())
+					. unwrap_or(1.0)
+					. max(0.25)
+				);
+				let logical = touch.location.to_logical::<f32>(scale);
+				let phase = match touch.phase {
+					WinitTouchPhase::Started => TouchPhase::Started,
+					WinitTouchPhase::Moved => TouchPhase::Moved,
+					WinitTouchPhase::Ended => TouchPhase::Ended,
+					WinitTouchPhase::Cancelled => TouchPhase::Cancelled,
+				};
+				self.send_input(UiInput::Touch {
+					phase,
+					x: logical.x,
+					y: logical.y,
+				});
+			}
+			WindowEvent::KeyboardInput { event, .. } => {
+				self.handle_key(&event);
+			}
+			WindowEvent::Ime(Ime::Commit(text)) => {
+				self.send_input(UiInput::Text(text));
+			}
+			WindowEvent::Focused(false) => {
+				self.send_input(UiInput::FocusLost);
+			}
+			_ => {}
+		}
+	}
+
+	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+		if DESTROY_REQUESTED.swap(false, Ordering::AcqRel) {
+			event_loop.exit();
+			return;
+		}
+		if BACK_PRESSED.swap(false, Ordering::AcqRel) {
+			self.handle_back();
+		}
+		self.sync_engine();
+		self.process_platform_requests();
+		self.sync_ime();
+		self.update_insets();
+		let continuous = (
+			self
+			. ui
+			. as_ref()
+			. is_some_and(Ui::needs_continuous_redraw)
+		);
+		if continuous {
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+			event_loop.set_control_flow(
+				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)),
+			);
+		} else {
+			event_loop.set_control_flow(
+				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(60)),
+			);
+		}
+	}
+}
+
+#[unsafe(no_mangle)]
+pub fn android_main(app: AndroidApp) {
+	let Ok(vm) = (unsafe {
+		JavaVM::from_raw(app.vm_as_ptr() as *mut jni::sys::JavaVM)
+	}) else {
+		return;
+	};
+	let _ = VM.set(vm);
+	DESTROY_REQUESTED.store(false, Ordering::Release);
+	BACK_PRESSED.store(false, Ordering::Release);
+	let engine = ensure_engine(&app);
+	let event_loop = match (
+		EventLoop::builder()
+		. with_android_app(app)
+		. build()
+	) {
+		Ok(event_loop) => event_loop,
+		Err(error) => {
+			log_error(format!("could not create the Android event loop: {error}"));
+			return;
+		}
+	};
+	event_loop.set_control_flow(ControlFlow::Wait);
+	let mut state = AndroidUi::new(engine);
+	let _ = event_loop.run_app(&mut state);
+}

@@ -39,6 +39,14 @@ pub struct LocalRoot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SafRoot {
+	pub id: String,
+	pub name: String,
+	pub tree_uri: String,
+	pub document_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteConfig {
 	pub id: String,
 	pub name: String,
@@ -65,6 +73,8 @@ pub struct Settings {
 	pub cache_dir: Option<PathBuf>,
 	#[serde(default = "default_loudness_normalization")]
 	pub loudness_normalization: bool,
+	#[serde(default)]
+	pub saf_roots: Vec<SafRoot>,
 }
 
 fn default_loudness_normalization() -> bool {
@@ -80,6 +90,7 @@ impl Default for Settings {
 			cache_limit_mb: 1024,
 			cache_dir: None,
 			loudness_normalization: true,
+			saf_roots: Vec::new(),
 		}
 	}
 }
@@ -88,6 +99,12 @@ impl Default for Settings {
 pub enum TrackLocator {
 	Local { path: PathBuf },
 	WebDav { server_id: String, url: String },
+	Saf {
+		root_id: String,
+		document_id: String,
+		uri: String,
+		folder: Vec<SafSegment>,
+	},
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +152,29 @@ impl Track {
 		}
 	}
 
+	pub fn saf(
+		root_id: &str,
+		document_id: &str,
+		uri: &str,
+		name: &str,
+		folder: Vec<SafSegment>,
+	) -> Self {
+		Self {
+			id: format!("saf:{uri}"),
+			name: name.to_string(),
+			title: None,
+			artist: None,
+			album: None,
+			duration_ms: None,
+			locator: TrackLocator::Saf {
+				root_id: root_id.to_string(),
+				document_id: document_id.to_string(),
+				uri: uri.to_string(),
+				folder,
+			},
+		}
+	}
+
 	pub fn is_remote(&self) -> bool {
 		matches!(self.locator, TrackLocator::WebDav { .. })
 	}
@@ -145,6 +185,16 @@ impl Track {
 			TrackLocator::Local { path } => local_track_explorer_location(path, settings),
 			TrackLocator::WebDav { server_id, url } => {
 				webdav_track_explorer_location(server_id, url, settings)
+			}
+			TrackLocator::Saf { root_id, folder, .. } => {
+				if settings.saf_roots.iter().any(|root| &root.id == root_id) {
+					Ok(ExplorerLocation::Saf {
+						root_id: root_id.clone(),
+						segments: folder.clone(),
+					})
+				} else {
+					Err("This track's folder is no longer in Local.".to_string())
+				}
 			}
 		}
 	}
@@ -162,7 +212,7 @@ impl Track {
 		match self.artist.as_deref() {
 			Some(value) if !value.trim().is_empty() => value,
 			_ => match self.locator {
-				TrackLocator::Local { .. } => "Local file",
+				TrackLocator::Local { .. } | TrackLocator::Saf { .. } => "Local file",
 				TrackLocator::WebDav { .. } => "WebDAV",
 			},
 		}
@@ -364,6 +414,12 @@ pub struct Crumb {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SafSegment {
+	pub name: String,
+	pub document_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ExplorerLocation {
 	Local {
 		root_id: String,
@@ -374,12 +430,17 @@ pub enum ExplorerLocation {
 		url: String,
 		crumbs: Vec<Crumb>,
 	},
+	Saf {
+		root_id: String,
+		segments: Vec<SafSegment>,
+	},
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceKey {
 	Local(String),
 	WebDav(String),
+	Saf(String),
 }
 
 impl ExplorerLocation {
@@ -387,20 +448,28 @@ impl ExplorerLocation {
 		match self {
 			Self::Local { root_id, .. } => SourceKey::Local(root_id.clone()),
 			Self::WebDav { server_id, .. } => SourceKey::WebDav(server_id.clone()),
+			Self::Saf { root_id, .. } => SourceKey::Saf(root_id.clone()),
 		}
 	}
 
 	pub fn local_root_id(&self) -> Option<&str> {
 		match self {
 			Self::Local { root_id, .. } => Some(root_id),
-			Self::WebDav { .. } => None,
+			Self::WebDav { .. } | Self::Saf { .. } => None,
 		}
 	}
 
 	pub fn webdav_server_id(&self) -> Option<&str> {
 		match self {
-			Self::Local { .. } => None,
+			Self::Local { .. } | Self::Saf { .. } => None,
 			Self::WebDav { server_id, .. } => Some(server_id),
+		}
+	}
+
+	pub fn saf_root_id(&self) -> Option<&str> {
+		match self {
+			Self::Saf { root_id, .. } => Some(root_id),
+			Self::Local { .. } | Self::WebDav { .. } => None,
 		}
 	}
 }
@@ -548,6 +617,8 @@ pub enum Command {
 	CycleRepeat,
 	AddLocalRoot { path: String },
 	RemoveLocalRoot { id: String },
+	AddSafRoot { uri: String },
+	RemoveSafRoot { id: String },
 	SaveRemote {
 		id: Option<String>,
 		name: String,

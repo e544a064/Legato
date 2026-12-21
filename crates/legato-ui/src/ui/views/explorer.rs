@@ -287,8 +287,9 @@ impl Ui {
 						18.0,
 						icon_color,
 					);
+					let action_span = if self.layout.mobile { 166.0 } else { 142.0 };
 					self.painter.text_in(
-						Rect::new(row.x + 46.0, row.y, row.w - 46.0 - 142.0, row.h),
+						Rect::new(row.x + 46.0, row.y, row.w - 46.0 - action_span, row.h),
 						&entry.name,
 						style(
 							14.5,
@@ -333,7 +334,11 @@ impl Ui {
 								"More actions",
 							),
 						];
-						let mut button_x = row.right() - 6.0 - 30.0 * actions.len() as f32;
+						let button_size = if self.layout.mobile { 38.0 } else { 30.0 };
+						let icon_size = if self.layout.mobile { 18.0 } else { 15.0 };
+						let mut button_x = (
+							row.right() - 6.0 - button_size * actions.len() as f32
+						);
 						for (icon, action, color, tooltip) in actions {
 							let action_kind = match &action {
 								Action::TrackPlayNow(_) => Some(TrackMenuAction::PlayNow),
@@ -348,21 +353,21 @@ impl Ui {
 							);
 							let rect = Rect::new(
 								button_x,
-								row.y + (row.h - 30.0) * 0.5,
-								30.0,
-								30.0,
+								row.y + (row.h - button_size) * 0.5,
+								button_size,
+								button_size,
 							);
 							self.quick_icon_button(
 								rect,
 								icon,
-								15.0,
+								icon_size,
 								color,
 								action,
 								confirmed,
 								tooltip,
 								true,
 							);
-							button_x += 30.0;
+							button_x += button_size;
 						}
 					}
 				}
@@ -417,10 +422,11 @@ impl Ui {
 			Align::Center,
 		);
 		y += 34.0;
+		let description_width = 440.0_f32.min(area.w - 48.0).max(180.0);
 		self.draw_wrapped(
-			center_x - 220.0,
+			center_x - description_width * 0.5,
 			y,
-			440.0,
+			description_width,
 			"No supported audio files or subfolders here. Legato plays FLAC, MP3, OGG and WAV.",
 			style(13.5, w400(), theme::TEXT_SECONDARY),
 			Align::Center,
@@ -449,16 +455,17 @@ impl Ui {
 			Align::Center,
 		);
 		y += 36.0;
+		let message_width = 440.0_f32.min(area.w - 48.0).max(180.0);
 		let message_height = (
 			self
-			. wrap_lines(error, style(13.5, w400(), theme::TEXT_SECONDARY), 440.0)
+			. wrap_lines(error, style(13.5, w400(), theme::TEXT_SECONDARY), message_width)
 			. len() as f32
 			* 20.25
 		);
 		self.draw_wrapped(
-			center_x - 220.0,
+			center_x - message_width * 0.5,
 			y,
-			440.0,
+			message_width,
 			error,
 			style(13.5, w400(), theme::TEXT_SECONDARY),
 			Align::Center,

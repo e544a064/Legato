@@ -7,6 +7,7 @@ use legato_engine::model::{
 	AppSnapshot,
 	Command,
 	ExplorerEntry,
+	ExplorerEntryKind,
 	ExplorerLocation,
 	PlaybackStatus,
 	SourceKey,
@@ -24,6 +25,41 @@ pub enum UiMouseButton {
 	Middle,
 	Back,
 	Forward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+	Started,
+	Moved,
+	Ended,
+	Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiLayout {
+	Desktop,
+	Mobile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiScreen {
+	Queue,
+	Sources,
+	Explorer,
+	Settings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiInsets {
+	pub top: f32,
+	pub right: f32,
+	pub bottom: f32,
+	pub left: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformRequest {
+	PickSafFolder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +85,7 @@ pub enum UiInput {
 	PointerDown { x: f32, y: f32, button: UiMouseButton },
 	PointerUp { x: f32, y: f32, button: UiMouseButton },
 	PointerLeft,
+	Touch { phase: TouchPhase, x: f32, y: f32 },
 	Wheel { x: f32, y: f32, delta_y: f32 },
 	Key { key: KeyInput, ctrl: bool, shift: bool, repeat: bool },
 	Text(String),
@@ -67,6 +104,7 @@ pub enum CursorKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainView {
 	Queue,
+	Sources,
 	Explorer,
 	Settings,
 }
@@ -154,9 +192,13 @@ pub(crate) enum ActiveInteraction {
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
 	ShowQueue,
+	ShowSources,
 	OpenLocalRoot { root_id: String },
+	OpenSafRoot { root_id: String },
 	OpenRemote { server_id: String },
 	ShowSettings { tab: SettingsTab },
+	PickSafFolder,
+	RemoveSafRoot(String),
 	SidebarAddLocal,
 	SidebarAddRemote,
 	SettingsTab(SettingsTab),
@@ -222,6 +264,7 @@ pub(crate) struct Hotspot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrollTarget {
 	Sidebar,
+	Sources,
 	Explorer,
 	Queue,
 	Settings,
@@ -248,6 +291,37 @@ pub(crate) struct Layout {
 	pub sidebar: Rect,
 	pub main: Rect,
 	pub bottom: Rect,
+	pub player: Rect,
+	pub nav: Rect,
+	pub mobile: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TouchPending {
+	started: Instant,
+	start: (f32, f32),
+	hotspot: Option<Hotspot>,
+	moved: bool,
+	long_press_fired: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TouchScroll {
+	target: ScrollTarget,
+	max_scroll: f32,
+	start_y: f32,
+	start_position: f32,
+	last_position: f32,
+	last_time: Instant,
+	velocity: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ScrollInertia {
+	target: ScrollTarget,
+	max_scroll: f32,
+	velocity: f32,
+	last_time: Instant,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +372,13 @@ impl ExplorerScrollMemory {
 				. iter()
 				. any(|remote| &remote.id == id)
 			}
+			SourceKey::Saf(id) => {
+				snapshot
+				. settings
+				. saf_roots
+				. iter()
+				. any(|root| &root.id == id)
+			}
 		});
 	}
 }
@@ -325,8 +406,15 @@ pub struct Ui {
 	pub(crate) next_hotspot_id: u64,
 	pub(crate) active: Option<ActiveInteraction>,
 	pub(crate) last_click: Option<(Instant, (f32, f32), ClickTarget)>,
+	pub(crate) layout_mode: UiLayout,
+	pub(crate) insets: UiInsets,
+	pub(crate) platform_requests: Vec<PlatformRequest>,
+	touch_pending: Option<TouchPending>,
+	touch_scroll: Option<TouchScroll>,
+	touch_inertia: Option<ScrollInertia>,
 
 	pub(crate) sidebar_scroll: f32,
+	pub(crate) sources_scroll: f32,
 	pub(crate) explorer_scroll: f32,
 	pub(crate) explorer_scroll_memory: ExplorerScrollMemory,
 	pub(crate) queue_scroll: f32,
@@ -364,6 +452,9 @@ const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
 const TOOLTIP_SETTLE_GRACE: Duration = Duration::from_millis(80);
+const TOUCH_LONG_PRESS: Duration = Duration::from_millis(550);
+const TOUCH_MOVE_THRESHOLD: f32 = 8.0;
+const TOUCH_INERTIA_MIN_VELOCITY: f32 = 45.0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingExplorerReveal {
@@ -512,7 +603,14 @@ impl Ui {
 			next_hotspot_id: 1,
 			active: None,
 			last_click: None,
+			layout_mode: UiLayout::Desktop,
+			insets: UiInsets::default(),
+			platform_requests: Vec::new(),
+			touch_pending: None,
+			touch_scroll: None,
+			touch_inertia: None,
 			sidebar_scroll: 0.0,
+			sources_scroll: 0.0,
 			explorer_scroll: 0.0,
 			explorer_scroll_memory: ExplorerScrollMemory::default(),
 			queue_scroll: 0.0,
@@ -536,6 +634,18 @@ impl Ui {
 			snapshot_received_at: Instant::now(),
 			queue_feedback: QueueFeedback::default(),
 		}
+	}
+
+	pub fn set_layout(&mut self, layout_mode: UiLayout) {
+		self.layout_mode = layout_mode;
+	}
+
+	pub fn set_insets(&mut self, insets: UiInsets) {
+		self.insets = insets;
+	}
+
+	pub fn take_platform_requests(&mut self) -> Vec<PlatformRequest> {
+		std::mem::take(&mut self.platform_requests)
 	}
 
 	pub fn scale_factor(&self) -> f64 {
@@ -651,6 +761,8 @@ impl Ui {
 		self.snapshot.playback.status == PlaybackStatus::Playing
 		|| self.focused.is_some()
 		|| self.active.is_some()
+		|| self.touch_pending.is_some()
+		|| self.touch_inertia.is_some()
 		|| self.queue_feedback.is_active(Instant::now())
 		|| self.tooltip_waiting(Instant::now())
 	}
@@ -713,6 +825,9 @@ impl Ui {
 				self.pointer_inside = false;
 				self.set_hovered_id(None);
 			}
+			UiInput::Touch { phase, x, y } => {
+				self.handle_touch(phase, x, y);
+			}
 			UiInput::Wheel { x, y, delta_y } => {
 				self.pointer = (x, y);
 				if self.context_menu.is_some() || self.clear_queue_confirm {
@@ -736,6 +851,328 @@ impl Ui {
 			UiInput::FocusLost => {
 				self.focused = None;
 			}
+		}
+	}
+
+	pub fn wants_text_input(&self) -> bool {
+		self.focused.is_some()
+	}
+
+	pub fn current_screen(&self) -> UiScreen {
+		match self.view {
+			MainView::Queue => UiScreen::Queue,
+			MainView::Sources => UiScreen::Sources,
+			MainView::Explorer => UiScreen::Explorer,
+			MainView::Settings => UiScreen::Settings,
+		}
+	}
+
+	pub fn restore_screen(&mut self, screen: UiScreen) {
+		self.view = match screen {
+			UiScreen::Queue => MainView::Queue,
+			UiScreen::Sources => MainView::Sources,
+			UiScreen::Explorer => MainView::Explorer,
+			UiScreen::Settings => MainView::Settings,
+		};
+	}
+
+	pub fn handle_back(&mut self) -> bool {
+		if self.clear_queue_confirm {
+			self.clear_queue_confirm = false;
+			return true;
+		}
+		if self.context_menu.is_some() {
+			self.context_menu = None;
+			return true;
+		}
+		if self.remote_form.is_some() && self.view == MainView::Settings {
+			self.remote_form = None;
+			self.remote_form_error = None;
+			self.focused = None;
+			return true;
+		}
+		if self.focused.is_some() {
+			self.focused = None;
+			return true;
+		}
+		match self.view {
+			MainView::Queue => false,
+			MainView::Sources => {
+				self.show_queue();
+				true
+			}
+			MainView::Settings => {
+				self.show_queue();
+				true
+			}
+			MainView::Explorer => {
+				let at_source_root = match self.snapshot.explorer.location.as_ref() {
+					Some(ExplorerLocation::Local { relative, .. }) => relative.is_empty(),
+					Some(ExplorerLocation::WebDav { crumbs, .. }) => crumbs.len() <= 1,
+					Some(ExplorerLocation::Saf { segments, .. }) => segments.is_empty(),
+					None => true,
+				};
+				if (
+					!at_source_root
+					&& self.snapshot.explorer.can_go_back
+					&& !self.snapshot.explorer.loading
+				) {
+					self.pending_explorer_reveal = None;
+					self.engine.send(Command::GoBack);
+				} else {
+					self.show_sources();
+				}
+				true
+			}
+		}
+	}
+
+	fn handle_touch(&mut self, phase: TouchPhase, x: f32, y: f32) {
+		match phase {
+			TouchPhase::Started => self.touch_started(x, y),
+			TouchPhase::Moved => self.touch_moved(x, y),
+			TouchPhase::Ended => self.touch_ended(x, y),
+			TouchPhase::Cancelled => self.touch_cancelled(),
+		}
+	}
+
+	fn touch_started(&mut self, x: f32, y: f32) {
+		self.pointer = (x, y);
+		self.pointer_inside = false;
+		self.set_hovered_id(None);
+		self.touch_inertia = None;
+		self.touch_scroll = None;
+		let hotspot = self.topmost_hotspot(x, y).cloned();
+		if let Some(hotspot) = &hotspot {
+			if matches!(
+				hotspot.action,
+				Action::SeekBar | Action::VolumeBar | Action::QueueDragStart(_)
+			) {
+				self.touch_pending = None;
+				self.pointer_down(x, y, UiMouseButton::Left);
+				return;
+			}
+		}
+		self.touch_pending = Some(TouchPending {
+			started: Instant::now(),
+			start: (x, y),
+			hotspot,
+			moved: false,
+			long_press_fired: false,
+		});
+	}
+
+	fn touch_moved(&mut self, x: f32, y: f32) {
+		self.pointer = (x, y);
+		self.pointer_inside = false;
+		self.set_hovered_id(None);
+		if self.active.is_some() {
+			self.update_pointer_interactions(x, y);
+			return;
+		}
+		if self.touch_scroll.is_some() {
+			self.update_touch_scroll(y);
+			return;
+		}
+		let Some(pending) = self.touch_pending.as_ref() else {
+			return;
+		};
+		if pending.moved {
+			return;
+		}
+		let distance = (
+			(x - pending.start.0).powi(2) + (y - pending.start.1).powi(2)
+		).sqrt();
+		if distance <= TOUCH_MOVE_THRESHOLD {
+			return;
+		}
+		let start = pending.start;
+		if let Some(pending) = self.touch_pending.as_mut() {
+			pending.moved = true;
+			pending.long_press_fired = false;
+		}
+		let Some(area) = self.scroll_area_at(start.0, start.1) else {
+			return;
+		};
+		let start_position = self.scroll_position(area.target);
+		let now = Instant::now();
+		self.touch_scroll = Some(TouchScroll {
+			target: area.target,
+			max_scroll: area.max_scroll,
+			start_y: start.1,
+			start_position,
+			last_position: start_position,
+			last_time: now,
+			velocity: 0.0,
+		});
+		self.update_touch_scroll(y);
+	}
+
+	fn update_touch_scroll(&mut self, y: f32) {
+		let now = Instant::now();
+		let Some(scroll) = self.touch_scroll.as_mut() else {
+			return;
+		};
+		let next = (
+			scroll.start_position + (scroll.start_y - y)
+		).clamp(0.0, scroll.max_scroll);
+		let dt = now.duration_since(scroll.last_time).as_secs_f32();
+		if dt > 0.001 {
+			let velocity = (next - scroll.last_position) / dt;
+			scroll.velocity = scroll.velocity * 0.4 + velocity * 0.6;
+		}
+		scroll.last_time = now;
+		scroll.last_position = next;
+		let target = scroll.target;
+		let max_scroll = scroll.max_scroll;
+		self.set_scroll_position(target, next, max_scroll);
+	}
+
+	fn touch_ended(&mut self, x: f32, y: f32) {
+		self.pointer = (x, y);
+		self.pointer_inside = false;
+		self.set_hovered_id(None);
+		if self.active.is_some() {
+			self.update_pointer_up(x, y, UiMouseButton::Left);
+			return;
+		}
+		if let Some(scroll) = self.touch_scroll.take() {
+			if scroll.velocity.abs() > TOUCH_INERTIA_MIN_VELOCITY {
+				self.touch_inertia = Some(ScrollInertia {
+					target: scroll.target,
+					max_scroll: scroll.max_scroll,
+					velocity: scroll.velocity,
+					last_time: Instant::now(),
+				});
+			}
+			self.touch_pending = None;
+			return;
+		}
+		let Some(pending) = self.touch_pending.take() else {
+			return;
+		};
+		if pending.long_press_fired || pending.moved {
+			return;
+		}
+		if let Some(hotspot) = pending.hotspot {
+			self.pointer = pending.start;
+			self.dispatch_touch_tap(hotspot.action);
+		} else {
+			self.focused = None;
+			if self.context_menu.is_some() {
+				self.context_menu = None;
+			}
+		}
+	}
+
+	fn touch_cancelled(&mut self) {
+		self.touch_pending = None;
+		self.touch_scroll = None;
+		self.touch_inertia = None;
+		self.active = None;
+		self.pointer_inside = false;
+		self.set_hovered_id(None);
+	}
+
+	fn dispatch_touch_tap(&mut self, action: Action) {
+		match action {
+			Action::SelectExplorer(index) => {
+				self.explorer_selected = Some(index);
+				self.context_menu = None;
+				let is_folder = (
+					self
+					. snapshot
+					. explorer
+					. entries
+					. get(index)
+					. is_some_and(|entry| entry.kind == ExplorerEntryKind::Folder)
+				);
+				if is_folder {
+					self.activate_explorer(index);
+				}
+			}
+			Action::SelectQueue(queue_id) => {
+				self.queue_selected = Some(queue_id);
+				self.engine.send(Command::PlayQueueItem { queue_id });
+			}
+			action => self.perform_action(action),
+		}
+	}
+
+	fn advance_touch(&mut self, now: Instant) {
+		let long_press = self.touch_pending.as_ref().and_then(|pending| {
+			if (
+				!pending.moved
+				&& !pending.long_press_fired
+				&& now.duration_since(pending.started) >= TOUCH_LONG_PRESS
+			) {
+				Some(pending.start)
+			} else {
+				None
+			}
+		});
+		if let Some((x, y)) = long_press {
+			if let Some(pending) = self.touch_pending.as_mut() {
+				pending.long_press_fired = true;
+			}
+			self.open_context_menu(x, y);
+		}
+		let Some(mut inertia) = self.touch_inertia.take() else {
+			return;
+		};
+		let dt = now.duration_since(inertia.last_time).as_secs_f32().max(0.001);
+		inertia.last_time = now;
+		let current = self.scroll_position(inertia.target);
+		let next = (current + inertia.velocity * dt).clamp(0.0, inertia.max_scroll);
+		let at_boundary = (
+			(next <= 0.0 && inertia.velocity < 0.0)
+			|| (next >= inertia.max_scroll && inertia.velocity > 0.0)
+		);
+		inertia.velocity *= (-6.0 * dt).exp();
+		let stop = (
+			at_boundary
+			|| inertia.velocity.abs() < 20.0
+			|| (next - current).abs() < 0.01
+		);
+		if at_boundary {
+			inertia.velocity = 0.0;
+		}
+		self.set_scroll_position(inertia.target, next, inertia.max_scroll);
+		if !stop {
+			self.touch_inertia = Some(inertia);
+		}
+	}
+
+	fn scroll_area_at(&self, x: f32, y: f32) -> Option<ScrollArea> {
+		self
+		. scroll_areas
+		. iter()
+		. rev()
+		. find(|area| area.rect.contains(x, y))
+		. cloned()
+	}
+
+	fn scroll_position(&self, target: ScrollTarget) -> f32 {
+		match target {
+			ScrollTarget::Sidebar => self.sidebar_scroll,
+			ScrollTarget::Sources => self.sources_scroll,
+			ScrollTarget::Explorer => self.explorer_scroll,
+			ScrollTarget::Queue => self.queue_scroll,
+			ScrollTarget::Settings => self.settings_scroll,
+		}
+	}
+
+	fn set_scroll_position(&mut self, target: ScrollTarget, value: f32, max_scroll: f32) {
+		let value = value.clamp(0.0, max_scroll.max(0.0));
+		match target {
+			ScrollTarget::Sidebar => self.sidebar_scroll = value,
+			ScrollTarget::Sources => self.sources_scroll = value,
+			ScrollTarget::Explorer => {
+				self.explorer_scroll = value;
+				self.remember_explorer_scroll();
+			}
+			ScrollTarget::Queue => self.queue_scroll = value,
+			ScrollTarget::Settings => self.settings_scroll = value,
 		}
 	}
 
@@ -969,32 +1406,12 @@ impl Ui {
 	}
 
 	fn handle_wheel(&mut self, x: f32, y: f32, delta_y: f32) {
-		let Some(area) = (
-			self
-			. scroll_areas
-			. iter()
-			. rev()
-			. find(|area| area.rect.contains(x, y))
-			. cloned()
-		) else {
+		let Some(area) = self.scroll_area_at(x, y) else {
 			return;
 		};
 		let delta = -delta_y * 54.0;
-		match area.target {
-			ScrollTarget::Sidebar => {
-				self.sidebar_scroll = (self.sidebar_scroll + delta).clamp(0.0, area.max_scroll);
-			}
-			ScrollTarget::Explorer => {
-				self.explorer_scroll = (self.explorer_scroll + delta).clamp(0.0, area.max_scroll);
-				self.remember_explorer_scroll();
-			}
-			ScrollTarget::Queue => {
-				self.queue_scroll = (self.queue_scroll + delta).clamp(0.0, area.max_scroll);
-			}
-			ScrollTarget::Settings => {
-				self.settings_scroll = (self.settings_scroll + delta).clamp(0.0, area.max_scroll);
-			}
-		}
+		let current = self.scroll_position(area.target);
+		self.set_scroll_position(area.target, current + delta, area.max_scroll);
 	}
 
 	fn focused_value_mut(&mut self, field: Field) -> Option<&mut String> {
@@ -1139,7 +1556,7 @@ impl Ui {
 							self.engine.send(Command::PlayQueueItem { queue_id });
 						}
 					}
-					MainView::Settings => {}
+					MainView::Sources | MainView::Settings => {}
 				}
 			}
 			KeyInput::Down | KeyInput::Up => {
@@ -1259,6 +1676,16 @@ impl Ui {
 		self.focused = None;
 	}
 
+	fn show_sources(&mut self) {
+		if self.view == MainView::Explorer {
+			self.remember_explorer_scroll();
+		}
+		self.view = MainView::Sources;
+		self.pending_explorer_reveal = None;
+		self.context_menu = None;
+		self.focused = None;
+	}
+
 	fn show_explorer(&mut self) {
 		self.view = MainView::Explorer;
 		self.explorer_scroll = self.snapshot.explorer.location.as_ref().map_or(0.0, |location| {
@@ -1359,6 +1786,22 @@ impl Ui {
 	fn perform_action(&mut self, action: Action) {
 		match action {
 			Action::ShowQueue => self.show_queue(),
+			Action::ShowSources => self.show_sources(),
+			Action::OpenSafRoot { root_id } => {
+				self.show_explorer();
+				self.explorer_selected = None;
+				self.pending_explorer_reveal = None;
+				self.engine.send(Command::OpenSource(ExplorerLocation::Saf {
+					root_id,
+					segments: Vec::new(),
+				}));
+			}
+			Action::PickSafFolder => {
+				self.platform_requests.push(PlatformRequest::PickSafFolder);
+			}
+			Action::RemoveSafRoot(id) => {
+				self.engine.send(Command::RemoveSafRoot { id });
+			}
 			Action::OpenLocalRoot { root_id } => {
 				self.show_explorer();
 				self.explorer_selected = None;
@@ -1666,8 +2109,10 @@ impl Ui {
 			}
 			Action::WelcomeAddFolder => {
 				self.open_settings(SettingsTab::Folders);
-				self.focused = Some(Field::AddFolder);
-				self.last_caret_toggle = Instant::now();
+				if self.layout_mode == UiLayout::Desktop {
+					self.focused = Some(Field::AddFolder);
+					self.last_caret_toggle = Instant::now();
+				}
 			}
 			Action::WelcomeConnections => {
 				self.open_settings(SettingsTab::Connections);

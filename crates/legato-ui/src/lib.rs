@@ -6,6 +6,17 @@ mod theme;
 mod ui;
 
 pub use theme::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
-pub use ui::{CursorKind, KeyInput, Ui, UiInput, UiMouseButton};
+pub use ui::{
+	CursorKind,
+	KeyInput,
+	PlatformRequest,
+	TouchPhase,
+	Ui,
+	UiInput,
+	UiInsets,
+	UiLayout,
+	UiMouseButton,
+	UiScreen,
+};
 
 pub const WINDOW_TITLE: &str = "Legato";

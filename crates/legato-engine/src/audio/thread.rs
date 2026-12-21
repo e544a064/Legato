@@ -19,6 +19,8 @@ use cpal::{
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
+use crate::documents::DocumentProvider;
+
 use super::decoder::{MediaInput, TrackDecoder};
 use super::resampler::CubicResampler;
 use super::{
@@ -44,6 +46,7 @@ const BOUNDARY_SILENCE_MAX_HOLD_MS: u32 = 10_000;
 pub(crate) fn spawn_audio_thread(
 	sink: AudioSignalSink,
 	initial_device: Option<String>,
+	documents: Arc<dyn DocumentProvider>,
 ) -> AudioHandle {
 	let shared = Arc::new(SharedControl::new());
 	let (command_tx, command_rx) = channel();
@@ -52,7 +55,7 @@ pub(crate) fn spawn_audio_thread(
 		thread::Builder::new()
 		. name("legato-audio".to_string())
 		. spawn(move || {
-			let runtime = AudioRuntime::new(sink, thread_shared);
+			let runtime = AudioRuntime::new(sink, thread_shared, documents);
 			runtime.run(command_rx, initial_device);
 		})
 	);
@@ -178,9 +181,18 @@ struct TrackStream {
 }
 
 impl TrackStream {
-	fn open(item: &PlanItem, output_rate: u32, start_ms: u64) -> Result<Self, String> {
+	fn open(
+		item: &PlanItem,
+		output_rate: u32,
+		start_ms: u64,
+		documents: &Arc<dyn DocumentProvider>,
+	) -> Result<Self, String> {
 		let input = match &item.source {
 			StreamSource::Local { path } => MediaInput::File { path: path.clone() },
+			StreamSource::Saf { uri } => MediaInput::Document {
+				uri: uri.clone(),
+				provider: documents.clone(),
+			},
 			StreamSource::WebDav { url, username, password } => MediaInput::Http {
 				url: url.clone(),
 				username: Some(username.clone()),
@@ -472,6 +484,7 @@ struct AudioRuntime {
 	output_rate: u32,
 	devices: Vec<String>,
 	active_device: Option<String>,
+	documents: Arc<dyn DocumentProvider>,
 
 	session: u64,
 	active: Option<ActiveTrack>,
@@ -496,7 +509,11 @@ struct AudioRuntime {
 }
 
 impl AudioRuntime {
-	fn new(sink: AudioSignalSink, shared: Arc<SharedControl>) -> Self {
+	fn new(
+		sink: AudioSignalSink,
+		shared: Arc<SharedControl>,
+		documents: Arc<dyn DocumentProvider>,
+	) -> Self {
 		Self {
 			sink,
 			shared,
@@ -506,6 +523,7 @@ impl AudioRuntime {
 			output_rate: 48_000,
 			devices: Vec::new(),
 			active_device: None,
+			documents,
 			session: 0,
 			active: None,
 			prepared_next: None,
@@ -614,13 +632,14 @@ impl AudioRuntime {
 	fn create_prepare_job(&mut self, plan: PlanItem, start_ms: u64) -> PrepJob {
 		let output_rate = self.output_rate;
 		let worker_plan = plan.clone();
+		let documents = self.documents.clone();
 		let (result_tx, result_rx) = channel();
 		let spawn_result = (
 			thread::Builder::new()
 			. name("legato-prepare".to_string())
 			. spawn(move || {
 				let result = (
-					TrackStream::open(&worker_plan, output_rate, start_ms)
+					TrackStream::open(&worker_plan, output_rate, start_ms, &documents)
 					. and_then(|mut stream| {
 						stream.fill_pending(DECODE_TARGET_FRAMES)?;
 						Ok(stream)
@@ -1424,7 +1443,11 @@ mod tests {
 		let sink: AudioSignalSink = Arc::new(move |signal| {
 			let _ = signal_tx.send(signal);
 		});
-		let mut runtime = AudioRuntime::new(sink, Arc::new(SharedControl::new()));
+		let mut runtime = AudioRuntime::new(
+			sink,
+			Arc::new(SharedControl::new()),
+			Arc::new(crate::documents::UnsupportedDocumentProvider),
+		);
 		let ring = HeapRb::<f32>::new(capacity);
 		let (producer, consumer) = ring.split();
 		runtime.producer = Some(producer);
@@ -1823,7 +1846,7 @@ mod tests {
 		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; 480], &vec![-0.25_f32; 480]);
 		let (mut runtime, _signals, _consumer) = setup_test_runtime(10_000, 48_000);
 		let mut active_plan = plan_item(1, &path_a);
-		let active_stream = TrackStream::open(&active_plan, 48_000, 0).unwrap();
+		let active_stream = TrackStream::open(&active_plan, 48_000, 0, &runtime.documents).unwrap();
 		active_plan.source = StreamSource::WebDav {
 			url: "http://cached/a.wav".to_string(),
 			username: String::new(),
@@ -1831,7 +1854,7 @@ mod tests {
 		};
 		runtime.active = Some(ActiveTrack::new(active_plan, active_stream, 1));
 		let mut next_plan = plan_item(2, &path_b);
-		let next_stream = TrackStream::open(&next_plan, 48_000, 0).unwrap();
+		let next_stream = TrackStream::open(&next_plan, 48_000, 0, &runtime.documents).unwrap();
 		next_plan.source = StreamSource::WebDav {
 			url: "http://cached/b.wav".to_string(),
 			username: String::new(),
@@ -2218,7 +2241,7 @@ mod tests {
 			username: String::new(),
 			password: String::new(),
 		};
-		let stream = TrackStream::open(&opened, 48_000, 0).unwrap();
+		let stream = TrackStream::open(&opened, 48_000, 0, &runtime.documents).unwrap();
 		let (result_tx, result_rx) = std_channel();
 		result_tx.send(Ok(stream)).unwrap();
 		runtime.pending_next = Some(PrepJob {

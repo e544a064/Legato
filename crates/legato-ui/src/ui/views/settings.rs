@@ -103,12 +103,16 @@ impl Ui {
 		let note_style = style(12.0, w400(), theme::TEXT_MUTED);
 		match self.settings_tab {
 			SettingsTab::Folders => {
-				let desc = "Music folders appear under Local in the sidebar. Only files in the folders you add here are shown.";
+				let desc = "Music folders appear under Local in Sources. Only files in the folders you add here are shown.";
 				let desc_h = self.wrapped_height(desc, description_style, width);
-				let rows = if snapshot.settings.local_roots.is_empty() {
+				let root_count = (
+					snapshot.settings.local_roots.len()
+					+ snapshot.settings.saf_roots.len()
+				);
+				let rows = if root_count == 0 {
 					66.0
 				} else {
-					snapshot.settings.local_roots.len() as f32 * 72.0
+					root_count as f32 * 72.0
 				};
 				desc_h + 16.0 + 112.0 + 18.0 + 26.0 + rows + 12.0
 			}
@@ -168,7 +172,7 @@ impl Ui {
 
 	fn draw_folders_tab(&mut self, snapshot: &Arc<AppSnapshot>, origin: (f32, f32, f32)) {
 		let (x, mut y, width) = origin;
-		let description = "Music folders appear under Local in the sidebar. Only files in the folders you add here are shown.";
+		let description = "Music folders appear under Local in Sources. Only files in the folders you add here are shown.";
 		let description_h = self.draw_wrapped(
 			x,
 			y,
@@ -181,39 +185,63 @@ impl Ui {
 
 		let card = Rect::new(x, y, width, 112.0);
 		self.painter.rounded_rect(card, 14.0, theme::ELEVATED);
-		self.painter.text_in(
-			Rect::new(card.x + 18.0, card.y + 12.0, 200.0, 20.0),
-			"Folder path",
-			style(12.5, w600(), theme::TEXT_SECONDARY),
-			Align::Left,
-		);
-		let button_w = 112.0;
-		let input_rect = Rect::new(
-			card.x + 18.0,
-			card.y + 36.0,
-			card.w - 36.0 - button_w - 10.0,
-			40.0,
-		);
-		let folder_value = self.folder_input.clone();
-		self.draw_text_field(
-			input_rect,
-			Field::AddFolder,
-			&folder_value,
-			"C:\\Music or /home/you/Music",
-			false,
-		);
-		self.draw_primary_button(
-			Rect::new(card.right() - 18.0 - button_w, card.y + 36.0, button_w, 40.0),
-			"Add folder",
-			Some(Icon::Plus),
-			Action::AddFolderSubmit,
-		);
-		self.painter.text_in(
-			Rect::new(card.x + 18.0, card.y + 84.0, card.w - 36.0, 18.0),
-			"Type or paste a path, then press Enter or click Add folder.",
-			style(11.5, w400(), theme::TEXT_MUTED),
-			Align::Left,
-		);
+		if self.layout.mobile {
+			self.painter.text_in(
+				Rect::new(card.x + 18.0, card.y + 12.0, card.w - 36.0, 20.0),
+				"Android folder access",
+				style(12.5, w600(), theme::TEXT_SECONDARY),
+				Align::Left,
+			);
+			let label = "Choose folder";
+			let button_w = (self.painter.measure_text(label, 13.5, w600()) + 56.0)
+			. min(card.w - 36.0);
+			self.draw_primary_button(
+				Rect::new(card.x + 18.0, card.y + 36.0, button_w, 42.0),
+				label,
+				Some(Icon::Folder),
+				Action::PickSafFolder,
+			);
+			self.painter.text_in(
+				Rect::new(card.x + 18.0, card.y + 84.0, card.w - 36.0, 18.0),
+				"Pick a folder using Android's document picker.",
+				style(11.5, w400(), theme::TEXT_MUTED),
+				Align::Left,
+			);
+		} else {
+			self.painter.text_in(
+				Rect::new(card.x + 18.0, card.y + 12.0, 200.0, 20.0),
+				"Folder path",
+				style(12.5, w600(), theme::TEXT_SECONDARY),
+				Align::Left,
+			);
+			let button_w = 112.0;
+			let input_rect = Rect::new(
+				card.x + 18.0,
+				card.y + 36.0,
+				card.w - 36.0 - button_w - 10.0,
+				40.0,
+			);
+			let folder_value = self.folder_input.clone();
+			self.draw_text_field(
+				input_rect,
+				Field::AddFolder,
+				&folder_value,
+				"C:\\Music or /home/you/Music",
+				false,
+			);
+			self.draw_primary_button(
+				Rect::new(card.right() - 18.0 - button_w, card.y + 36.0, button_w, 40.0),
+				"Add folder",
+				Some(Icon::Plus),
+				Action::AddFolderSubmit,
+			);
+			self.painter.text_in(
+				Rect::new(card.x + 18.0, card.y + 84.0, card.w - 36.0, 18.0),
+				"Type or paste a path, then press Enter or click Add folder.",
+				style(11.5, w400(), theme::TEXT_MUTED),
+				Align::Left,
+			);
+		}
 		y += 112.0 + 18.0;
 
 		self.painter.text_in(
@@ -223,12 +251,15 @@ impl Ui {
 			Align::Left,
 		);
 		y += 26.0;
-		if snapshot.settings.local_roots.is_empty() {
+		if (
+			snapshot.settings.local_roots.is_empty()
+			&& snapshot.settings.saf_roots.is_empty()
+		) {
 			let empty = Rect::new(x, y, width, 58.0);
 			self.painter.rounded_rect(empty, 12.0, Color::alpha(0xffffff, 0.025));
 			self.painter.text_in(
 				Rect::new(empty.x + 18.0, empty.y, empty.w - 36.0, empty.h),
-				"No folders yet. Add one above and it will appear under Local in the sidebar.",
+				"No folders yet. Add one above and it will appear under Local in Sources.",
 				style(13.0, w400(), theme::TEXT_MUTED),
 				Align::Left,
 			);
@@ -264,6 +295,40 @@ impl Ui {
 				Icon::Trash,
 				15.0,
 				Action::RemoveLocalRoot(root.id.clone()),
+				true,
+			);
+			y += 72.0;
+		}
+		for root in &snapshot.settings.saf_roots {
+			let row = Rect::new(x, y, width, 64.0);
+			self.painter.rounded_rect(row, 12.0, theme::ELEVATED);
+			let tile = Rect::new(row.x + 14.0, row.y + 14.0, 36.0, 36.0);
+			self.painter.rounded_rect(tile, 10.0, theme::ACCENT_SOFT);
+			icons::draw(
+				&mut self.painter,
+				tile.x + 18.0,
+				tile.y + 18.0,
+				Icon::Folder,
+				19.0,
+				theme::ACCENT,
+			);
+			self.painter.text_in(
+				Rect::new(row.x + 62.0, row.y + 10.0, row.w - 62.0 - 58.0, 22.0),
+				&root.name,
+				style(14.5, w600(), theme::TEXT),
+				Align::Left,
+			);
+			self.painter.text_in(
+				Rect::new(row.x + 62.0, row.y + 33.0, row.w - 62.0 - 58.0, 20.0),
+				"On-device folder",
+				style(12.5, w400(), theme::TEXT_SECONDARY),
+				Align::Left,
+			);
+			self.row_icon_button(
+				Rect::new(row.right() - 46.0, row.y + 16.0, 32.0, 32.0),
+				Icon::Trash,
+				15.0,
+				Action::RemoveSafRoot(root.id.clone()),
 				true,
 			);
 			y += 72.0;

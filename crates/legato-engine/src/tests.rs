@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::audio::decoder::{MediaInput, TrackDecoder, write_test_wav};
 use crate::audio::{AudioBackend, AudioCommand, AudioPlan, AudioSignal, StreamSource};
 use crate::cache::{CacheDownloadOutcome, CacheManager, download_to_cache};
+use crate::documents::{DocumentEntry, DocumentInfo, DocumentProvider, ReadSeek};
 use crate::engine::{
 	EngineConfig,
 	EngineHandle,
@@ -152,9 +153,21 @@ impl TestEngine {
 	}
 
 	fn start_at(data_dir: PathBuf, cache_dir: PathBuf) -> Self {
+		Self::start_at_with_documents(data_dir, cache_dir, None)
+	}
+
+	fn start_at_with_documents(
+		data_dir: PathBuf,
+		cache_dir: PathBuf,
+		documents: Option<Arc<dyn DocumentProvider>>,
+	) -> Self {
 		let audio = FakeAudio::new();
 		let secrets = Arc::new(MemorySecretStore::new());
 		let config = EngineConfig::for_tests(data_dir.clone(), cache_dir.clone(), secrets.clone());
+		let config = match documents {
+			Some(documents) => config.with_documents(documents),
+			None => config,
+		};
 		let (handle, signals) = spawn_with_signals_for_tests(
 			config,
 			Arc::new(audio.clone()),
@@ -923,6 +936,168 @@ fn remote_source_remembers_last_folder_and_resets_when_config_changes() {
 	});
 	assert_eq!(snapshot.explorer.title, "Test Dav");
 	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+	engine.shutdown();
+}
+
+struct FakeDocuments {
+	root_name: String,
+	root_document_id: String,
+	children: HashMap<String, Vec<DocumentEntry>>,
+	files: HashMap<String, Vec<u8>>,
+	released: Mutex<Vec<String>>,
+}
+
+impl DocumentProvider for FakeDocuments {
+	fn list_documents(
+		&self,
+		_tree_uri: &str,
+		parent_document_id: &str,
+	) -> Result<Vec<DocumentEntry>, String> {
+		Ok(self.children.get(parent_document_id).cloned().unwrap_or_default())
+	}
+
+	fn root_info(&self, _tree_uri: &str) -> Result<DocumentInfo, String> {
+		Ok(DocumentInfo {
+			name: self.root_name.clone(),
+			document_id: self.root_document_id.clone(),
+			size: 0,
+			modified_ms: None,
+		})
+	}
+
+	fn fingerprint(&self, uri: &str) -> Result<String, String> {
+		let bytes = self.files.get(uri).ok_or_else(|| "document missing".to_string())?;
+		Ok(format!("saf:{}", bytes.len()))
+	}
+
+	fn open_document(&self, uri: &str) -> Result<Box<dyn ReadSeek>, String> {
+		let bytes = self.files.get(uri).ok_or_else(|| "document missing".to_string())?;
+		Ok(Box::new(Cursor::new(bytes.clone())))
+	}
+
+	fn release_tree(&self, tree_uri: &str) {
+		self.released.lock().unwrap().push(tree_uri.to_string());
+	}
+}
+
+#[test]
+fn saf_roots_list_play_and_analyze_documents() {
+	let wav = wav_bytes(48_000, 4800, 0.25);
+	let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+	let root_id = "primary:Music";
+	let folder_id = "primary:Music/Album";
+	let file_id = "primary:Music/Album/Track.wav";
+	let folder_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2FAlbum";
+	let file_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2FAlbum%2FTrack.wav";
+	let mut children = HashMap::new();
+	children.insert(
+		root_id.to_string(),
+		vec![
+			DocumentEntry {
+				name: "Album".to_string(),
+				document_id: folder_id.to_string(),
+				uri: folder_uri.to_string(),
+				is_dir: true,
+				size: 0,
+				modified_ms: None,
+			},
+			DocumentEntry {
+				name: "Readme.txt".to_string(),
+				document_id: "primary:Music/Readme.txt".to_string(),
+				uri: "content://example/Readme.txt".to_string(),
+				is_dir: false,
+				size: 10,
+				modified_ms: None,
+			},
+		],
+	);
+	children.insert(
+		folder_id.to_string(),
+		vec![DocumentEntry {
+			name: "Track.wav".to_string(),
+			document_id: file_id.to_string(),
+			uri: file_uri.to_string(),
+			is_dir: false,
+			size: wav.len() as u64,
+			modified_ms: Some(1_234),
+		}],
+	);
+	let mut files = HashMap::new();
+	files.insert(file_uri.to_string(), wav);
+	let documents = Arc::new(FakeDocuments {
+		root_name: "Music".to_string(),
+		root_document_id: root_id.to_string(),
+		children,
+		files,
+		released: Mutex::new(Vec::new()),
+	});
+	let temp = tempfile::tempdir().unwrap();
+	let engine = TestEngine::start_at_with_documents(
+		temp.path().join("data"),
+		temp.path().join("cache"),
+		Some(documents.clone()),
+	);
+	engine.send(Command::AddSafRoot {
+		uri: tree_uri.to_string(),
+	});
+	let snapshot = engine.wait_for("saf root added", |snapshot| {
+		snapshot.settings.saf_roots.len() == 1
+	});
+	let root = snapshot.settings.saf_roots[0].clone();
+	assert_eq!(root.name, "Music");
+	assert_eq!(root.document_id, root_id);
+	engine.send(Command::OpenSource(ExplorerLocation::Saf {
+		root_id: root.id.clone(),
+		segments: Vec::new(),
+	}));
+	let snapshot = engine.wait_for("saf root listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.entries.len() == 1
+	});
+	assert_eq!(snapshot.explorer.title, "Music");
+	assert_eq!(snapshot.explorer.entries[0].name, "Album");
+	let album = snapshot.explorer.entries[0].location.clone().unwrap();
+	engine.send(Command::OpenLocation(album));
+	let snapshot = engine.wait_for("saf album listing", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.title == "Album"
+	});
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
+	let track = snapshot.explorer.entries[0].track.clone().unwrap();
+	assert!(matches!(
+		&track.locator,
+		TrackLocator::Saf { uri, folder, .. }
+		if uri == file_uri && folder.len() == 1 && folder[0].name == "Album"
+	));
+	assert_eq!(
+		track.explorer_location(&snapshot.settings).unwrap(),
+		ExplorerLocation::Saf {
+			root_id: root.id.clone(),
+			segments: vec![crate::model::SafSegment {
+				name: "Album".to_string(),
+				document_id: folder_id.to_string(),
+			}],
+		},
+	);
+	engine.send(Command::PlayNow { track });
+	let snapshot = engine.wait_for("saf playing", |snapshot| {
+		snapshot.playback.status == PlaybackStatus::Playing
+	});
+	let plan = engine.audio.last_plan();
+	assert_eq!(plan.current.source, StreamSource::Saf { uri: file_uri.to_string() });
+	assert_eq!(plan.current.track.name, "Track.wav");
+	engine.wait_until("saf loudness cached", || {
+		engine.data_dir.join("loudness.json").is_file()
+	});
+	let loudness = std::fs::read_to_string(engine.data_dir.join("loudness.json")).unwrap();
+	assert!(loudness.contains("saf|"));
+	let queue_id = snapshot.queue.current().unwrap().id;
+	assert_eq!(snapshot.queue.items[0].id, queue_id);
+	engine.send(Command::RemoveSafRoot { id: root.id });
+	engine.wait_for("saf root removed", |snapshot| snapshot.settings.saf_roots.is_empty());
+	assert_eq!(documents.released.lock().unwrap().as_slice(), &[tree_uri.to_string()]);
 	engine.shutdown();
 }
 

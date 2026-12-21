@@ -16,6 +16,7 @@ use crate::audio::{
 	StreamSource,
 	spawn_audio_thread,
 };
+use crate::audio::decoder::MediaInput;
 use crate::cache::{
 	CacheDownloadOutcome,
 	CacheManager,
@@ -23,10 +24,11 @@ use crate::cache::{
 	MIN_CACHE_LIMIT_MB,
 	download_to_cache,
 };
+use crate::documents::{DocumentProvider, UnsupportedDocumentProvider};
 use crate::loudness::{
 	LoudnessAnalysis,
 	LoudnessCache,
-	analyze_file,
+	analyze_media,
 };
 use crate::model::{
 	APP_VERSION,
@@ -47,6 +49,8 @@ use crate::model::{
 	QueueEntry,
 	RemoteConfig,
 	RepeatMode,
+	SafRoot,
+	SafSegment,
 	Settings,
 	SourceKey,
 	Track,
@@ -68,6 +72,7 @@ pub struct EngineConfig {
 	pub data_dir: PathBuf,
 	pub cache_dir: PathBuf,
 	pub secret_store: Arc<dyn SecretStore>,
+	pub documents: Arc<dyn DocumentProvider>,
 }
 
 impl EngineConfig {
@@ -101,6 +106,7 @@ impl EngineConfig {
 			data_dir,
 			cache_dir,
 			secret_store: Arc::new(KeyringStore::new("Legato")),
+			documents: Arc::new(UnsupportedDocumentProvider),
 		}
 	}
 
@@ -113,7 +119,13 @@ impl EngineConfig {
 			data_dir,
 			cache_dir,
 			secret_store,
+			documents: Arc::new(UnsupportedDocumentProvider),
 		}
+	}
+
+	pub fn with_documents(mut self, documents: Arc<dyn DocumentProvider>) -> Self {
+		self.documents = documents;
+		self
 	}
 }
 
@@ -273,7 +285,8 @@ pub(crate) enum Signal {
 struct LoudnessJob {
 	key: String,
 	fingerprint: String,
-	path: PathBuf,
+	input: MediaInput,
+	name_hint: String,
 }
 
 enum ListRequest {
@@ -281,6 +294,13 @@ enum ListRequest {
 		root_id: String,
 		root_path: PathBuf,
 		relative: String,
+	},
+	Saf {
+		root_id: String,
+		tree_uri: String,
+		parent_document_id: String,
+		parent_segments: Vec<SafSegment>,
+		documents: Arc<dyn DocumentProvider>,
 	},
 	WebDav {
 		server_id: String,
@@ -316,6 +336,7 @@ struct Engine {
 	on_snapshot: Arc<dyn Fn(Arc<AppSnapshot>) + Send + Sync>,
 	latest: Arc<Mutex<Arc<AppSnapshot>>>,
 	secret_store: Arc<dyn SecretStore>,
+	documents: Arc<dyn DocumentProvider>,
 	audio: Arc<dyn AudioBackend>,
 
 	settings_path: PathBuf,
@@ -436,7 +457,11 @@ impl Engine {
 				let sink: AudioSignalSink = Arc::new(move |signal| {
 					let _ = sink_tx.send(Signal::Audio(signal));
 				});
-				Arc::new(spawn_audio_thread(sink, settings.output_device.clone()))
+				Arc::new(spawn_audio_thread(
+					sink,
+					settings.output_device.clone(),
+					config.documents.clone(),
+				))
 			}
 		};
 
@@ -453,6 +478,7 @@ impl Engine {
 			on_snapshot,
 			latest,
 			secret_store: config.secret_store.clone(),
+			documents: config.documents.clone(),
 			audio,
 			settings_path,
 			queue_path,
@@ -644,11 +670,24 @@ impl Engine {
 	}
 
 	fn enrich_track(&self, track: &mut Track) {
-		let TrackLocator::Local { path } = &track.locator else {
-			return;
-		};
 		use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
-		let Ok(tagged) = lofty::read_from_path(path) else {
+		let tagged = match &track.locator {
+			TrackLocator::Local { path } => lofty::read_from_path(path),
+			TrackLocator::Saf { uri, .. } => {
+				let Ok(reader) = self.documents.open_document(uri) else {
+					return;
+				};
+				let Ok(probe) = (
+					lofty::probe::Probe::new(std::io::BufReader::new(reader))
+					. guess_file_type()
+				) else {
+					return;
+				};
+				probe.read()
+			}
+			TrackLocator::WebDav { .. } => return,
+		};
+		let Ok(tagged) = tagged else {
 			return;
 		};
 		if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
@@ -681,7 +720,7 @@ impl Engine {
 		if !self.settings.loudness_normalization {
 			return 1.0;
 		}
-		let Some((key, fingerprint, _)) = self.loudness_source_for_track(track) else {
+		let Some((key, fingerprint, _, _)) = self.loudness_source_for_track(track) else {
 			return 1.0;
 		};
 		self
@@ -690,16 +729,35 @@ impl Engine {
 		. map_or(1.0, |analysis| analysis.gain)
 	}
 
-	fn loudness_source_for_track(&self, track: &Track) -> Option<(String, String, PathBuf)> {
+	fn loudness_source_for_track(
+		&self,
+		track: &Track,
+	) -> Option<(String, String, MediaInput, String)> {
+		let name_hint = track.name.clone();
 		match &track.locator {
 			TrackLocator::Local { path } => {
 				let fingerprint = local_loudness_fingerprint(path)?;
-				Some((format!("local|{}", path_key(path)), fingerprint, path.clone()))
+				let input = MediaInput::File { path: path.clone() };
+				Some((format!("local|{}", path_key(path)), fingerprint, input, name_hint))
+			}
+			TrackLocator::Saf { uri, .. } => {
+				let fingerprint = self.documents.fingerprint(uri).ok()?;
+				let input = MediaInput::Document {
+					uri: uri.clone(),
+					provider: self.documents.clone(),
+				};
+				Some((format!("saf|{uri}"), fingerprint, input, name_hint))
 			}
 			TrackLocator::WebDav { server_id, url } => {
 				let cached = self.cache.cached_path(track)?;
 				let fingerprint = cached_loudness_fingerprint(&cached)?;
-				Some((format!("webdav|{server_id}|{url}"), fingerprint, cached))
+				let input = MediaInput::File { path: cached };
+				Some((
+					format!("webdav|{server_id}|{url}"),
+					fingerprint,
+					input,
+					name_hint,
+				))
 			}
 		}
 	}
@@ -724,7 +782,9 @@ impl Engine {
 	}
 
 	fn schedule_track_loudness(&mut self, track: &Track) {
-		let Some((key, fingerprint, path)) = self.loudness_source_for_track(track) else {
+		let Some((key, fingerprint, input, name_hint)) = (
+			self.loudness_source_for_track(track)
+		) else {
 			return;
 		};
 		if self.loudness.analysis_for(&key, &fingerprint).is_some() {
@@ -734,7 +794,12 @@ impl Engine {
 		if !self.loudness_scheduled.insert(token) {
 			return;
 		}
-		self.loudness_pending.push_back(LoudnessJob { key, fingerprint, path });
+		self.loudness_pending.push_back(LoudnessJob {
+			key,
+			fingerprint,
+			input,
+			name_hint,
+		});
 	}
 
 	fn pump_loudness_jobs(&mut self) {
@@ -745,7 +810,7 @@ impl Engine {
 			self.loudness_running += 1;
 			let signal_tx = self.signal_tx.clone();
 			let task = tokio::task::spawn_blocking(move || {
-				let result = analyze_file(&job.path);
+				let result = analyze_media(&job.input, &job.name_hint);
 				let _ = signal_tx.send(Signal::LoudnessAnalyzed {
 					key: job.key,
 					fingerprint: job.fingerprint,
@@ -761,7 +826,7 @@ impl Engine {
 			return;
 		}
 		let current_matches = self.queue.current().is_some_and(|current| {
-			let Some((track_key, track_fingerprint, _)) = (
+			let Some((track_key, track_fingerprint, _, _)) = (
 				self.loudness_source_for_track(&current.track)
 			) else {
 				return false;
@@ -790,6 +855,10 @@ impl Engine {
 		let (source, duration_ms) = match &entry.track.locator {
 			TrackLocator::Local { path } => (
 				StreamSource::Local { path: path.clone() },
+				entry.track.duration_ms,
+			),
+			TrackLocator::Saf { uri, .. } => (
+				StreamSource::Saf { uri: uri.clone() },
 				entry.track.duration_ms,
 			),
 			TrackLocator::WebDav { server_id, url } => {
@@ -1196,6 +1265,12 @@ impl Engine {
 			Command::RemoveLocalRoot { id } => {
 				self.remove_local_root(&id);
 			}
+			Command::AddSafRoot { uri } => {
+				self.add_saf_root(&uri);
+			}
+			Command::RemoveSafRoot { id } => {
+				self.remove_saf_root(&id);
+			}
 			Command::SaveRemote { id, name, url, folder, username, password } => {
 				self.save_remote(id, name, url, folder, username, password);
 			}
@@ -1464,6 +1539,56 @@ impl Engine {
 			self.reset_explorer();
 		}
 		self.notify(NoticeKind::Success, "Removed the folder from Local.");
+		self.emit();
+	}
+
+	fn add_saf_root(&mut self, input: &str) {
+		let uri = input.trim();
+		if uri.is_empty() {
+			self.notify(NoticeKind::Error, "Choose a folder to add.".to_string());
+			self.emit();
+			return;
+		}
+		if self.settings.saf_roots.iter().any(|root| root.tree_uri == uri) {
+			self.notify(NoticeKind::Info, "That folder is already in Local.".to_string());
+			self.emit();
+			return;
+		}
+		match self.documents.root_info(uri) {
+			Ok(info) => {
+				let trimmed = info.name.trim().to_string();
+				let name = if trimmed.is_empty() { "Folder".to_string() } else { trimmed };
+				self.settings.saf_roots.push(SafRoot {
+					id: uuid::Uuid::new_v4().to_string(),
+					name: name.clone(),
+					tree_uri: uri.to_string(),
+					document_id: info.document_id,
+				});
+				self.save_settings();
+				self.notify(NoticeKind::Success, format!("Added folder '{name}'."));
+				self.emit();
+			}
+			Err(error) => {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+			}
+		}
+	}
+
+	fn remove_saf_root(&mut self, id: &str) {
+		let Some(index) = self.settings.saf_roots.iter().position(|root| root.id == id) else {
+			return;
+		};
+		let root = self.settings.saf_roots.remove(index);
+		self.documents.release_tree(&root.tree_uri);
+		self.save_settings();
+		self.source_locations.remove(&SourceKey::Saf(id.to_string()));
+		self.back_stack.retain(|location| location.saf_root_id() != Some(id));
+		self.forward_stack.retain(|location| location.saf_root_id() != Some(id));
+		if self.explorer_location.as_ref().and_then(ExplorerLocation::saf_root_id) == Some(id) {
+			self.reset_explorer();
+		}
+		self.notify(NoticeKind::Success, "Removed the folder from Local.".to_string());
 		self.emit();
 	}
 
@@ -1866,6 +1991,63 @@ impl Engine {
 					prepared: Ok(request),
 				}
 			}
+			ExplorerLocation::Saf { root_id, segments } => {
+				let Some(root) = (
+					self
+					. settings
+					. saf_roots
+					. iter()
+					. find(|root| &root.id == root_id)
+				) else {
+					return LocationDescription {
+						title: "Local".to_string(),
+						breadcrumbs: Vec::new(),
+						prepared: Err(
+							"This folder is no longer in Local. Add it again in Settings.".to_string(),
+						),
+					};
+				};
+				let mut breadcrumbs = vec![Breadcrumb {
+					name: root.name.clone(),
+					location: Some(ExplorerLocation::Saf {
+						root_id: root_id.clone(),
+						segments: Vec::new(),
+					}),
+				}];
+				for index in 0..segments.len() {
+					breadcrumbs.push(Breadcrumb {
+						name: segments[index].name.clone(),
+						location: Some(ExplorerLocation::Saf {
+							root_id: root_id.clone(),
+							segments: segments[..=index].to_vec(),
+						}),
+					});
+				}
+				let title = (
+					segments
+					. last()
+					. map(|segment| segment.name.clone())
+					. unwrap_or_else(|| root.name.clone())
+				);
+				let parent_document_id = (
+					segments
+					. last()
+					. map(|segment| segment.document_id.clone())
+					. unwrap_or_else(|| root.document_id.clone())
+				);
+				let request = ListRequest::Saf {
+					root_id: root_id.clone(),
+					tree_uri: root.tree_uri.clone(),
+					parent_document_id,
+					parent_segments: segments.clone(),
+					documents: self.documents.clone(),
+				};
+				LocationDescription {
+					title,
+					breadcrumbs,
+					prepared: Ok(request),
+				}
+			}
 		}
 	}
 
@@ -2140,6 +2322,25 @@ async fn run_listing(request: ListRequest) -> Result<Vec<ExplorerEntry>, String>
 			. await
 			. map_err(|error| format!("folder listing task failed: {error}"))?
 		}
+		ListRequest::Saf {
+			root_id,
+			tree_uri,
+			parent_document_id,
+			parent_segments,
+			documents,
+		} => {
+			tokio::task::spawn_blocking(move || {
+				list_saf_entries(
+					&root_id,
+					&tree_uri,
+					&parent_document_id,
+					&parent_segments,
+					&documents,
+				)
+			})
+			. await
+			. map_err(|error| format!("folder listing task failed: {error}"))?
+		}
 		ListRequest::WebDav {
 			server_id,
 			url,
@@ -2225,6 +2426,47 @@ fn list_local_entries(
 			));
 		} else if metadata.is_file() && is_audio_file(&name) {
 			entries.push(ExplorerEntry::track(Track::local(&path)));
+		}
+	}
+	entries.sort_by(|left, right| {
+		let left_folder = left.kind == ExplorerEntryKind::Folder;
+		let right_folder = right.kind == ExplorerEntryKind::Folder;
+		right_folder
+		. cmp(&left_folder)
+		. then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+	});
+	Ok(entries)
+}
+
+fn list_saf_entries(
+	root_id: &str,
+	tree_uri: &str,
+	parent_document_id: &str,
+	parent_segments: &[SafSegment],
+	documents: &Arc<dyn DocumentProvider>,
+) -> Result<Vec<ExplorerEntry>, String> {
+	let raw_entries = documents.list_documents(tree_uri, parent_document_id)?;
+	let mut entries = Vec::new();
+	for raw in raw_entries {
+		if raw.is_dir {
+			let mut segments = parent_segments.to_vec();
+			segments.push(SafSegment {
+				name: raw.name.clone(),
+				document_id: raw.document_id,
+			});
+			let location = ExplorerLocation::Saf {
+				root_id: root_id.to_string(),
+				segments,
+			};
+			entries.push(ExplorerEntry::folder(raw.name, location));
+		} else if is_audio_file(&raw.name) {
+			entries.push(ExplorerEntry::track(Track::saf(
+				root_id,
+				&raw.document_id,
+				&raw.uri,
+				&raw.name,
+				parent_segments.to_vec(),
+			)));
 		}
 	}
 	entries.sort_by(|left, right| {

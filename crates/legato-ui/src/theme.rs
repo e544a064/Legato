@@ -2,6 +2,8 @@ use crate::paint::{Color, TextStyle};
 
 pub const SIDEBAR_WIDTH: f32 = 236.0;
 pub const BOTTOM_HEIGHT: f32 = 116.0;
+pub const MOBILE_NAV_HEIGHT: f32 = 64.0;
+pub const MOBILE_PLAYER_HEIGHT: f32 = 118.0;
 pub const MIN_WINDOW_WIDTH: f64 = 940.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 620.0;
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1180.0;

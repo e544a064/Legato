@@ -1,0 +1,23 @@
+[package]
+name = "legato-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+legato-engine = { path = "../legato-engine" }
+legato-ui = { path = "../legato-ui" }
+log = "0.4"
+pollster = "0.3"
+serde_json = "1"
+wgpu = "22"
+winit = { version = "0.30", features = ["android-native-activity"] }
+
+[lints]
+workspace = true

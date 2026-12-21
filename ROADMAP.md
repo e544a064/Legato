@@ -53,6 +53,15 @@ This roadmap separates what shipped in each `v0.1.x` release from the next plann
 - Local files are analyzed when they enter the queue; cached WebDAV files are analyzed when their cache download completes; uncached remote streams start at unity gain and apply analyzed gain with frame-accurate volume-bar compensation once ready.
 - **Normalize track loudness** toggle in Settings → Audio, on by default.
 
+## Android mobile shell (next release)
+
+- `legato-android` cdylib shell and Gradle/Kotlin Android project using the same `legato-engine` and `legato-ui` renderer.
+- Four-tab touch layout (Queue, Library placeholder, Sources, Settings), now-playing/next-up bar with transport and draggable seek, safe-area handling and Android back hierarchy.
+- Sources page grouping Local and Remote sources; tap-to-select explorer actions, long-press context menus, touch scrolling with inertia, and queue drag reordering.
+- Persisted Android Storage Access Framework tree folders, document-provider access for listing, metadata, playback and loudness analysis, plus cache fallback for non-seekable providers.
+- Background playback through a MediaSession foreground service with notification and lock-screen/headset controls, audio focus handling, noisy-output pausing and a playback wake lock.
+- Android Keystore-backed WebDAV credential storage and a desktop `LEGATO_MOBILE_PREVIEW=1` layout preview.
+
 ## v0.1 follow-ups (validation and hardening)
 
 - **Live Koofr verification.** Automated tests cover a local WebDAV server with Koofr-style multistatus responses and range requests. A manual pass against a real Koofr account (including 2FA app passwords and regional endpoints) is still needed before calling Koofr production-verified.
@@ -148,12 +157,9 @@ This roadmap separates what shipped in each `v0.1.x` release from the next plann
 
 ## Later: mobile and shared shells
 
-- Android shell crate using the same `legato-engine` and renderer/widgets from `legato-ui`, with touch scrolling, long-press context menus, and system back handling.
 - iOS shell using the same engine and UI, adapting input and audio-session lifecycle to AVAudioSession.
-- Platform audio-session integration: background playback, interruptions/phone calls, audio focus, headset controls, lock-screen metadata.
-- Mobile storage permissions, scoped storage / document pickers, and mobile credential storage.
-- Responsive layout targets: narrow/touch-first breakpoints (the current layout requires desktop width; touch-friendly hit targets are already sized generously).
-- Keep UI state strictly separate from window handles so mobile can supply its own lifecycle and safe-area insets.
+- iPad/tablet and foldable layout refinements beyond the current phone-first mobile presentation.
+- Android release hardening: automated emulator smoke tests in CI, signed release workflow, and lifecycle recovery after the task is removed while background playback is active.
 
 ## Later: accessibility and internationalization
 

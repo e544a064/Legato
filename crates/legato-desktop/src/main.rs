@@ -12,6 +12,7 @@ use legato_ui::{
 	KeyInput,
 	Ui,
 	UiInput,
+	UiLayout,
 	UiMouseButton,
 	DEFAULT_WINDOW_HEIGHT,
 	DEFAULT_WINDOW_WIDTH,
@@ -318,11 +319,20 @@ impl App {
 	}
 
 	fn resume(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+		let mobile_preview = (
+			std::env::var("LEGATO_MOBILE_PREVIEW")
+			. is_ok_and(|value| !value.is_empty() && value != "0")
+		);
+		let (default_width, default_height, min_width, min_height) = if mobile_preview {
+			(412.0_f64, 915.0_f64, 320.0_f64, 480.0_f64)
+		} else {
+			(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+		};
 		let attributes = (
 			Window::default_attributes()
 			. with_title(WINDOW_TITLE)
-			. with_inner_size(LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
-			. with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+			. with_inner_size(LogicalSize::new(default_width, default_height))
+			. with_min_inner_size(LogicalSize::new(min_width, min_height))
 			. with_window_icon(window_icon())
 		);
 		let window = Arc::new(
@@ -342,6 +352,9 @@ impl App {
 			scale,
 		);
 		ui.set_snapshot(self.snapshot.clone());
+		if mobile_preview {
+			ui.set_layout(UiLayout::Mobile);
+		}
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
 		self.ui = Some(ui);

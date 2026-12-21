@@ -17,6 +17,7 @@ use super::{
 	ScrollTarget,
 	TooltipTarget,
 	Ui,
+	UiLayout,
 };
 use crate::icons::{self, Icon};
 use crate::paint::{Color, TextStyle};
@@ -24,8 +25,10 @@ use crate::theme::{self, style, w400, w500, w600, w700};
 
 mod bottom;
 mod explorer;
+mod mobile;
 mod queue;
 mod settings;
+mod sources;
 
 pub const EXPLORER_ROW_HEIGHT: f32 = 46.0;
 pub const QUEUE_ROW_HEIGHT: f32 = 58.0;
@@ -47,22 +50,56 @@ impl Ui {
 		if width_px == 0 || height_px == 0 {
 			return;
 		}
+		let now = Instant::now();
+		self.advance_touch(now);
 		let snapshot = self.snapshot.clone();
 		let scale = self.scale_factor.max(0.25) as f32;
 		let width = width_px as f32 / scale;
 		let height = height_px as f32 / scale;
-		let content_height = (height - theme::BOTTOM_HEIGHT).max(0.0);
-		let layout = Layout {
-			width,
-			height,
-			sidebar: Rect::new(0.0, 0.0, theme::SIDEBAR_WIDTH, content_height),
-			main: Rect::new(
-				theme::SIDEBAR_WIDTH,
+		let mobile = self.layout_mode == UiLayout::Mobile;
+		let layout = if mobile {
+			let insets = self.insets;
+			let nav_height = theme::MOBILE_NAV_HEIGHT + insets.bottom;
+			let nav = Rect::new(0.0, height - nav_height, width, nav_height);
+			let player_height = theme::MOBILE_PLAYER_HEIGHT;
+			let player = Rect::new(
 				0.0,
-				(width - theme::SIDEBAR_WIDTH).max(0.0),
-				content_height,
-			),
-			bottom: Rect::new(0.0, content_height, width, theme::BOTTOM_HEIGHT.min(height)),
+				(nav.y - player_height).max(insets.top),
+				width,
+				player_height.min((nav.y - insets.top).max(0.0)),
+			);
+			Layout {
+				width,
+				height,
+				sidebar: Rect::default(),
+				main: Rect::new(
+					insets.left,
+					insets.top,
+					(width - insets.left - insets.right).max(0.0),
+					(player.y - insets.top).max(0.0),
+				),
+				bottom: Rect::default(),
+				player,
+				nav,
+				mobile: true,
+			}
+		} else {
+			let content_height = (height - theme::BOTTOM_HEIGHT).max(0.0);
+			Layout {
+				width,
+				height,
+				sidebar: Rect::new(0.0, 0.0, theme::SIDEBAR_WIDTH, content_height),
+				main: Rect::new(
+					theme::SIDEBAR_WIDTH,
+					0.0,
+					(width - theme::SIDEBAR_WIDTH).max(0.0),
+					content_height,
+				),
+				bottom: Rect::new(0.0, content_height, width, theme::BOTTOM_HEIGHT.min(height)),
+				player: Rect::default(),
+				nav: Rect::default(),
+				mobile: false,
+			}
 		};
 		self.layout = layout;
 		self.hotspots.clear();
@@ -74,14 +111,16 @@ impl Ui {
 		self.explorer_list_rect = Rect::default();
 
 		self.painter.begin_frame(queue, width, height, scale, width_px, height_px);
-		let now = Instant::now();
 		let text_occluders = self.overlay_occluders(&layout, &snapshot, now);
 		self.tooltip_targets.clear();
 		self.painter.set_text_occluders(text_occluders);
 		self.painter.rect(Rect::new(0.0, 0.0, width, height), theme::BG);
-		self.draw_sidebar(&layout, &snapshot);
+		if !layout.mobile {
+			self.draw_sidebar(&layout, &snapshot);
+		}
 		match self.view {
 			MainView::Queue => self.draw_queue_view(&layout, &snapshot),
+			MainView::Sources => self.draw_sources_view(&layout, &snapshot),
 			MainView::Explorer => {
 				if snapshot.explorer.location.is_some() {
 					self.draw_explorer_view(&layout, &snapshot);
@@ -91,7 +130,12 @@ impl Ui {
 			}
 			MainView::Settings => self.draw_settings_view(&layout, &snapshot),
 		}
-		self.draw_bottom_bar(&layout, &snapshot);
+		if layout.mobile {
+			self.draw_mobile_player(&layout, &snapshot);
+			self.draw_mobile_nav(&layout);
+		} else {
+			self.draw_bottom_bar(&layout, &snapshot);
+		}
 		self.painter.set_overlay_layer(true);
 		self.draw_overlays(&layout, &snapshot, now);
 		self.painter.set_overlay_layer(false);
@@ -494,8 +538,11 @@ impl Ui {
 		let sections_bottom = (sidebar.bottom() - 58.0).max(sections_top + 10.0);
 		let viewport = Rect::new(0.0, sections_top, sidebar.w, sections_bottom - sections_top);
 		let roots = &snapshot.settings.local_roots;
+		let saf_roots = &snapshot.settings.saf_roots;
 		let remotes = &snapshot.settings.remotes;
-		let local_height = 30.0 + if roots.is_empty() { 34.0 } else { roots.len() as f32 * 36.0 };
+		let local_count = roots.len() + saf_roots.len();
+		let local_height = 30.0
+		+ if local_count == 0 { 34.0 } else { local_count as f32 * 36.0 };
 		let remote_height = 30.0 + if remotes.is_empty() {
 			34.0
 		} else {
@@ -529,6 +576,16 @@ impl Ui {
 		} else {
 			None
 		};
+		let active_saf = if active_explorer {
+			snapshot
+			. explorer
+			. location
+			. as_ref()
+			. and_then(ExplorerLocation::saf_root_id)
+			. map(str::to_string)
+		} else {
+			None
+		};
 
 		// Local section
 		self.painter.text_in(
@@ -555,7 +612,7 @@ impl Ui {
 			self.push_hotspot(id, plus_rect, Action::SidebarAddLocal, CursorKind::PointingHand);
 		}
 		y += 28.0;
-		if roots.is_empty() {
+		if local_count == 0 {
 			self.painter.text_in(
 				Rect::new(36.0, y, row_w - 24.0, 30.0),
 				"No folders yet",
@@ -597,6 +654,43 @@ impl Ui {
 					id,
 					rect,
 					Action::OpenLocalRoot { root_id: root.id.clone() },
+					CursorKind::PointingHand,
+				);
+				y += 36.0;
+			}
+			for root in saf_roots {
+				let selected = active_saf.as_deref() == Some(root.id.as_str());
+				let rect = Rect::new(12.0, y, row_w, 34.0);
+				let id = self.reserve_id();
+				let hovered = self.is_hovered(id);
+				if selected {
+					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
+				} else if hovered {
+					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
+				}
+				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
+				icons::draw(
+					&mut self.painter,
+					rect.x + 20.0,
+					rect.y + 17.0,
+					Icon::Folder,
+					16.0,
+					icon_color,
+				);
+				self.painter.text_in(
+					Rect::new(rect.x + 38.0, rect.y, rect.w - 48.0, rect.h),
+					&root.name,
+					style(
+						14.0,
+						if selected { w600() } else { w500() },
+						if selected { theme::TEXT } else { theme::TEXT_SECONDARY },
+					),
+					Align::Left,
+				);
+				self.push_hotspot(
+					id,
+					rect,
+					Action::OpenSafRoot { root_id: root.id.clone() },
 					CursorKind::PointingHand,
 				);
 				y += 36.0;
@@ -738,10 +832,11 @@ impl Ui {
 		);
 		y += 44.0;
 		let description = "Add your music folders and WebDAV connections in Settings, then browse them here to play something now or line it up in the queue.";
+		let description_width = 460.0_f32.min(area.w - 48.0).max(180.0);
 		let height = self.draw_wrapped(
-			area.x + area.w * 0.5 - 230.0,
+			area.x + area.w * 0.5 - description_width * 0.5,
 			y,
-			460.0,
+			description_width,
 			description,
 			style(14.0, w400(), theme::TEXT_SECONDARY),
 			Align::Center,

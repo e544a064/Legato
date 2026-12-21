@@ -2,6 +2,7 @@
 
 mod audio;
 mod cache;
+pub mod documents;
 mod engine;
 mod loudness;
 pub mod model;
@@ -11,4 +12,11 @@ pub mod secrets;
 mod tests;
 mod webdav;
 
+pub use documents::{
+	DocumentEntry,
+	DocumentInfo,
+	DocumentProvider,
+	ReadSeek,
+	UnsupportedDocumentProvider,
+};
 pub use engine::{EngineConfig, EngineHandle, spawn};

@@ -300,11 +300,16 @@ impl Ui {
 			Align::Center,
 		);
 		y += 38.0;
-		let description = "Open a folder in Local or Remote, hover a track and choose Play now, Play next or Add to queue. Play now and Play next slot tracks right after what is playing.";
+		let description = if self.layout.mobile {
+			"Open a source, tap a track and choose Play now, Play next or Add to queue. Play now and Play next slot tracks right after what is playing."
+		} else {
+			"Open a folder in Local or Remote, hover a track and choose Play now, Play next or Add to queue. Play now and Play next slot tracks right after what is playing."
+		};
+		let description_width = 480.0_f32.min(area.w - 48.0).max(180.0);
 		let height = self.draw_wrapped(
-			center_x - 240.0,
+			center_x - description_width * 0.5,
 			y,
-			480.0,
+			description_width,
 			description,
 			style(13.5, w400(), theme::TEXT_SECONDARY),
 			Align::Center,

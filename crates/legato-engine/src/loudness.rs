@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -376,7 +375,8 @@ fn gain_for_measurement(measurement: LoudnessMeasurement) -> LoudnessAnalysis {
 	}
 }
 
-pub(crate) fn analyze_file(path: &Path) -> Result<LoudnessAnalysis, String> {
+#[cfg(test)]
+pub(crate) fn analyze_file(path: &std::path::Path) -> Result<LoudnessAnalysis, String> {
 	let name_hint = (
 		path
 		. file_name()
@@ -385,7 +385,14 @@ pub(crate) fn analyze_file(path: &Path) -> Result<LoudnessAnalysis, String> {
 		. unwrap_or_else(|| path.to_string_lossy().into_owned())
 	);
 	let input = MediaInput::File { path: path.to_path_buf() };
-	let mut decoder = TrackDecoder::open(&input, &name_hint, 0)?;
+	analyze_media(&input, &name_hint)
+}
+
+pub(crate) fn analyze_media(
+	input: &MediaInput,
+	name_hint: &str,
+) -> Result<LoudnessAnalysis, String> {
+	let mut decoder = TrackDecoder::open(input, name_hint, 0)?;
 	let mut meter = LoudnessMeter::new(decoder.sample_rate());
 	let mut decoded = Vec::new();
 	while decoder.next_chunk(&mut decoded)? {

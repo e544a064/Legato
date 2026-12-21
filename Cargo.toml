@@ -4,6 +4,7 @@ members = [
 	"crates/legato-engine",
 	"crates/legato-ui",
 	"crates/legato-desktop",
+	"crates/legato-android",
 ]
 
 [workspace.package]
