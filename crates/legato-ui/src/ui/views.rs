@@ -350,27 +350,57 @@ impl Ui {
 				Align::Left,
 			);
 			if !snapshot.queue.items.is_empty() {
+				let now = Instant::now();
+				let pulses = self.queue_feedback.pulse_progress(now);
+				let bump = pulses.last().copied().map_or(0.0, badge_bump_curve);
 				let count = snapshot.queue.items.len();
 				let badge = format!("{count}");
 				let width = self.painter.measure_text(&badge, 11.5, w600()) + 14.0;
-				let badge_rect = Rect::new(rect.right() - width - 10.0, rect.y + 12.0, width, 18.0);
-				self.painter.rounded_rect(
-					badge_rect,
-					9.0,
-					if selected { Color::alpha(0xe3b15f, 0.18) } else { theme::ELEVATED },
+				let base_rect = Rect::new(rect.right() - width - 10.0, rect.y + 12.0, width, 18.0);
+				let center = (base_rect.x + base_rect.w * 0.5, base_rect.y + base_rect.h * 0.5);
+				for progress in pulses {
+					let grow = 2.0 + 12.0 * ease_out_cubic(progress);
+					let alpha = 0.55 * (1.0 - progress).powf(1.6);
+					if alpha <= 0.005 {
+						continue;
+					}
+					let halo = Rect::new(
+						base_rect.x - grow,
+						base_rect.y - grow,
+						base_rect.w + grow * 2.0,
+						base_rect.h + grow * 2.0,
+					);
+					self.painter.rounded_rect(
+						halo,
+						9.0 + grow,
+						theme::ACCENT.with_alpha(0.16 * alpha),
+					);
+					self.draw_rounded_border(halo, 9.0 + grow, theme::ACCENT.with_alpha(alpha));
+				}
+				let scale = 1.0 + 0.12 * bump;
+				let badge_rect = Rect::new(
+					center.0 - base_rect.w * scale * 0.5,
+					center.1 - base_rect.h * scale * 0.5,
+					base_rect.w * scale,
+					base_rect.h * scale,
 				);
+				let base_fill = if selected {
+					Color::alpha(0xe3b15f, 0.18)
+				} else {
+					theme::ELEVATED
+				};
+				let fill = base_fill.mix(Color::alpha(0xe3b15f, 0.32), 0.45 * bump);
+				self.painter.rounded_rect(badge_rect, 9.0 * scale, fill);
+				let base_text = if selected {
+					theme::ACCENT_BRIGHT
+				} else {
+					theme::TEXT_SECONDARY
+				};
+				let text_color = base_text.mix(theme::ACCENT_BRIGHT, 0.65 * bump);
 				self.painter.text_in(
 					badge_rect,
 					&badge,
-					style(
-						11.5,
-						w600(),
-						if selected {
-							theme::ACCENT_BRIGHT
-						} else {
-							theme::TEXT_SECONDARY
-						},
-					),
+					style(11.5 + bump, w600(), text_color),
 					Align::Center,
 				);
 			}
@@ -983,6 +1013,20 @@ fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
 		}
 	}
 	points
+}
+
+fn ease_out_cubic(progress: f32) -> f32 {
+	let remaining = 1.0 - progress.clamp(0.0, 1.0);
+	1.0 - remaining * remaining * remaining
+}
+
+fn badge_bump_curve(progress: f32) -> f32 {
+	let rise = 0.35;
+	if progress < rise {
+		ease_out_cubic(progress / rise)
+	} else {
+		1.0 - ease_out_cubic((progress - rise) / (1.0 - rise))
+	}
 }
 
 fn expand_overlay_rect(rect: Rect, margin: f32) -> Rect {

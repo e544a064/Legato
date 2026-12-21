@@ -1,11 +1,12 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use legato_engine::model::{AppSnapshot, ExplorerEntryKind};
 
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, CursorKind, Layout, Ui};
+use crate::ui::{Action, CursorKind, Layout, TrackMenuAction, Ui};
 
 use super::EXPLORER_ROW_HEIGHT;
 
@@ -166,6 +167,7 @@ impl Ui {
 		self.add_scroll_area(list_rect, crate::ui::ScrollTarget::Explorer, max_scroll);
 
 		let current_track_id = snapshot.queue.current().map(|entry| entry.track.id.clone());
+		let now = Instant::now();
 		self.painter.push_clip(list_rect);
 		for (index, entry) in snapshot.explorer.entries.iter().enumerate() {
 			let row_y = list_rect.y - self.explorer_scroll + index as f32 * EXPLORER_ROW_HEIGHT;
@@ -181,6 +183,14 @@ impl Ui {
 				list_rect.w - 12.0,
 				EXPLORER_ROW_HEIGHT - 2.0,
 			);
+			let track_feedback = if entry.kind == ExplorerEntryKind::Track {
+				entry
+				. track
+				. as_ref()
+				. and_then(|track| self.queue_feedback.track_feedback(&track.id, now))
+			} else {
+				None
+			};
 			let selected = self.explorer_selected == Some(index);
 			let row_id = self.reserve_id();
 			let hovered = self.pointer_inside && self.active.is_none() && row.contains(
@@ -196,6 +206,12 @@ impl Ui {
 				);
 			} else if hovered {
 				self.painter.rounded_rect(row, 10.0, theme::HOVER);
+			}
+			if let Some(feedback) = track_feedback {
+				let glow = 0.14 * feedback.glow;
+				if glow > 0.001 {
+					self.painter.rounded_rect(row, 10.0, theme::SUCCESS.with_alpha(glow));
+				}
 			}
 			match entry.kind {
 				ExplorerEntryKind::Folder => {
@@ -275,7 +291,7 @@ impl Ui {
 						Action::SelectExplorer(index),
 						CursorKind::PointingHand,
 					);
-					if hovered || selected {
+					if hovered || selected || track_feedback.is_some() {
 						let actions = [
 							(Icon::Play, Action::TrackPlayNow(index), theme::ACCENT_BRIGHT),
 							(Icon::PlayNext, Action::TrackPlayNext(index), theme::TEXT_SECONDARY),
@@ -284,13 +300,31 @@ impl Ui {
 						];
 						let mut button_x = row.right() - 6.0 - 30.0 * actions.len() as f32;
 						for (icon, action, color) in actions {
+							let action_kind = match &action {
+								Action::TrackPlayNow(_) => Some(TrackMenuAction::PlayNow),
+								Action::TrackPlayNext(_) => Some(TrackMenuAction::PlayNext),
+								Action::TrackAddToQueue(_) => Some(TrackMenuAction::AddToQueue),
+								_ => None,
+							};
+							let confirmed = (
+								track_feedback
+								. filter(|feedback| Some(feedback.action) == action_kind)
+								. map(|feedback| feedback.check_alpha)
+							);
 							let rect = Rect::new(
 								button_x,
 								row.y + (row.h - 30.0) * 0.5,
 								30.0,
 								30.0,
 							);
-							self.quick_icon_button(rect, icon, 15.0, color, action);
+							self.quick_icon_button(
+								rect,
+								icon,
+								15.0,
+								color,
+								action,
+								confirmed,
+							);
 							button_x += 30.0;
 						}
 					}
@@ -316,20 +350,34 @@ impl Ui {
 		size: f32,
 		color: Color,
 		action: Action,
+		confirmed: Option<f32>,
 	) {
 		let id = self.reserve_id();
 		let hovered = self.is_hovered(id);
 		if hovered {
 			self.painter.rounded_rect(rect, 8.0, theme::HOVER_STRONG);
 		}
-		icons::draw(
-			&mut self.painter,
-			rect.x + rect.w * 0.5,
-			rect.y + rect.h * 0.5,
-			icon,
-			size,
-			if hovered { theme::TEXT } else { color },
-		);
+		if let Some(alpha) = confirmed {
+			let alpha = alpha.clamp(0.0, 1.0);
+			self.painter.rounded_rect(rect, 8.0, theme::SUCCESS.with_alpha(0.18 * alpha));
+			icons::draw(
+				&mut self.painter,
+				rect.x + rect.w * 0.5,
+				rect.y + rect.h * 0.5,
+				Icon::Check,
+				size,
+				theme::SUCCESS.with_alpha(alpha),
+			);
+		} else {
+			icons::draw(
+				&mut self.painter,
+				rect.x + rect.w * 0.5,
+				rect.y + rect.h * 0.5,
+				icon,
+				size,
+				if hovered { theme::TEXT } else { color },
+			);
+		}
 		self.push_hotspot(id, rect, action, CursorKind::PointingHand);
 	}
 

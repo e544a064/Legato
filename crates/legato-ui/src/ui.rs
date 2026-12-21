@@ -345,9 +345,114 @@ pub struct Ui {
 	pub(crate) remote_form_error: Option<String>,
 	pub(crate) last_caret_toggle: Instant,
 	pub(crate) snapshot_received_at: Instant,
+	pub(crate) queue_feedback: QueueFeedback,
 }
 
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(420);
+const QUEUE_PULSE_DURATION: Duration = Duration::from_millis(520);
+const QUEUE_TRACK_FEEDBACK_DURATION: Duration = Duration::from_millis(900);
+const QUEUE_TRACK_GLOW_DURATION: Duration = Duration::from_millis(380);
+const QUEUE_TRACK_CHECK_HOLD: Duration = Duration::from_millis(600);
+const QUEUE_TRACK_CHECK_FADE: Duration = Duration::from_millis(300);
+const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
+const MAX_QUEUE_PULSES: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueTrackFeedback {
+	pub action: TrackMenuAction,
+	pub glow: f32,
+	pub check_alpha: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QueueFeedback {
+	pulses: Vec<Instant>,
+	confirmed_track: Option<(String, TrackMenuAction, Instant)>,
+}
+
+impl QueueFeedback {
+	pub(crate) fn record_pulse(&mut self, now: Instant) {
+		self
+		. pulses
+		. retain(|started| now.saturating_duration_since(*started) < QUEUE_PULSE_DURATION);
+		if self.pulses.len() >= MAX_QUEUE_PULSES {
+			self.pulses.remove(0);
+		}
+		self.pulses.push(now);
+	}
+
+	pub(crate) fn record_track_feedback(
+		&mut self,
+		track_id: &str,
+		action: TrackMenuAction,
+		now: Instant,
+	) {
+		self.confirmed_track = Some((track_id.to_string(), action, now));
+	}
+
+	pub(crate) fn pulse_progress(&self, now: Instant) -> Vec<f32> {
+		let duration = QUEUE_PULSE_DURATION.as_secs_f32();
+		self
+		. pulses
+		. iter()
+		. filter_map(|started| {
+			let elapsed = now.saturating_duration_since(*started);
+			(elapsed < QUEUE_PULSE_DURATION).then(|| elapsed.as_secs_f32() / duration)
+		})
+		. collect()
+	}
+
+	pub(crate) fn track_feedback(
+		&self,
+		track_id: &str,
+		now: Instant,
+	) -> Option<QueueTrackFeedback> {
+		let (confirmed_id, action, started) = self.confirmed_track.as_ref()?;
+		if confirmed_id != track_id {
+			return None;
+		}
+		let elapsed = now.saturating_duration_since(*started);
+		if elapsed >= QUEUE_TRACK_FEEDBACK_DURATION {
+			return None;
+		}
+		let glow_elapsed = elapsed.min(QUEUE_TRACK_GLOW_DURATION).as_secs_f32();
+		let glow = 1.0 - glow_elapsed / QUEUE_TRACK_GLOW_DURATION.as_secs_f32();
+		let fade_elapsed = elapsed.saturating_sub(QUEUE_TRACK_CHECK_HOLD).as_secs_f32();
+		let fade = (fade_elapsed / QUEUE_TRACK_CHECK_FADE.as_secs_f32()).min(1.0);
+		let check_alpha = 1.0 - fade;
+		Some(QueueTrackFeedback {
+			action: *action,
+			glow,
+			check_alpha,
+		})
+	}
+
+	pub(crate) fn is_active(&self, now: Instant) -> bool {
+		let pulses_active = (
+			self
+			. pulses
+			. iter()
+			. any(|started| feedback_within(*started, now, QUEUE_PULSE_DURATION))
+		);
+		let track_active = (
+			self
+			. confirmed_track
+			. as_ref()
+			. is_some_and(|(_, _, started)| {
+				feedback_within(*started, now, QUEUE_TRACK_FEEDBACK_DURATION)
+			})
+		);
+		pulses_active || track_active
+	}
+}
+
+fn feedback_within(started: Instant, now: Instant, duration: Duration) -> bool {
+	now.saturating_duration_since(started) <= duration + QUEUE_FEEDBACK_SETTLE_GRACE
+}
+
+fn queue_grew(previous_len: usize, next_len: usize) -> bool {
+	next_len > previous_len
+}
 
 impl Ui {
 	pub fn new(
@@ -397,6 +502,7 @@ impl Ui {
 			remote_form_error: None,
 			last_caret_toggle: Instant::now(),
 			snapshot_received_at: Instant::now(),
+			queue_feedback: QueueFeedback::default(),
 		}
 	}
 
@@ -415,6 +521,7 @@ impl Ui {
 	}
 
 	pub fn set_snapshot(&mut self, snapshot: Arc<AppSnapshot>) {
+		let previous_queue_len = self.snapshot.queue.items.len();
 		let previous_location = self.snapshot.explorer.location.clone();
 		let new_location = snapshot.explorer.location.clone();
 		if previous_location != new_location {
@@ -461,7 +568,11 @@ impl Ui {
 			}
 		}
 		self.snapshot = snapshot;
-		self.snapshot_received_at = Instant::now();
+		let now = Instant::now();
+		self.snapshot_received_at = now;
+		if queue_grew(previous_queue_len, self.snapshot.queue.items.len()) {
+			self.queue_feedback.record_pulse(now);
+		}
 		if self.clear_queue_confirm && clear_queue_prompt(&self.snapshot).is_none() {
 			self.clear_queue_confirm = false;
 		}
@@ -508,6 +619,7 @@ impl Ui {
 		self.snapshot.playback.status == PlaybackStatus::Playing
 		|| self.focused.is_some()
 		|| self.active.is_some()
+		|| self.queue_feedback.is_active(Instant::now())
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
@@ -1057,12 +1169,19 @@ impl Ui {
 		self.focused = None;
 	}
 
-	fn track_action(&self, index: usize, action: TrackMenuAction) {
+	fn record_track_confirmation(&mut self, track_id: &str, action: TrackMenuAction) {
+		self
+		. queue_feedback
+		. record_track_feedback(track_id, action, Instant::now());
+	}
+
+	fn track_action(&mut self, index: usize, action: TrackMenuAction) {
 		let Some(
 			track,
 		) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
 			return;
 		};
+		self.record_track_confirmation(&track.id, action);
 		match action {
 			TrackMenuAction::PlayNow => self.engine.send(Command::PlayNow { track }),
 			TrackMenuAction::PlayNext => self.engine.send(Command::PlayNext { track }),
@@ -1239,16 +1358,22 @@ impl Ui {
 			}
 			Action::ContextPlayNow => {
 				if let Some(menu) = self.context_menu.take() {
+					self.record_track_confirmation(&menu.track.id, TrackMenuAction::PlayNow);
 					self.engine.send(Command::PlayNow { track: menu.track });
 				}
 			}
 			Action::ContextPlayNext => {
 				if let Some(menu) = self.context_menu.take() {
+					self.record_track_confirmation(&menu.track.id, TrackMenuAction::PlayNext);
 					self.engine.send(Command::PlayNext { track: menu.track });
 				}
 			}
 			Action::ContextAddToQueue => {
 				if let Some(menu) = self.context_menu.take() {
+					self.record_track_confirmation(
+						&menu.track.id,
+						TrackMenuAction::AddToQueue,
+					);
 					self.engine.send(Command::AddToQueue { track: menu.track });
 				}
 			}
@@ -1415,7 +1540,8 @@ impl Ui {
 
 }
 
-enum TrackMenuAction {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackMenuAction {
 	PlayNow,
 	PlayNext,
 	AddToQueue,
@@ -1498,6 +1624,91 @@ mod tests {
 		assert_eq!(clear_queue_prompt(&snapshot), Some(playing.to_string()));
 		snapshot.queue.items.truncate(1);
 		assert_eq!(clear_queue_prompt(&snapshot), None);
+	}
+
+	#[test]
+	fn queue_pulses_stack_and_expire() {
+		let start = Instant::now();
+		let mut feedback = QueueFeedback::default();
+		assert!(!feedback.is_active(start));
+		feedback.record_pulse(start);
+		assert_eq!(feedback.pulse_progress(start), vec![0.0]);
+		assert!(feedback.is_active(start));
+		let mid = start + Duration::from_millis(260);
+		let progress = feedback.pulse_progress(mid);
+		assert_eq!(progress.len(), 1);
+		assert!((progress[0] - 0.5).abs() < 0.001);
+		feedback.record_pulse(start + Duration::from_millis(100));
+		feedback.record_pulse(start + Duration::from_millis(200));
+		feedback.record_pulse(start + Duration::from_millis(300));
+		let progress = feedback.pulse_progress(start + Duration::from_millis(300));
+		assert_eq!(progress.len(), 3);
+		assert!((progress[0] - 200.0 / 520.0).abs() < 0.01);
+		assert!((progress[1] - 100.0 / 520.0).abs() < 0.01);
+		assert_eq!(progress[2], 0.0);
+		let settled = (
+			start + Duration::from_millis(300) + QUEUE_PULSE_DURATION
+				+ QUEUE_FEEDBACK_SETTLE_GRACE
+				+ Duration::from_millis(1)
+		);
+		assert!(!feedback.is_active(settled));
+		assert!(feedback.pulse_progress(settled).is_empty());
+	}
+
+	#[test]
+	fn queue_track_confirmation_fades_and_expires() {
+		let start = Instant::now();
+		let mut feedback = QueueFeedback::default();
+		feedback.record_track_feedback("track-a", TrackMenuAction::PlayNext, start);
+		let initial = feedback.track_feedback("track-a", start).unwrap();
+		assert_eq!(initial.action, TrackMenuAction::PlayNext);
+		assert_eq!(initial.glow, 1.0);
+		assert_eq!(initial.check_alpha, 1.0);
+		assert!(feedback.track_feedback("track-b", start).is_none());
+		assert!(feedback.is_active(start));
+		let after_glow = start + QUEUE_TRACK_GLOW_DURATION;
+		assert_eq!(
+			feedback.track_feedback("track-a", after_glow).unwrap().glow,
+			0.0,
+		);
+		let fading = start + QUEUE_TRACK_CHECK_HOLD + Duration::from_millis(150);
+		let mid = feedback.track_feedback("track-a", fading).unwrap();
+		assert!((mid.check_alpha - 0.5).abs() < 0.01);
+		assert!(feedback.is_active(fading));
+		let expired = (
+			start + QUEUE_TRACK_FEEDBACK_DURATION + QUEUE_FEEDBACK_SETTLE_GRACE
+				+ Duration::from_millis(1)
+		);
+		assert!(!feedback.is_active(expired));
+		assert!(feedback.track_feedback("track-a", expired).is_none());
+	}
+
+	#[test]
+	fn queue_track_confirmation_tracks_the_latest_action() {
+		let start = Instant::now();
+		let mut feedback = QueueFeedback::default();
+		for action in [
+			TrackMenuAction::PlayNow,
+			TrackMenuAction::PlayNext,
+			TrackMenuAction::AddToQueue,
+		] {
+			feedback.record_track_feedback("track-a", action, start);
+			assert_eq!(feedback.track_feedback("track-a", start).unwrap().action, action);
+		}
+		feedback.record_track_feedback("track-a", TrackMenuAction::PlayNow, start);
+		assert_eq!(
+			feedback.track_feedback("track-a", start).unwrap().action,
+			TrackMenuAction::PlayNow,
+		);
+	}
+
+	#[test]
+	fn queue_growth_requires_a_higher_item_count() {
+		assert!(!queue_grew(0, 0));
+		assert!(queue_grew(0, 1));
+		assert!(queue_grew(2, 4));
+		assert!(!queue_grew(2, 2));
+		assert!(!queue_grew(3, 2));
 	}
 
 	#[test]
