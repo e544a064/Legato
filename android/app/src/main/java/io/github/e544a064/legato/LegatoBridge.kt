@@ -1,6 +1,9 @@
 package io.github.e544a064.legato
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.Color
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -8,6 +11,15 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.Log
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,6 +38,34 @@ object LegatoBridge {
 	private var activityRef: WeakReference<MainActivity>? = null
 	@Volatile
 	private var appContext: Context? = null
+	private var textField: EditText? = null
+	private var textFieldKey: String? = null
+	private var suppressTextEvents = false
+	private var reportedText: String? = null
+	private var reportedSelectionStart = -1
+	private var reportedSelectionEnd = -1
+	private var activeTextKey: String? = null
+	private var activeTextActivation = -1L
+	private val selectionPoll = object : Runnable {
+		override fun run() {
+			val edit = textField
+			val key = textFieldKey
+			if (edit != null && key != null && edit.visibility == android.view.View.VISIBLE) {
+				val text = edit.text.toString()
+				if (
+					text != reportedText
+					|| edit.selectionStart != reportedSelectionStart
+					|| edit.selectionEnd != reportedSelectionEnd
+				) {
+					reportedText = text
+					reportedSelectionStart = edit.selectionStart
+					reportedSelectionEnd = edit.selectionEnd
+					nativeTextChanged(key, text, edit.selectionStart, edit.selectionEnd)
+				}
+			}
+			mainHandler.postDelayed(this, 100L)
+		}
+	}
 
 	@JvmStatic
 	external fun nativeInit()
@@ -39,6 +79,33 @@ object LegatoBridge {
 	external fun nativeActivityDestroyed()
 	@JvmStatic
 	external fun nativeSafTreePicked(uri: String)
+	@JvmStatic
+	external fun nativeTextChanged(key: String, text: String, selectionStart: Int, selectionEnd: Int)
+	@JvmStatic
+	external fun nativeTextSubmit(key: String)
+
+	@JvmStatic
+	fun debugLog(message: String) {
+		Log.d("Legato", message)
+	}
+
+	@JvmStatic
+	fun readClipboard(): String {
+		val context = context() ?: return ""
+		val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+		val clip = manager.primaryClip ?: return ""
+		if (clip.itemCount == 0) {
+			return ""
+		}
+		return clip.getItemAt(0).coerceToText(context)?.toString() ?: ""
+	}
+
+	@JvmStatic
+	fun writeClipboard(text: String) {
+		val context = context() ?: return
+		val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+		manager.setPrimaryClip(ClipData.newPlainText("Legato", text))
+	}
 
 	fun attachActivity(activity: MainActivity) {
 		activityRef = WeakReference(activity)
@@ -108,9 +175,9 @@ object LegatoBridge {
 			val insets = view.rootWindowInsets ?: return "0,0,0,0"
 			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
 				val bars = insets.getInsets(
-					android.view.WindowInsets.Type.systemBars()
-					or android.view.WindowInsets.Type.displayCutout()
-					or android.view.WindowInsets.Type.ime()
+					WindowInsets.Type.systemBars()
+					or WindowInsets.Type.displayCutout()
+					or WindowInsets.Type.ime()
 				)
 				"${bars.left},${bars.top},${bars.right},${bars.bottom}"
 			} else {
@@ -124,19 +191,147 @@ object LegatoBridge {
 	}
 
 	@JvmStatic
-	fun showKeyboard(visible: Boolean) {
+	fun setTextFieldInfo(json: String) {
 		mainHandler.post {
 			val activity = activityRef?.get() ?: return@post
-			val view = activity.window?.decorView ?: return@post
-			val manager = activity.getSystemService(Context.INPUT_METHOD_SERVICE)
-				as? InputMethodManager ?: return@post
-			if (visible) {
-				view.requestFocus()
-				manager.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+			val info = try {
+				JSONObject(json)
+			} catch (_: Exception) {
+				return@post
+			}
+			if (!info.optBoolean("active", false)) {
+				Log.d("Legato", "text field inactive")
+				clearTextField()
+				return@post
+			}
+			val edit = ensureTextField(activity)
+			val key = info.optString("key")
+			if (key.isNullOrEmpty()) {
+				clearTextField()
+				return@post
+			}
+			val density = activity.resources.displayMetrics.density.coerceAtLeast(0.25f)
+			val params = edit.layoutParams as? FrameLayout.LayoutParams ?: return@post
+			params.leftMargin = (info.optDouble("x", 0.0) * density).toInt()
+			params.topMargin = (info.optDouble("y", 0.0) * density).toInt()
+			params.width = (info.optDouble("width", 0.0) * density).toInt().coerceAtLeast(1)
+			params.height = (info.optDouble("height", 0.0) * density).toInt().coerceAtLeast(1)
+			edit.layoutParams = params
+
+			val secret = info.optBoolean("secret", false)
+			val url = info.optBoolean("url", false)
+			val inputType = if (secret) {
+				InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+			} else if (url) {
+				InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
 			} else {
-				manager.hideSoftInputFromWindow(view.windowToken, 0)
+				InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_NORMAL
+			}
+			val text = info.optString("text")
+			suppressTextEvents = true
+			textFieldKey = key
+			if (edit.inputType != inputType) {
+				edit.inputType = inputType
+			}
+			if (edit.imeOptions != EditorInfo.IME_ACTION_DONE) {
+				edit.imeOptions = EditorInfo.IME_ACTION_DONE
+			}
+			edit.hint = info.optString("placeholder")
+			if (edit.text.toString() != text) {
+				edit.setText(text)
+			}
+			val start = info.optInt("selection_start", text.length).coerceIn(0, text.length)
+			val end = info.optInt("selection_end", start).coerceIn(start, text.length)
+			if (edit.selectionStart != start || edit.selectionEnd != end) {
+				edit.setSelection(start, end)
+			}
+			reportedText = text
+			reportedSelectionStart = start
+			reportedSelectionEnd = end
+			suppressTextEvents = false
+			mainHandler.removeCallbacks(selectionPoll)
+			mainHandler.post(selectionPoll)
+			edit.visibility = android.view.View.VISIBLE
+			edit.bringToFront()
+			val activation = info.optLong("activation", -1L)
+			if (key != activeTextKey || activation != activeTextActivation) {
+				activeTextKey = key
+				activeTextActivation = activation
+				edit.requestFocus()
+				val manager = activity.getSystemService(Context.INPUT_METHOD_SERVICE)
+					as? InputMethodManager
+				manager?.showSoftInput(edit, 0)
+				Log.d("Legato", "text field activate key=$key")
 			}
 		}
+	}
+
+	@JvmStatic
+	fun clearTextField() {
+		mainHandler.post {
+			Log.d("Legato", "clear text field")
+			val edit = textField ?: return@post
+			suppressTextEvents = true
+			val manager = context()?.getSystemService(Context.INPUT_METHOD_SERVICE)
+				as? InputMethodManager
+			manager?.hideSoftInputFromWindow(edit.windowToken, 0)
+			edit.clearFocus()
+			edit.visibility = android.view.View.GONE
+			textFieldKey = null
+			reportedText = null
+			reportedSelectionStart = -1
+			reportedSelectionEnd = -1
+			activeTextKey = null
+			activeTextActivation = -1L
+			suppressTextEvents = false
+			mainHandler.removeCallbacks(selectionPoll)
+		}
+	}
+
+	private fun ensureTextField(activity: MainActivity): EditText {
+		textField?.let { existing ->
+			if (existing.parent != null) {
+				return existing
+			}
+		}
+		val root = activity.window?.decorView as? ViewGroup ?: throw IllegalStateException("No decor view")
+		val edit = EditText(activity).apply {
+			setBackgroundColor(Color.TRANSPARENT)
+			setTextColor(Color.TRANSPARENT)
+			setHintTextColor(Color.TRANSPARENT)
+			setHint("")
+			setPadding(0, 0, 0, 0)
+			isFocusable = true
+			isFocusableInTouchMode = true
+			setSingleLine(true)
+			imeOptions = EditorInfo.IME_ACTION_DONE
+			visibility = android.view.View.GONE
+			addTextChangedListener(object : TextWatcher {
+				override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+				override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+				override fun afterTextChanged(s: Editable?) {
+					if (suppressTextEvents) {
+						return
+					}
+					val key = textFieldKey ?: return
+					val value = s?.toString() ?: ""
+					nativeTextChanged(key, value, selectionStart, selectionEnd)
+				}
+			})
+			setOnEditorActionListener { _, _, _ ->
+				textFieldKey?.let { nativeTextSubmit(it) }
+				true
+			}
+		}
+		root.addView(
+			edit,
+			FrameLayout.LayoutParams(
+				FrameLayout.LayoutParams.WRAP_CONTENT,
+				FrameLayout.LayoutParams.WRAP_CONTENT
+			)
+		)
+		textField = edit
+		return edit
 	}
 
 	@JvmStatic

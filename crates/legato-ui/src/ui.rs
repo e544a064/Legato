@@ -57,9 +57,38 @@ pub struct UiInsets {
 	pub left: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformRequest {
 	PickSafFolder,
+	ReadClipboard,
+	WriteClipboard(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFieldInfo {
+	pub key: &'static str,
+	pub x: f32,
+	pub y: f32,
+	pub width: f32,
+	pub height: f32,
+	pub text: String,
+	pub placeholder: String,
+	pub selection_start: usize,
+	pub selection_end: usize,
+	pub secret: bool,
+	pub url: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextSelection {
+	start: usize,
+	end: usize,
+}
+
+impl TextSelection {
+	fn collapsed(at: usize) -> Self {
+		Self { start: at, end: at }
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +119,17 @@ pub enum UiInput {
 	Key { key: KeyInput, ctrl: bool, shift: bool, repeat: bool },
 	Text(String),
 	Paste(String),
+	TextFieldChanged {
+		key: String,
+		text: String,
+		selection_start: usize,
+		selection_end: usize,
+	},
+	TextFieldSubmit {
+		key: String,
+	},
+	SelectAll,
+	DeleteSelection,
 	FocusLost,
 }
 
@@ -146,6 +186,33 @@ pub(crate) enum Field {
 	CacheDir,
 }
 
+impl Field {
+	pub(crate) fn key(self) -> &'static str {
+		match self {
+			Self::AddFolder => "add_folder",
+			Self::RemoteName => "remote_name",
+			Self::RemoteUrl => "remote_url",
+			Self::RemoteFolder => "remote_folder",
+			Self::RemoteUsername => "remote_username",
+			Self::RemotePassword => "remote_password",
+			Self::CacheDir => "cache_dir",
+		}
+	}
+
+	pub(crate) fn from_key(key: &str) -> Option<Self> {
+		match key {
+			"add_folder" => Some(Self::AddFolder),
+			"remote_name" => Some(Self::RemoteName),
+			"remote_url" => Some(Self::RemoteUrl),
+			"remote_folder" => Some(Self::RemoteFolder),
+			"remote_username" => Some(Self::RemoteUsername),
+			"remote_password" => Some(Self::RemotePassword),
+			"cache_dir" => Some(Self::CacheDir),
+			_ => None,
+		}
+	}
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteForm {
 	pub id: Option<String>,
@@ -174,6 +241,12 @@ pub(crate) struct ContextMenu {
 	pub x: f32,
 	pub y: f32,
 	pub track: Track,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextFieldMenu {
+	pub x: f32,
+	pub y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +289,11 @@ pub(crate) enum Action {
 	ContextPlayNext,
 	ContextAddToQueue,
 	DismissMenu,
+	TextMenuPaste,
+	TextMenuSelectAll,
+	TextMenuCopy,
+	TextMenuCut,
+	DismissTextMenu,
 	SelectQueue(u64),
 	QueueActivate(u64),
 	QueueRemove(u64),
@@ -409,6 +487,11 @@ pub struct Ui {
 	pub(crate) layout_mode: UiLayout,
 	pub(crate) insets: UiInsets,
 	pub(crate) platform_requests: Vec<PlatformRequest>,
+	pub(crate) text_fields: Vec<TextFieldInfo>,
+	pub(crate) text_selections: HashMap<Field, TextSelection>,
+	pub(crate) text_field_leading: HashMap<Field, usize>,
+	pub(crate) text_activation: u64,
+	pub(crate) text_menu: Option<TextFieldMenu>,
 	touch_pending: Option<TouchPending>,
 	touch_scroll: Option<TouchScroll>,
 	touch_inertia: Option<ScrollInertia>,
@@ -606,6 +689,11 @@ impl Ui {
 			layout_mode: UiLayout::Desktop,
 			insets: UiInsets::default(),
 			platform_requests: Vec::new(),
+			text_fields: Vec::new(),
+			text_selections: HashMap::new(),
+			text_field_leading: HashMap::new(),
+			text_activation: 0,
+			text_menu: None,
 			touch_pending: None,
 			touch_scroll: None,
 			touch_inertia: None,
@@ -640,8 +728,19 @@ impl Ui {
 		self.layout_mode = layout_mode;
 	}
 
-	pub fn set_insets(&mut self, insets: UiInsets) {
+	pub fn recreate_painter(
+		&mut self,
+		device: &wgpu::Device,
+		queue: &wgpu::Queue,
+		format: wgpu::TextureFormat,
+	) {
+		self.painter = Painter::new(device, queue, format);
+	}
+
+	pub fn set_insets(&mut self, insets: UiInsets) -> bool {
+		let changed = self.insets != insets;
 		self.insets = insets;
+		changed
 	}
 
 	pub fn take_platform_requests(&mut self) -> Vec<PlatformRequest> {
@@ -848,6 +947,22 @@ impl Ui {
 					self.paste_focused_text(&text);
 				}
 			}
+			UiInput::TextFieldChanged { key, text, selection_start, selection_end } => {
+				self.apply_text_field_change(&key, text, selection_start, selection_end);
+			}
+			UiInput::TextFieldSubmit { key } => {
+				if let Some(field) = Field::from_key(&key) {
+					if self.focused == Some(field) {
+						self.submit_field(field);
+					}
+				}
+			}
+			UiInput::SelectAll => {
+				self.select_all_focused();
+			}
+			UiInput::DeleteSelection => {
+				self.delete_focused_selection();
+			}
 			UiInput::FocusLost => {
 				self.focused = None;
 			}
@@ -856,6 +971,43 @@ impl Ui {
 
 	pub fn wants_text_input(&self) -> bool {
 		self.focused.is_some()
+	}
+
+	pub fn focused_text_field(&self) -> Option<TextFieldInfo> {
+		let focused = self.focused?;
+		self
+		. text_fields
+		. iter()
+		. find(|field| field.key == focused.key())
+		. cloned()
+	}
+
+	pub fn selected_text(&self) -> Option<String> {
+		let field = self.focused?;
+		let value = self.focused_value(field)?;
+		let selection = self.selection(field, value.len());
+		Some(value[selection.start..selection.end].to_string())
+	}
+
+	fn activate_text_field(&mut self, field: Field) {
+		self.focused = Some(field);
+		self.text_activation = self.text_activation.wrapping_add(1);
+		self.last_caret_toggle = Instant::now();
+	}
+
+	pub fn text_activation(&self) -> u64 {
+		self.text_activation
+	}
+
+	fn has_text_selection(&self) -> bool {
+		let Some(field) = self.focused else {
+			return false;
+		};
+		let Some(value) = self.focused_value(field) else {
+			return false;
+		};
+		let selection = self.selection(field, value.len());
+		selection.start != selection.end
 	}
 
 	pub fn current_screen(&self) -> UiScreen {
@@ -881,6 +1033,10 @@ impl Ui {
 			self.clear_queue_confirm = false;
 			return true;
 		}
+		if self.text_menu.is_some() {
+			self.text_menu = None;
+			return true;
+		}
 		if self.context_menu.is_some() {
 			self.context_menu = None;
 			return true;
@@ -889,10 +1045,12 @@ impl Ui {
 			self.remote_form = None;
 			self.remote_form_error = None;
 			self.focused = None;
+			self.text_menu = None;
 			return true;
 		}
 		if self.focused.is_some() {
 			self.focused = None;
+			self.text_menu = None;
 			return true;
 		}
 		match self.view {
@@ -996,6 +1154,7 @@ impl Ui {
 		};
 		let start_position = self.scroll_position(area.target);
 		let now = Instant::now();
+		self.text_menu = None;
 		self.touch_scroll = Some(TouchScroll {
 			target: area.target,
 			max_scroll: area.max_scroll,
@@ -1056,9 +1215,17 @@ impl Ui {
 		}
 		if let Some(hotspot) = pending.hotspot {
 			self.pointer = pending.start;
+			let text_field = match &hotspot.action {
+				Action::Focus(field) => Some(*field),
+				_ => None,
+			};
 			self.dispatch_touch_tap(hotspot.action);
+			if let Some(field) = text_field {
+				self.place_caret_from_tap(field, pending.start.0);
+			}
 		} else {
 			self.focused = None;
+			self.text_menu = None;
 			if self.context_menu.is_some() {
 				self.context_menu = None;
 			}
@@ -1115,7 +1282,18 @@ impl Ui {
 			if let Some(pending) = self.touch_pending.as_mut() {
 				pending.long_press_fired = true;
 			}
-			self.open_context_menu(x, y);
+			let field = self.topmost_hotspot(x, y).and_then(|hotspot| match &hotspot.action {
+				Action::Focus(field) => Some(*field),
+				_ => None,
+			});
+			if let Some(field) = field {
+				self.context_menu = None;
+				self.activate_text_field(field);
+				self.text_menu = Some(TextFieldMenu { x, y });
+				self.last_click = None;
+			} else {
+				self.open_context_menu(x, y);
+			}
 		}
 		let Some(mut inertia) = self.touch_inertia.take() else {
 			return;
@@ -1226,6 +1404,7 @@ impl Ui {
 		}
 		let Some(hotspot) = self.topmost_hotspot(x, y).cloned() else {
 			self.focused = None;
+			self.text_menu = None;
 			if self.context_menu.is_some() {
 				self.context_menu = None;
 			}
@@ -1286,7 +1465,14 @@ impl Ui {
 		} else {
 			self.last_click = None;
 		}
+		let text_field = match &hotspot.action {
+			Action::Focus(field) => Some(*field),
+			_ => None,
+		};
 		self.perform_action(hotspot.action);
+		if let Some(field) = text_field {
+			self.place_caret_from_tap(field, x);
+		}
 	}
 
 	fn update_pointer_interactions(&mut self, x: f32, y: f32) {
@@ -1414,6 +1600,18 @@ impl Ui {
 		self.set_scroll_position(area.target, current + delta, area.max_scroll);
 	}
 
+	fn focused_value(&self, field: Field) -> Option<&str> {
+		match field {
+			Field::AddFolder => Some(&self.folder_input),
+			Field::CacheDir => Some(&self.cache_dir_input),
+			Field::RemoteName => self.remote_form.as_ref().map(|form| form.name.as_str()),
+			Field::RemoteUrl => self.remote_form.as_ref().map(|form| form.url.as_str()),
+			Field::RemoteFolder => self.remote_form.as_ref().map(|form| form.folder.as_str()),
+			Field::RemoteUsername => self.remote_form.as_ref().map(|form| form.username.as_str()),
+			Field::RemotePassword => self.remote_form.as_ref().map(|form| form.password.as_str()),
+		}
+	}
+
 	fn focused_value_mut(&mut self, field: Field) -> Option<&mut String> {
 		match field {
 			Field::AddFolder => Some(&mut self.folder_input),
@@ -1426,25 +1624,244 @@ impl Ui {
 		}
 	}
 
-	fn append_focused_text(&mut self, text: &str) {
-		let Some(field) = self.focused else {
-			return;
-		};
-		let filtered = sanitize_single_line_text(text);
-		if filtered.is_empty() {
-			return;
-		}
-		if let Some(value) = self.focused_value_mut(field) {
-			value.push_str(&filtered);
-			if matches!(field, Field::RemoteUrl | Field::RemoteFolder) {
-				self.remote_form_error = None;
-			}
-			self.last_caret_toggle = Instant::now();
+	fn selection(&self, field: Field, len: usize) -> TextSelection {
+		let selection = (
+			self
+			. text_selections
+			. get(&field)
+			. copied()
+			. unwrap_or_else(|| TextSelection::collapsed(len))
+		);
+		let end = clamp_index(selection.end, len);
+		let start = clamp_index(selection.start, end);
+		TextSelection { start, end }
+	}
+
+	fn set_selection(&mut self, field: Field, selection: TextSelection, len: usize) {
+		let end = clamp_index(selection.end, len);
+		let start = clamp_index(selection.start, end);
+		self.text_selections.insert(field, TextSelection { start, end });
+		self.last_caret_toggle = Instant::now();
+	}
+
+	fn clear_field_error(&mut self, field: Field) {
+		if matches!(field, Field::RemoteUrl | Field::RemoteFolder) {
+			self.remote_form_error = None;
 		}
 	}
 
+	fn apply_text_field_change(
+		&mut self,
+		key: &str,
+		text: String,
+		selection_start: usize,
+		selection_end: usize,
+	) {
+		let Some(field) = Field::from_key(key) else {
+			return;
+		};
+		if self.focused != Some(field) {
+			return;
+		}
+		let filtered = sanitize_single_line_text(&text);
+		let start = clamp_index(utf16_to_byte(&filtered, selection_start), filtered.len());
+		let end = clamp_index(utf16_to_byte(&filtered, selection_end), filtered.len());
+		if let Some(value) = self.focused_value_mut(field) {
+			*value = filtered;
+		}
+		self.set_selection(field, TextSelection { start: start.min(end), end }, end);
+		self.clear_field_error(field);
+	}
+
+	fn replace_focused_text(&mut self, text: &str) {
+		let Some(field) = self.focused else {
+			return;
+		};
+		let len = (
+			self
+			. focused_value(field)
+			. map(str::len)
+			. unwrap_or(0)
+		);
+		let selection = self.selection(field, len);
+		let filtered = sanitize_single_line_text(text);
+		if let Some(value) = self.focused_value_mut(field) {
+			value.replace_range(selection.start..selection.end, &filtered);
+		}
+		let caret = selection.start + filtered.len();
+		self.set_selection(field, TextSelection::collapsed(caret), caret);
+		self.clear_field_error(field);
+	}
+
+	fn delete_focused_text(&mut self, backwards: bool) {
+		let Some(field) = self.focused else {
+			return;
+		};
+		let value = (
+			self
+			. focused_value(field)
+			. map(str::to_string)
+			. unwrap_or_default()
+		);
+		let selection = self.selection(field, value.len());
+		let (start, end) = if selection.start != selection.end {
+			(selection.start, selection.end)
+		} else if backwards {
+			(prev_char_boundary(&value, selection.end), selection.end)
+		} else {
+			(selection.end, next_char_boundary(&value, selection.end))
+		};
+		if start == end {
+			return;
+		}
+		if let Some(value) = self.focused_value_mut(field) {
+			value.replace_range(start..end, "");
+		}
+		self.set_selection(field, TextSelection::collapsed(start), start);
+		self.clear_field_error(field);
+	}
+
+	fn move_focused_caret(&mut self, key: KeyInput, extend: bool) {
+		let Some(field) = self.focused else {
+			return;
+		};
+		let value = (
+			self
+			. focused_value(field)
+			. map(str::to_string)
+			. unwrap_or_default()
+		);
+		let selection = self.selection(field, value.len());
+		let target = match key {
+			KeyInput::Left => prev_char_boundary(&value, selection.end),
+			KeyInput::Right => next_char_boundary(&value, selection.end),
+			KeyInput::Home => 0,
+			KeyInput::End => value.len(),
+			_ => return,
+		};
+		let next = if extend {
+			TextSelection { start: selection.start, end: target }
+		} else {
+			TextSelection::collapsed(target)
+		};
+		self.set_selection(field, next, value.len());
+	}
+
+	fn place_caret_from_tap(&mut self, field: Field, x: f32) {
+		let Some(info) = (
+			self
+			. text_fields
+			. iter()
+			. find(|info| info.key == field.key())
+			. cloned()
+		) else {
+			return;
+		};
+		let value = (
+			self
+			. focused_value(field)
+			. map(str::to_string)
+			. unwrap_or_default()
+		);
+		let display = if info.secret {
+			"\u{2022}".repeat(value.chars().count())
+		} else {
+			value.clone()
+		};
+		let leading_chars = (
+			self
+			. text_field_leading
+			. get(&field)
+			. copied()
+			. unwrap_or(0)
+		);
+		let leading_byte = (
+			display
+			. char_indices()
+			. nth(leading_chars)
+			. map(|(index, _)| index)
+			. unwrap_or(display.len())
+		);
+		let weight = crate::theme::w400();
+		let target_x = x - (info.x + 12.0);
+		let mut caret_offset = display.len() - leading_byte;
+		let mut best_distance = f32::MAX;
+		for (offset, _) in display[leading_byte..].char_indices() {
+			let width = (
+				self
+				. painter
+				. measure_text(&display[leading_byte..leading_byte + offset], 14.0, weight)
+			);
+			let distance = (width - target_x).abs();
+			if distance < best_distance {
+				best_distance = distance;
+				caret_offset = offset;
+			}
+		}
+		let end_width = (
+			self
+			. painter
+			. measure_text(&display[leading_byte..], 14.0, weight)
+		);
+		if (end_width - target_x).abs() < best_distance {
+			caret_offset = display.len() - leading_byte;
+		}
+		let caret_chars = (
+			leading_chars
+			+ display[leading_byte..leading_byte + caret_offset]
+			. chars()
+			. count()
+		);
+		let caret_byte = (
+			value
+			. char_indices()
+			. nth(caret_chars)
+			. map(|(index, _)| index)
+			. unwrap_or(value.len())
+		);
+		self.set_selection(field, TextSelection::collapsed(caret_byte), value.len());
+	}
+
+	fn select_all_focused(&mut self) {
+		let Some(field) = self.focused else {
+			return;
+		};
+		let len = (
+			self
+			. focused_value(field)
+			. map(str::len)
+			. unwrap_or(0)
+		);
+		self.set_selection(field, TextSelection { start: 0, end: len }, len);
+	}
+
+	fn delete_focused_selection(&mut self) {
+		let Some(field) = self.focused else {
+			return;
+		};
+		let len = (
+			self
+			. focused_value(field)
+			. map(str::len)
+			. unwrap_or(0)
+		);
+		let selection = self.selection(field, len);
+		if selection.start == selection.end {
+			return;
+		}
+		if let Some(value) = self.focused_value_mut(field) {
+			value.replace_range(selection.start..selection.end, "");
+		}
+		self.set_selection(field, TextSelection::collapsed(selection.start), selection.start);
+		self.clear_field_error(field);
+	}
+
+	fn append_focused_text(&mut self, text: &str) {
+		self.replace_focused_text(text);
+	}
+
 	fn paste_focused_text(&mut self, text: &str) {
-		self.append_focused_text(text);
+		self.replace_focused_text(text);
 	}
 
 	fn field_tab_order(&self) -> Vec<Field> {
@@ -1488,12 +1905,15 @@ impl Ui {
 			}
 			None => if backwards { order.len() - 1 } else { 0 },
 		};
-		self.focused = Some(order[next]);
-		self.last_caret_toggle = Instant::now();
+		self.activate_text_field(order[next]);
 	}
 
 	fn handle_key(&mut self, key: KeyInput, ctrl: bool, shift: bool, repeat: bool) {
 		if let Some(field) = self.focused {
+			if ctrl && key == KeyInput::Character("a".to_string()) {
+				self.select_all_focused();
+				return;
+			}
 			match key {
 				KeyInput::Character(text) if !ctrl => {
 					self.append_focused_text(&text);
@@ -1502,13 +1922,13 @@ impl Ui {
 					self.append_focused_text(" ");
 				}
 				KeyInput::Backspace => {
-					if let Some(value) = self.focused_value_mut(field) {
-						value.pop();
-					}
-					if matches!(field, Field::RemoteUrl | Field::RemoteFolder) {
-						self.remote_form_error = None;
-					}
-					self.last_caret_toggle = Instant::now();
+					self.delete_focused_text(true);
+				}
+				KeyInput::Delete => {
+					self.delete_focused_text(false);
+				}
+				KeyInput::Left | KeyInput::Right | KeyInput::Home | KeyInput::End => {
+					self.move_focused_caret(key, shift);
 				}
 				KeyInput::Enter => {
 					self.submit_field(field);
@@ -1663,6 +2083,7 @@ impl Ui {
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
 		self.context_menu = None;
+		self.text_menu = None;
 		self.focused = None;
 	}
 
@@ -1673,6 +2094,7 @@ impl Ui {
 		self.view = MainView::Queue;
 		self.pending_explorer_reveal = None;
 		self.context_menu = None;
+		self.text_menu = None;
 		self.focused = None;
 	}
 
@@ -1683,6 +2105,7 @@ impl Ui {
 		self.view = MainView::Sources;
 		self.pending_explorer_reveal = None;
 		self.context_menu = None;
+		self.text_menu = None;
 		self.focused = None;
 	}
 
@@ -1692,6 +2115,7 @@ impl Ui {
 			self.explorer_scroll_memory.restore_scroll(location)
 		});
 		self.context_menu = None;
+		self.text_menu = None;
 		self.focused = None;
 	}
 
@@ -1719,7 +2143,7 @@ impl Ui {
 		let form = self.remote_form.clone()?;
 		if form.url.trim().is_empty() {
 			self.remote_form_error = Some("Enter the WebDAV address first.".to_string());
-			self.focused = Some(Field::RemoteUrl);
+			self.activate_text_field(Field::RemoteUrl);
 			return None;
 		}
 		let normalized_folder = form.folder.replace('\\', "/");
@@ -1727,7 +2151,7 @@ impl Ui {
 			self.remote_form_error = Some(
 				"Folder paths cannot contain “.” or “..” segments.".to_string(),
 			);
-			self.focused = Some(Field::RemoteFolder);
+			self.activate_text_field(Field::RemoteFolder);
 			return None;
 		}
 		self.remote_form_error = None;
@@ -1839,15 +2263,13 @@ impl Ui {
 			Action::ShowSettings { tab } => self.open_settings(tab),
 			Action::SidebarAddLocal => {
 				self.open_settings(SettingsTab::Folders);
-				self.focused = Some(Field::AddFolder);
-				self.last_caret_toggle = Instant::now();
+				self.activate_text_field(Field::AddFolder);
 			}
 			Action::SidebarAddRemote => {
 				self.open_settings(SettingsTab::Connections);
 				self.remote_form = Some(RemoteForm::new());
 				self.remote_form_error = None;
-				self.focused = Some(Field::RemoteName);
-				self.last_caret_toggle = Instant::now();
+				self.activate_text_field(Field::RemoteName);
 			}
 			Action::SettingsTab(tab) => {
 				if self.settings_tab != tab {
@@ -1927,6 +2349,33 @@ impl Ui {
 			}
 			Action::DismissMenu => {
 				self.context_menu = None;
+			}
+			Action::TextMenuPaste => {
+				self.text_menu = None;
+				self.platform_requests.push(PlatformRequest::ReadClipboard);
+			}
+			Action::TextMenuSelectAll => {
+				self.select_all_focused();
+			}
+			Action::TextMenuCopy => {
+				self.text_menu = None;
+				if let Some(text) = self.selected_text() {
+					if !text.is_empty() {
+						self.platform_requests.push(PlatformRequest::WriteClipboard(text));
+					}
+				}
+			}
+			Action::TextMenuCut => {
+				self.text_menu = None;
+				if let Some(text) = self.selected_text() {
+					if !text.is_empty() {
+						self.platform_requests.push(PlatformRequest::WriteClipboard(text));
+					}
+				}
+				self.delete_focused_selection();
+			}
+			Action::DismissTextMenu => {
+				self.text_menu = None;
 			}
 			Action::SelectQueue(queue_id) => {
 				self.queue_selected = Some(queue_id);
@@ -2011,18 +2460,16 @@ impl Ui {
 				});
 			}
 			Action::Focus(field) => {
-				self.focused = Some(field);
-				self.last_caret_toggle = Instant::now();
+				self.activate_text_field(field);
 			}
 			Action::AddFolderSubmit => {
 				let path = self.folder_input.trim().to_string();
 				if path.is_empty() {
-					self.focused = Some(Field::AddFolder);
+					self.activate_text_field(Field::AddFolder);
 				} else {
 					self.engine.send(Command::AddLocalRoot { path });
 					self.folder_input.clear();
-					self.focused = Some(Field::AddFolder);
-					self.last_caret_toggle = Instant::now();
+					self.activate_text_field(Field::AddFolder);
 				}
 			}
 			Action::RemoveLocalRoot(id) => {
@@ -2031,8 +2478,7 @@ impl Ui {
 			Action::NewRemote => {
 				self.remote_form = Some(RemoteForm::new());
 				self.remote_form_error = None;
-				self.focused = Some(Field::RemoteName);
-				self.last_caret_toggle = Instant::now();
+				self.activate_text_field(Field::RemoteName);
 			}
 			Action::KoofrPreset => {
 				let form = self.remote_form.get_or_insert_with(RemoteForm::new);
@@ -2041,8 +2487,7 @@ impl Ui {
 				}
 				form.url = legato_engine::model::KOOFR_WEBDAV_URL.to_string();
 				self.remote_form_error = None;
-				self.focused = Some(Field::RemoteUsername);
-				self.last_caret_toggle = Instant::now();
+				self.activate_text_field(Field::RemoteUsername);
 			}
 			Action::EditRemote(id) => self.edit_remote(&id),
 			Action::RemoveRemote(id) => {
@@ -2110,16 +2555,14 @@ impl Ui {
 			Action::WelcomeAddFolder => {
 				self.open_settings(SettingsTab::Folders);
 				if self.layout_mode == UiLayout::Desktop {
-					self.focused = Some(Field::AddFolder);
-					self.last_caret_toggle = Instant::now();
+					self.activate_text_field(Field::AddFolder);
 				}
 			}
 			Action::WelcomeConnections => {
 				self.open_settings(SettingsTab::Connections);
 				self.remote_form = Some(RemoteForm::new());
 				self.remote_form_error = None;
-				self.focused = Some(Field::RemoteName);
-				self.last_caret_toggle = Instant::now();
+				self.activate_text_field(Field::RemoteName);
 			}
 		}
 	}
@@ -2190,9 +2633,102 @@ fn sanitize_single_line_text(text: &str) -> String {
 	text.chars().filter(|character| !character.is_control()).collect()
 }
 
+fn clamp_index(index: usize, len: usize) -> usize {
+	index.min(len)
+}
+
+fn prev_char_boundary(text: &str, index: usize) -> usize {
+	let mut at = clamp_index(index, text.len());
+	while at > 0 && !text.is_char_boundary(at) {
+		at -= 1;
+	}
+	if at == 0 {
+		0
+	} else {
+		text[..at].char_indices().next_back().map(|(position, _)| position).unwrap_or(0)
+	}
+}
+
+fn next_char_boundary(text: &str, index: usize) -> usize {
+	let at = clamp_index(index, text.len());
+	if at >= text.len() {
+		return text.len();
+	}
+	let mut boundary = at + 1;
+	while boundary < text.len() && !text.is_char_boundary(boundary) {
+		boundary += 1;
+	}
+	boundary.min(text.len())
+}
+
+pub(crate) fn byte_to_utf16(text: &str, byte_index: usize) -> usize {
+	let at = clamp_index(byte_index, text.len());
+	let mut byte = 0;
+	let mut units = 0;
+	for character in text.chars() {
+		if byte >= at {
+			break;
+		}
+		byte += character.len_utf8();
+		units += character.len_utf16();
+	}
+	units
+}
+
+fn utf16_to_byte(text: &str, utf16_index: usize) -> usize {
+	let mut units = 0;
+	for (position, character) in text.char_indices() {
+		if units >= utf16_index {
+			return position;
+		}
+		units += character.len_utf16();
+	}
+	text.len()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn utf16_offsets_round_trip_for_unicode_text() {
+		let text = "a\u{1f3b5}b\u{e9}";
+		for (byte, units) in [(0, 0), (1, 1), (5, 3), (6, 4), (8, 5)] {
+			assert_eq!(byte_to_utf16(text, byte), units);
+			assert_eq!(utf16_to_byte(text, units), byte);
+		}
+		assert_eq!(byte_to_utf16(text, 7), 5);
+		assert_eq!(byte_to_utf16(text, text.len()), 5);
+		assert_eq!(utf16_to_byte(text, 99), text.len());
+	}
+
+	#[test]
+	fn text_menu_lists_copy_and_cut_only_with_a_selection() {
+		let labels = |items: Vec<(&'static str, Action, bool)>| {
+			items
+			. into_iter()
+			. map(|(label, _, _)| label)
+			. collect::<Vec<_>>()
+		};
+		assert_eq!(
+			labels(views::text_menu_items(false)),
+			vec!["Paste", "Select all"],
+		);
+		assert_eq!(
+			labels(views::text_menu_items(true)),
+			vec!["Paste", "Select all", "Copy", "Cut"],
+		);
+	}
+
+	#[test]
+	fn char_boundary_helpers_skip_multibyte_characters() {
+		let text = "a\u{1f3b5}b\u{e9}";
+		assert_eq!(prev_char_boundary(text, 5), 1);
+		assert_eq!(prev_char_boundary(text, 1), 0);
+		assert_eq!(next_char_boundary(text, 1), 5);
+		assert_eq!(next_char_boundary(text, 5), 6);
+		assert_eq!(next_char_boundary(text, text.len()), text.len());
+	}
 
 	#[test]
 	fn clear_queue_prompt_reflects_playback_state_and_track_count() {

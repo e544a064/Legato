@@ -5,7 +5,7 @@ use std::os::fd::FromRawFd;
 use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jni::objects::{GlobalRef, JClass, JString, JValue};
@@ -31,7 +31,7 @@ use legato_ui::{
 };
 use serde_json::Value;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, Ime, KeyEvent, TouchPhase as WinitTouchPhase, WindowEvent};
+use winit::event::{ElementState, KeyEvent, TouchPhase as WinitTouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::android::activity::AndroidApp;
@@ -46,6 +46,19 @@ static ENGINE: OnceLock<EngineHandle> = OnceLock::new();
 static BACK_PRESSED: AtomicBool = AtomicBool::new(false);
 static DESTROY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TEXT_EVENTS: Mutex<Vec<PendingTextEvent>> = Mutex::new(Vec::new());
+
+enum PendingTextEvent {
+	Changed {
+		key: String,
+		text: String,
+		selection_start: usize,
+		selection_end: usize,
+	},
+	Submit {
+		key: String,
+	},
+}
 
 fn screen_code(screen: UiScreen) -> u8 {
 	match screen {
@@ -160,19 +173,6 @@ fn bridge_void(method: &str, signature: &str, arguments: &[&str]) -> Option<()> 
 		}
 		let class = bridge_class(env)?;
 		env.call_static_method(&class, method, signature, &values)?;
-		Ok(())
-	})
-}
-
-fn bridge_bool_arg(method: &str, value: bool) -> Option<()> {
-	with_java_env(|env| {
-		let class = bridge_class(env)?;
-		env.call_static_method(
-			&class,
-			method,
-			"(Z)V",
-			&[JValue::Bool(value as jboolean)],
-		)?;
 		Ok(())
 	})
 }
@@ -528,7 +528,7 @@ fn media_command(command: &str, value: i64) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeInit<'local>(
-	mut env: JNIEnv<'local>,
+	env: JNIEnv<'local>,
 	class: JClass<'local>,
 ) {
 	if BRIDGE_CLASS_REF.get().is_some() {
@@ -576,6 +576,45 @@ pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeActivit
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeTextChanged<'local>(
+	mut env: JNIEnv<'local>,
+	_class: JClass<'local>,
+	key: JString<'local>,
+	text: JString<'local>,
+	selection_start: jint,
+	selection_end: jint,
+) {
+	let Some(key) = jstring_value(&mut env, &key) else {
+		return;
+	};
+	let Some(text) = jstring_value(&mut env, &text) else {
+		return;
+	};
+	if let Ok(mut events) = TEXT_EVENTS.lock() {
+		events.push(PendingTextEvent::Changed {
+			key,
+			text,
+			selection_start: selection_start.max(0) as usize,
+			selection_end: selection_end.max(0) as usize,
+		});
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeTextSubmit<'local>(
+	mut env: JNIEnv<'local>,
+	_class: JClass<'local>,
+	key: JString<'local>,
+) {
+	let Some(key) = jstring_value(&mut env, &key) else {
+		return;
+	};
+	if let Ok(mut events) = TEXT_EVENTS.lock() {
+		events.push(PendingTextEvent::Submit { key });
+	}
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeSafTreePicked<'local>(
 	mut env: JNIEnv<'local>,
 	_class: JClass<'local>,
@@ -602,7 +641,10 @@ struct AndroidUi {
 	gpu: Option<Gpu>,
 	ui: Option<Ui>,
 	last_revision: u64,
-	last_ime: bool,
+	last_text_field: String,
+	last_text_field_key: String,
+	last_text_field_text: String,
+	text_field_from_native: bool,
 	last_screen: UiScreen,
 }
 
@@ -614,7 +656,10 @@ impl AndroidUi {
 			gpu: None,
 			ui: None,
 			last_revision: 0,
-			last_ime: false,
+			last_text_field: "{\"active\":false}".to_string(),
+			last_text_field_key: String::new(),
+			last_text_field_text: String::new(),
+			text_field_from_native: false,
 			last_screen: screen_from_code(LAST_SCREEN.load(Ordering::Acquire)),
 		}
 	}
@@ -715,23 +760,33 @@ impl AndroidUi {
 		};
 		let scale = window.scale_factor();
 		let snapshot = self.engine.latest();
+		let revision = snapshot.revision;
 		let format = gpu.config.format;
-		let mut ui = Ui::new(
-			self.engine.clone(),
-			snapshot.clone(),
-			&gpu.device,
-			&gpu.queue,
-			format,
-			scale,
-		);
-		ui.set_layout(UiLayout::Mobile);
-		ui.restore_screen(self.last_screen);
-		ui.set_snapshot(snapshot);
-		self.last_revision = self.engine.latest().revision;
+		if let Some(mut ui) = self.ui.take() {
+			ui.recreate_painter(&gpu.device, &gpu.queue, format);
+			ui.set_scale_factor(scale);
+			ui.set_layout(UiLayout::Mobile);
+			ui.set_snapshot(snapshot);
+			self.ui = Some(ui);
+		} else {
+			let mut ui = Ui::new(
+				self.engine.clone(),
+				snapshot.clone(),
+				&gpu.device,
+				&gpu.queue,
+				format,
+				scale,
+			);
+			ui.set_layout(UiLayout::Mobile);
+			ui.restore_screen(self.last_screen);
+			ui.set_snapshot(snapshot);
+			self.ui = Some(ui);
+		}
+		self.last_revision = revision;
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
-		self.ui = Some(ui);
 		self.update_insets();
+		self.sync_text_field();
 		window.request_redraw();
 	}
 
@@ -740,9 +795,17 @@ impl AndroidUi {
 			self.last_screen = ui.current_screen();
 			LAST_SCREEN.store(screen_code(self.last_screen), Ordering::Release);
 		}
-		self.ui = None;
 		self.gpu = None;
 		self.window = None;
+		self.last_text_field = "{\"active\":false}".to_string();
+		self.last_text_field_key.clear();
+		self.last_text_field_text.clear();
+		self.text_field_from_native = false;
+		let _ = with_java_env(|env| {
+			let class = bridge_class(env)?;
+			env.call_static_method(&class, "clearTextField", "()V", &[])?;
+			Ok(())
+		});
 	}
 
 	fn update_insets(&mut self) {
@@ -762,18 +825,20 @@ impl AndroidUi {
 			. filter_map(|value| value.trim().parse::<i32>().ok())
 			. collect()
 		);
-		if values.len() != 4 {
-			ui.set_insets(UiInsets::default());
-			return;
-		}
-		let scale = window.scale_factor().max(0.25) as f32;
-		let insets = UiInsets {
-			left: values[0].max(0) as f32 / scale,
-			top: values[1].max(0) as f32 / scale,
-			right: values[2].max(0) as f32 / scale,
-			bottom: values[3].max(0) as f32 / scale,
+		let insets = if values.len() != 4 {
+			UiInsets::default()
+		} else {
+			let scale = window.scale_factor().max(0.25) as f32;
+			UiInsets {
+				left: values[0].max(0) as f32 / scale,
+				top: values[1].max(0) as f32 / scale,
+				right: values[2].max(0) as f32 / scale,
+				bottom: values[3].max(0) as f32 / scale,
+			}
 		};
-		ui.set_insets(insets);
+		if ui.set_insets(insets) {
+			window.request_redraw();
+		}
 	}
 
 	fn resize(&mut self, width: u32, height: u32) {
@@ -791,13 +856,15 @@ impl AndroidUi {
 	}
 
 	fn send_input(&mut self, input: UiInput) {
+		self.text_field_from_native = matches!(&input, UiInput::TextFieldChanged { .. });
 		let mut request_redraw = false;
 		if let Some(ui) = self.ui.as_mut() {
 			ui.handle_input(input);
 			request_redraw = true;
 		}
 		self.process_platform_requests();
-		self.sync_ime();
+		self.drain_text_events();
+		self.sync_text_field();
 		if request_redraw {
 			if let Some(window) = &self.window {
 				window.request_redraw();
@@ -813,6 +880,7 @@ impl AndroidUi {
 			. map(Ui::take_platform_requests)
 			. unwrap_or_default()
 		);
+		let mut pasted = None;
 		for request in requests {
 			match request {
 				PlatformRequest::PickSafFolder => {
@@ -827,20 +895,114 @@ impl AndroidUi {
 						Ok(())
 					});
 				}
+				PlatformRequest::ReadClipboard => {
+					pasted = bridge_string("readClipboard", "()Ljava/lang/String;", &[]);
+				}
+				PlatformRequest::WriteClipboard(text) => {
+					let _ = bridge_void("writeClipboard", "(Ljava/lang/String;)V", &[&text]);
+				}
+			}
+		}
+		if let Some(text) = pasted {
+			if !text.is_empty() {
+				self.send_input(UiInput::Paste(text));
 			}
 		}
 	}
 
-	fn sync_ime(&mut self) {
-		let wants = self.ui.as_ref().is_some_and(Ui::wants_text_input);
-		if wants == self.last_ime {
+	fn drain_text_events(&mut self) {
+		let events = (
+			TEXT_EVENTS
+			. lock()
+			. map(|mut events| std::mem::take(&mut *events))
+			. unwrap_or_default()
+		);
+		for event in events {
+			match event {
+				PendingTextEvent::Changed { key, text, selection_start, selection_end } => {
+					self.send_input(UiInput::TextFieldChanged {
+						key,
+						text,
+						selection_start,
+						selection_end,
+					});
+				}
+				PendingTextEvent::Submit { key } => {
+					self.send_input(UiInput::TextFieldSubmit { key });
+				}
+			}
+		}
+	}
+
+	fn sync_text_field(&mut self) {
+		if self.window.is_none() {
 			return;
 		}
-		self.last_ime = wants;
-		if let Some(window) = &self.window {
-			window.set_ime_allowed(wants);
+		let info = self.ui.as_ref().and_then(Ui::focused_text_field);
+		let active = info.is_some();
+		let key = (
+			info
+			. as_ref()
+			. map(|field| field.key.to_string())
+			. unwrap_or_default()
+		);
+		let text = (
+			info
+			. as_ref()
+			. map(|field| field.text.clone())
+			. unwrap_or_default()
+		);
+		let from_native = self.text_field_from_native;
+		self.text_field_from_native = false;
+		let activation = (
+			self
+			. ui
+			. as_ref()
+			. map(Ui::text_activation)
+			. unwrap_or(0)
+		);
+		let json = match info {
+			Some(info) => serde_json::json!({
+				"active": true,
+				"key": info.key,
+				"x": info.x,
+				"y": info.y,
+				"width": info.width,
+				"height": info.height,
+				"text": info.text,
+				"placeholder": info.placeholder,
+				"selection_start": info.selection_start,
+				"selection_end": info.selection_end,
+				"secret": info.secret,
+				"url": info.url,
+				"activation": activation,
+			})
+			. to_string(),
+			None => "{\"active\":false}".to_string(),
+		};
+		if json == self.last_text_field {
+			return;
 		}
-		let _ = bridge_bool_arg("showKeyboard", wants);
+		let native_only = (
+			from_native
+			&& key == self.last_text_field_key
+			&& text == self.last_text_field_text
+		);
+		self.last_text_field = json.clone();
+		self.last_text_field_key = key;
+		self.last_text_field_text = text;
+		if native_only {
+			return;
+		}
+		if active {
+			let _ = bridge_void("setTextFieldInfo", "(Ljava/lang/String;)V", &[&json]);
+		} else {
+			let _ = with_java_env(|env| {
+				let class = bridge_class(env)?;
+				env.call_static_method(&class, "clearTextField", "()V", &[])?;
+				Ok(())
+			});
+		}
 	}
 
 	fn sync_engine(&mut self) {
@@ -901,6 +1063,7 @@ impl AndroidUi {
 		);
 		gpu.queue.submit(Some(encoder.finish()));
 		frame.present();
+		self.sync_text_field();
 	}
 
 	fn handle_back(&mut self) -> bool {
@@ -929,6 +1092,7 @@ impl AndroidUi {
 		}
 		let key = match &event.logical_key {
 			Key::Named(NamedKey::Backspace) => Some(KeyInput::Backspace),
+			Key::Named(NamedKey::Delete) => Some(KeyInput::Delete),
 			Key::Named(NamedKey::Enter) => Some(KeyInput::Enter),
 			Key::Named(NamedKey::Escape) => Some(KeyInput::Escape),
 			Key::Named(NamedKey::Tab) => Some(KeyInput::Tab),
@@ -1017,11 +1181,9 @@ impl ApplicationHandler for AndroidUi {
 			WindowEvent::KeyboardInput { event, .. } => {
 				self.handle_key(&event);
 			}
-			WindowEvent::Ime(Ime::Commit(text)) => {
-				self.send_input(UiInput::Text(text));
-			}
-			WindowEvent::Focused(false) => {
-				self.send_input(UiInput::FocusLost);
+			WindowEvent::Focused(focused) => {
+				let message = format!("window focus {focused}");
+				let _ = bridge_void("debugLog", "(Ljava/lang/String;)V", &[&message]);
 			}
 			_ => {}
 		}
@@ -1037,7 +1199,8 @@ impl ApplicationHandler for AndroidUi {
 		}
 		self.sync_engine();
 		self.process_platform_requests();
-		self.sync_ime();
+		self.drain_text_events();
+		self.sync_text_field();
 		self.update_insets();
 		let continuous = (
 			self

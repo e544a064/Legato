@@ -15,6 +15,7 @@ use super::{
 	Rect,
 	ScrollArea,
 	ScrollTarget,
+	TextFieldMenu,
 	TooltipTarget,
 	Ui,
 	UiLayout,
@@ -113,6 +114,7 @@ impl Ui {
 		self.painter.begin_frame(queue, width, height, scale, width_px, height_px);
 		let text_occluders = self.overlay_occluders(&layout, &snapshot, now);
 		self.tooltip_targets.clear();
+		self.text_fields.clear();
 		self.painter.set_text_occluders(text_occluders);
 		self.painter.rect(Rect::new(0.0, 0.0, width, height), theme::BG);
 		if !layout.mobile {
@@ -902,6 +904,15 @@ impl Ui {
 				expand_overlay_rect(context_menu_rect(layout, &menu), OVERLAY_OCCLUDER_MARGIN),
 			);
 		}
+		if let Some(menu) = self.text_menu {
+			let has_selection = self.has_text_selection();
+			occluders.push(
+				expand_overlay_rect(
+					text_menu_rect(layout, &menu, has_selection),
+					OVERLAY_OCCLUDER_MARGIN,
+				),
+			);
+		}
 		if let Some((rect, _)) = self.tooltip_layout(layout, now) {
 			occluders.push(expand_overlay_rect(rect, OVERLAY_OCCLUDER_MARGIN));
 		}
@@ -1062,6 +1073,11 @@ impl Ui {
 			self.draw_context_menu(layout, &menu);
 		}
 
+		// Text field menu (long press on a text box)
+		if let Some(menu) = self.text_menu {
+			self.draw_text_menu(layout, &menu);
+		}
+
 		// Tooltip
 		if let Some((rect, label)) = self.tooltip_layout(layout, now) {
 			self.painter.shadow(rect, 8.0);
@@ -1155,11 +1171,88 @@ impl Ui {
 			self.push_hotspot(id, item_rect, action, CursorKind::PointingHand);
 		}
 	}
+
+	fn draw_text_menu(&mut self, layout: &Layout, menu: &TextFieldMenu) {
+		let dismiss_id = self.add_hotspot(
+			Rect::new(0.0, 0.0, layout.width, layout.height),
+			Action::DismissTextMenu,
+			CursorKind::Default,
+		);
+		let _ = dismiss_id;
+		let has_selection = self.has_text_selection();
+		let items = text_menu_items(has_selection);
+		let item_height = CONTEXT_MENU_ITEM_HEIGHT;
+		let rect = text_menu_rect(layout, menu, has_selection);
+		self.painter.shadow(rect, 13.0);
+		self.painter.rounded_rect(rect, 13.0, theme::ELEVATED);
+		self.painter.polyline(
+			&[
+				(rect.x + 12.0, rect.y + 0.5),
+				(rect.right() - 12.0, rect.y + 0.5),
+				(rect.right() - 0.5, rect.y + 12.0),
+				(rect.right() - 0.5, rect.bottom() - 12.0),
+				(rect.right() - 12.0, rect.bottom() - 0.5),
+				(rect.x + 12.0, rect.bottom() - 0.5),
+				(rect.x + 0.5, rect.bottom() - 12.0),
+				(rect.x + 0.5, rect.y + 12.0),
+			],
+			1.0,
+			theme::BORDER,
+			true,
+		);
+		for (index, (label, action, is_primary)) in items.into_iter().enumerate() {
+			let item_rect = Rect::new(
+				rect.x + 6.0,
+				rect.y + 5.0 + index as f32 * item_height,
+				rect.w - 12.0,
+				item_height - 2.0,
+			);
+			let id = self.reserve_id();
+			let hovered = self.is_hovered(id);
+			if hovered {
+				self.painter.rounded_rect(item_rect, 8.0, theme::HOVER_STRONG);
+			}
+			let color = if is_primary {
+				theme::ACCENT_BRIGHT
+			} else if hovered {
+				theme::TEXT
+			} else {
+				theme::TEXT_SECONDARY
+			};
+			self.painter.text_in(
+				Rect::new(item_rect.x + 16.0, item_rect.y, item_rect.w - 32.0, item_rect.h),
+				label,
+				style(13.5, w500(), color),
+				Align::Left,
+			);
+			self.push_hotspot(id, item_rect, action, CursorKind::PointingHand);
+		}
+	}
 }
 
 fn context_menu_rect(layout: &Layout, menu: &ContextMenu) -> Rect {
 	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 3.0 + 10.0;
 	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
+	. clamp_within(layout.width - 8.0, layout.height - 8.0)
+}
+
+pub(super) fn text_menu_items(has_selection: bool) -> Vec<(&'static str, Action, bool)> {
+	let mut items = vec![
+		("Paste", Action::TextMenuPaste, true),
+		("Select all", Action::TextMenuSelectAll, false),
+	];
+	if has_selection {
+		items.push(("Copy", Action::TextMenuCopy, false));
+		items.push(("Cut", Action::TextMenuCut, false));
+	}
+	items
+}
+
+fn text_menu_rect(layout: &Layout, menu: &TextFieldMenu, has_selection: bool) -> Rect {
+	let width = 190.0_f32.min(layout.width - 16.0);
+	let rows = if has_selection { 4.0 } else { 2.0 };
+	let height = CONTEXT_MENU_ITEM_HEIGHT * rows + 10.0;
+	Rect::new(menu.x, menu.y, width, height)
 	. clamp_within(layout.width - 8.0, layout.height - 8.0)
 }
 

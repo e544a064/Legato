@@ -60,7 +60,8 @@ This roadmap separates what shipped in each `v0.1.x` release from the next plann
 - Sources page grouping Local and Remote sources; tap-to-select explorer actions, long-press context menus, touch scrolling with inertia, and queue drag reordering.
 - Persisted Android Storage Access Framework tree folders, document-provider access for listing, metadata, playback and loudness analysis, plus cache fallback for non-seekable providers.
 - Background playback through a MediaSession foreground service with notification and lock-screen/headset controls, audio focus handling, noisy-output pausing and a playback wake lock.
-- Android Keystore-backed WebDAV credential storage and a desktop `LEGATO_MOBILE_PREVIEW=1` layout preview.
+- Android text fields backed by a transparent native `EditText` overlay for autocorrect, password/URI keyboards and IME input, with tap-to-place-caret and a long-press text menu (Paste, Select all, Copy, Cut) using the Android clipboard, plus a desktop `LEGATO_MOBILE_PREVIEW=1` layout preview.
+- Android Keystore-backed WebDAV credential storage.
 
 ## v0.1 follow-ups (validation and hardening)
 

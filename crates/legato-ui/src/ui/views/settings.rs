@@ -5,7 +5,17 @@ use legato_engine::model::{AppSnapshot, CACHE_LIMIT_CHOICES_MB};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect, TextStyle};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, CursorKind, Field, Layout, ScrollTarget, SettingsTab, Ui};
+use crate::ui::{
+	Action,
+	CursorKind,
+	Field,
+	Layout,
+	ScrollTarget,
+	SettingsTab,
+	TextFieldInfo,
+	Ui,
+};
+use super::super::byte_to_utf16;
 
 use super::fresh_caret;
 
@@ -977,21 +987,73 @@ impl Ui {
 
 		let text_rect = Rect::new(rect.x + 12.0, rect.y, rect.w - 24.0, rect.h);
 		let display = if masked {
-			"•".repeat(value.chars().count())
+			"\u{2022}".repeat(value.chars().count())
 		} else {
 			value.to_string()
 		};
 		let text_style = style(14.0, w400(), theme::TEXT);
-		let mut shown = display.clone();
-		let mut shown_width = self.painter.measure_text(&shown, text_style.size, text_style.weight);
-		if focused && shown_width > text_rect.w {
-			let mut chars: Vec<char> = shown.chars().collect();
-			while chars.len() > 1 && shown_width > text_rect.w {
-				chars.remove(0);
-				shown = chars.iter().collect();
-				shown_width = self.painter.measure_text(&shown, text_style.size, text_style.weight);
+		let selection = self.selection(field, value.len());
+		let leading = self.draw_text_field_visual(
+			rect,
+			text_rect,
+			value,
+			&display,
+			placeholder,
+			text_style,
+			focused,
+			selection,
+		);
+		self.text_field_leading.insert(field, leading);
+		self.text_fields.push(TextFieldInfo {
+			key: field.key(),
+			x: rect.x,
+			y: rect.y,
+			width: rect.w,
+			height: rect.h,
+			text: value.to_string(),
+			placeholder: placeholder.to_string(),
+			selection_start: byte_to_utf16(value, selection.start),
+			selection_end: byte_to_utf16(value, selection.end),
+			secret: masked,
+			url: field == Field::RemoteUrl,
+		});
+		self.push_hotspot(id, rect, Action::Focus(field), CursorKind::Text);
+	}
+
+	fn draw_text_field_visual(
+		&mut self,
+		rect: Rect,
+		text_rect: Rect,
+		value: &str,
+		display: &str,
+		placeholder: &str,
+		text_style: crate::paint::TextStyle,
+		focused: bool,
+		selection: crate::ui::TextSelection,
+	) -> usize {
+		let selection_start_chars = value[..selection.start].chars().count();
+		let selection_end_chars = value[..selection.end].chars().count();
+		let mut leading = 0_usize;
+		if focused && selection_start_chars > 0 {
+			while leading < selection_start_chars {
+				let caret_byte = char_byte_at(&display, leading + selection_end_chars);
+				let prefix = (
+					char_byte_at(&display, leading)..caret_byte
+				);
+				let width = (
+					self
+					. painter
+					. measure_text(&display[prefix], 14.0, w400())
+				);
+				if width <= text_rect.w - 8.0 {
+					break;
+				}
+				leading += 1;
 			}
 		}
+		let leading_byte = char_byte_at(&display, leading);
+		let caret_byte = char_byte_at(&display, leading + selection_end_chars);
+		let shown = display[leading_byte..].to_string();
 		if shown.is_empty() {
 			self.painter.text_in(
 				text_rect,
@@ -1002,8 +1064,31 @@ impl Ui {
 		} else {
 			self.painter.text_in(text_rect, &shown, text_style, Align::Left);
 		}
-		if focused && fresh_caret(self) {
-			let caret_x = (text_rect.x + shown_width + 1.5).min(text_rect.right() - 1.0);
+		if focused && !self.layout.mobile && selection.start != selection.end {
+			let start_byte = char_byte_at(&display, leading + selection_start_chars);
+			let start_x = text_rect.x + (
+				self
+				. painter
+				. measure_text(&display[leading_byte..start_byte], 14.0, w400())
+			);
+			let end_x = text_rect.x + (
+				self
+				. painter
+				. measure_text(&display[leading_byte..caret_byte], 14.0, w400())
+			);
+			self.painter.rounded_rect(
+				Rect::new(start_x, rect.y + 10.0, (end_x - start_x).max(2.0), rect.h - 20.0),
+				4.0,
+				theme::ACCENT.with_alpha(0.26),
+			);
+		}
+		if focused && !self.layout.mobile && fresh_caret(self) {
+			let caret_width = (
+				self
+				. painter
+				. measure_text(&display[leading_byte..caret_byte], 14.0, w400())
+			);
+			let caret_x = (text_rect.x + caret_width + 1.5).min(text_rect.right() - 1.0);
 			let center_y = rect.y + rect.h * 0.5;
 			self.painter.line(
 				caret_x,
@@ -1014,8 +1099,16 @@ impl Ui {
 				theme::ACCENT_BRIGHT,
 			);
 		}
-		self.push_hotspot(id, rect, Action::Focus(field), CursorKind::Text);
+		leading
 	}
+}
+
+fn char_byte_at(text: &str, char_index: usize) -> usize {
+	text
+	. char_indices()
+	. nth(char_index)
+	. map(|(index, _)| index)
+	. unwrap_or(text.len())
 }
 
 fn format_cache_size(limit_mb: u64) -> String {

@@ -17,6 +17,7 @@ pub use ui::{
 	UiLayout,
 	UiMouseButton,
 	UiScreen,
+	TextFieldInfo,
 };
 
 pub const WINDOW_TITLE: &str = "Legato";
