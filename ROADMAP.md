@@ -1,28 +1,57 @@
 # Legato roadmap
 
-This roadmap separates what shipped in v0.1 from the next planned steps. It is a direction, not a dated commitment; items can move as the player is used and feedback comes in.
+This roadmap separates what shipped in each `v0.1.x` release from the next planned steps. It is a direction, not a dated commitment; items can move as the player is used and feedback comes in.
 
 ## Shipped in v0.1.0
 
 - Custom `wgpu` UI layer with dark theme, vector icons and Inter typography.
 - Three-crate workspace: engine, UI, desktop shell. The engine and UI have no desktop-only dependencies.
 - GitHub Actions CI compiling and testing on Windows, Linux and macOS.
-- Local music folders: add/remove in Settings, listed under **Local**, browsable with breadcrumbs and back/forward/refresh.
+- Local music folders: add/remove in Settings, listed under **Local**, browsable with breadcrumbs and back/forward/refresh, plus mouse back/forward navigation.
+- Per-source explorer memory: each local folder or WebDAV connection remembers its last visited folder and first visible list item, while explicit root breadcrumbs still return to the root.
 - WebDAV connections: add/edit/remove/test, Basic auth with app passwords, Koofr preset and editable endpoint, listed under **Remote**.
 - Optional WebDAV source folder: a connection can be scoped to a folder inside the server (typed relative path, validated by **Test connection**). Browsing, breadcrumbs, streaming and caching treat that folder as the remote root, with no navigation above it; blank keeps the whole server/URL scope. Existing connections without a folder keep working.
 - WebDAV browsing via initial `PROPFIND` listings, audio-file filtering, and clear auth/network/listing errors.
 - Streaming playback over HTTP range requests with read-ahead, plus a disk cache for played WebDAV tracks and a configurable cache folder/limit.
+- WebDAV cache prefetch: the current queue item and next three queued tracks are cached ahead within the cache budget, protected from LRU eviction, and active playback switches seamlessly to the cached copy when it completes.
 - Credentials stored only in the OS credential store.
 - Queue: Play now / Play next / Add to queue for single tracks, insertion directly after the current track, double-click/Enter to play now, context menu and hover actions.
-- Queue view: current-track highlight, next track in the bottom bar, jump to queue item, remove, clear, drag-to-reorder.
+- Queue view: current-track highlight, next track in the bottom bar, jump to queue item, remove, clear with a confirmation dialog (retaining and continuing the current track when playing or paused, emptying when stopped), and drag-to-reorder.
 - Transport: play/pause, previous (restart after 3 seconds or go to the previous track), next, click/drag seek, volume, mute.
 - Playback modes: shuffle (restores insertion order when turned off) and repeat off/all/one.
-- Gapless audio pipeline: predecoded and prebuffered next track, one continuous output stream, exact frame boundaries, mixed sample rates resampled without inserted silence, gapless repeat loops.
+- Gapless audio pipeline: predecoded and prebuffered next track off the audio thread, one continuous output stream, exact frame boundaries, atomic seek priming of current and next, mixed sample rates resampled without inserted silence, MP3/Ogg encoder delay/padding and boundary-silence trimming, and gapless repeat loops.
 - Formats: WAV, FLAC, MP3, Ogg Vorbis.
 - Output device selection.
 - Persistence of settings, queue, current selection, modes and volume; no autoplay on launch.
+- Portable mode via `portable.txt` beside the executable, storing data and the default cache under `<executable folder>/data`, plus `LEGATO_DATA_DIR` / `LEGATO_CACHE_DIR` overrides.
+- System tray: left-click restores the window, right-click menu has **Show Legato** and **Quit Legato**, closing the window hides it while playback continues in the background, and Linux AppIndicator support is included.
+- App icon and Windows resource/runtime/tray icon assets.
 - Disabled **Library** placeholder in the sidebar with a short "SOON" pill.
 - Tests and documentation described in [README.md](README.md).
+
+## Shipped in v0.1.1
+
+- Stabilized the paced-callback seek test under slower macOS CI timing.
+
+## Shipped in v0.1.2
+
+- Hardened Linux CI dependency installation against the Ubuntu runner's broken third-party Microsoft apt source.
+
+## Shipped in v0.1.3
+
+- Tagged GitHub Release publishing: versioned Windows portable zip, Linux tarball and universal macOS `Legato.app` bundle with bundled `LICENSE`, `OFL.txt`, README and `SHA256SUMS.txt`.
+- Tag-derived SemVer names in release assets, macOS bundle metadata and the About dialog version, independent of `Cargo.toml`.
+
+## Shipped in v0.1.4
+
+- Explorer quick-action feedback: row highlight and button checkmarks for Play now / Play next / Add to queue, plus sidebar queue badge pulse.
+- Hover tooltips on explorer track quick-action buttons.
+
+## Shipped in v0.1.5
+
+- EBU R128/BS.1770 track loudness normalization with true-peak detection and a persistent loudness cache: −14 LUFS target, −1 dBTP ceiling and +12 dB boost cap.
+- Local files are analyzed when they enter the queue; cached WebDAV files are analyzed when their cache download completes; uncached remote streams start at unity gain and apply analyzed gain with frame-accurate volume-bar compensation once ready.
+- **Normalize track loudness** toggle in Settings → Audio, on by default.
 
 ## v0.1 follow-ups (validation and hardening)
 
@@ -70,11 +99,10 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 
 ### Tray
 
-- Optional system tray icon with play/pause, previous, next, show/hide window, and quit.
-- Closing the window can minimize to tray when enabled; default remains stop playback and quit unless the user turns tray mode on.
-- Tray tooltip shows current artist/title and state.
-- Keep tray code in the desktop shell (or per-platform shell crate) so engine and UI stay platform-neutral.
-- Consider Linux StatusNotifierItem/AppIndicator support or a settings toggle where trays are unavailable.
+- Tray media controls: play/pause, previous, next.
+- Tray tooltip showing current artist/title and playback state.
+- Preference for whether closing the window hides to tray or quits Legato (currently always hides while the tray is available).
+- Graceful fallback or settings toggle when no AppIndicator or StatusNotifier host is available.
 
 ### OS integration
 
@@ -83,7 +111,7 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 - Single-instance activation: launching again focuses the existing window.
 - Native folder picker button in addition to typing a path.
 - Full clipboard and text-editing shortcuts (select all, copy, cut, undo/redo, caret movement; paste already works), with IME-aware editing.
-- App icon, file associations for supported formats, Windows installer/MSIX or portable zip, macOS `.app` bundle/notarization, Linux `.desktop` file/Flatpak/AppImage, plus an update check.
+- File associations for supported formats, Windows installer/MSIX, macOS notarization and Developer ID signing, Linux `.desktop` file/Flatpak/AppImage, plus an update check.
 - Optional "resume where you left off" setting (off by default; v0.1 never autoplays).
 
 ## Later: audio depth
@@ -92,7 +120,7 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 - **Bit-perfect / exclusive output:** WASAPI exclusive, CoreAudio hog mode, ALSA direct/hw devices, integer/DSD-aware paths; device-rate switching for same-rate tracks.
 - **Higher-quality resampling:** windowed-sinc/polyphase resampler, selectable quality, noise-shaped dither when reducing bit depth.
 - **Gapless refinements:** verify MP3 encoder delay/padding via LAME/Xing tags across real-world files; gapless across device/sample-rate changes where the platform permits; network underrun handling that reports buffering/stalls without breaking the queue.
-- **DSP:** ReplayGain tag reading and album loudness (track EBU R128 normalization shipped), optional crossfade (explicitly separate from gapless), parametric EQ, balance, mono downmix, playback speed/pitch where practical.
+- **DSP:** ReplayGain tag reading and album loudness, optional crossfade (explicitly separate from gapless), parametric EQ, balance, mono downmix, playback speed/pitch where practical.
 - **Audio device resilience:** hot-plug detection, automatic fallback, device-specific buffer sizing, optional per-device remembered volume.
 - **Remote gapless under slow networks:** deeper configurable prefetch window, concurrent next-track prefetch, explicit buffering indicator while the next track is still downloading.
 
