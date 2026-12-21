@@ -27,6 +27,8 @@ use super::{
 	AudioPlan,
 	AudioSignal,
 	AudioSignalSink,
+	GainEvent,
+	NO_GAIN_OVERRIDE_FRAME,
 	PlanItem,
 	SharedControl,
 	StreamSource,
@@ -270,23 +272,130 @@ struct StartMarker {
 	queue_id: u64,
 	start_ms: u64,
 	duration_ms: Option<u64>,
+	gain: f32,
 }
 
 struct ActiveTrack {
 	plan: PlanItem,
 	stream: TrackStream,
+	instance: u64,
 	pushed_done: bool,
 	end_frame: Option<u64>,
 }
 
 impl ActiveTrack {
-	fn new(plan: PlanItem, stream: TrackStream) -> Self {
+	fn new(plan: PlanItem, stream: TrackStream, instance: u64) -> Self {
 		Self {
 			plan,
 			stream,
+			instance,
 			pushed_done: false,
 			end_frame: None,
 		}
+	}
+}
+
+struct RingTrack {
+	instance: u64,
+	queue_id: u64,
+	start_frame: u64,
+	end_frame: Option<u64>,
+	gain: f32,
+}
+
+struct PendingOverride {
+	generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverrideRange {
+	from: u64,
+	until: u64,
+	gain: f32,
+}
+
+struct OutputMixer {
+	gain_events: HeapCons<GainEvent>,
+	next_event: Option<GainEvent>,
+	current_gain: f32,
+	applied_override_generation: u64,
+	override_range: Option<OverrideRange>,
+}
+
+impl OutputMixer {
+	fn new(gain_events: HeapCons<GainEvent>) -> Self {
+		Self {
+			gain_events,
+			next_event: None,
+			current_gain: 1.0,
+			applied_override_generation: 0,
+			override_range: None,
+		}
+	}
+
+	fn reset(&mut self) {
+		self.gain_events.clear();
+		self.next_event = None;
+		self.current_gain = 1.0;
+		self.applied_override_generation = 0;
+		self.override_range = None;
+	}
+
+	fn begin_block(&mut self, shared: &SharedControl, base_frame: u64) {
+		let generation = shared.gain_override_generation();
+		if generation != self.applied_override_generation {
+			let from = shared.gain_override_from();
+			if from != NO_GAIN_OVERRIDE_FRAME && from > base_frame {
+				return;
+			}
+			self.applied_override_generation = generation;
+			if from == NO_GAIN_OVERRIDE_FRAME {
+				self.override_range = None;
+			} else {
+				let until = shared.gain_override_until();
+				let gain = shared.gain_override_gain();
+				let ratio = shared.gain_override_ratio();
+				shared.compensate_volume(ratio);
+				self.override_range = Some(OverrideRange { from, until, gain });
+			}
+			shared.mark_gain_override_applied(generation);
+		}
+		if let Some(range) = self.override_range.as_mut() {
+			range.until = shared.gain_override_until();
+			if base_frame >= range.until {
+				self.override_range = None;
+			}
+		}
+	}
+
+	fn gain_at(&mut self, frame_index: u64) -> f32 {
+		if self.next_event.is_none() {
+			self.next_event = self.gain_events.try_pop();
+		}
+		while let Some(event) = self.next_event {
+			if event.frame > frame_index {
+				break;
+			}
+			if self.override_range.is_some_and(|range| event.frame > range.from) {
+				self.override_range = None;
+			}
+			self.current_gain = event.gain;
+			self.next_event = self.gain_events.try_pop();
+		}
+		if let Some(range) = self.override_range {
+			if frame_index >= range.from && frame_index < range.until {
+				return range.gain;
+			}
+		}
+		self.current_gain
+	}
+}
+
+fn sanitize_gain(gain: f32) -> f32 {
+	if gain.is_finite() && gain > 0.0 {
+		gain
+	} else {
+		1.0
 	}
 }
 
@@ -339,6 +448,7 @@ fn resolve_opened_plan(
 	}
 	plan.track = desired.track.clone();
 	plan.duration_ms = desired.duration_ms;
+	plan.gain = desired.gain;
 	plan
 }
 
@@ -358,6 +468,7 @@ struct AudioRuntime {
 	shared: Arc<SharedControl>,
 	stream: Option<Stream>,
 	producer: Option<HeapProd<f32>>,
+	gain_producer: Option<HeapProd<GainEvent>>,
 	output_rate: u32,
 	devices: Vec<String>,
 	active_device: Option<String>,
@@ -375,6 +486,10 @@ struct AudioRuntime {
 	cycle_template: Vec<PlanItem>,
 	cycle: bool,
 	markers: VecDeque<StartMarker>,
+	ring_tracks: VecDeque<RingTrack>,
+	next_track_instance: u64,
+	override_track: Option<(u64, bool)>,
+	pending_override: Option<PendingOverride>,
 	produced_frames: u64,
 	drain_end: Option<u64>,
 	flush_generation: u64,
@@ -387,6 +502,7 @@ impl AudioRuntime {
 			shared,
 			stream: None,
 			producer: None,
+			gain_producer: None,
 			output_rate: 48_000,
 			devices: Vec::new(),
 			active_device: None,
@@ -403,6 +519,10 @@ impl AudioRuntime {
 			cycle_template: Vec::new(),
 			cycle: false,
 			markers: VecDeque::new(),
+			ring_tracks: VecDeque::new(),
+			next_track_instance: 1,
+			override_track: None,
+			pending_override: None,
 			produced_frames: 0,
 			drain_end: None,
 			flush_generation: 0,
@@ -451,6 +571,10 @@ impl AudioRuntime {
 				self.switch_to_cached(queue_id, &path);
 				false
 			}
+			AudioCommand::ApplyTrackGain { queue_id, gain } => {
+				self.apply_track_gain(queue_id, gain);
+				false
+			}
 			AudioCommand::SetDevice(name) => {
 				self.rebuild_stream(name.as_deref(), true);
 				false
@@ -464,6 +588,7 @@ impl AudioRuntime {
 	}
 
 	fn clear_playback_state(&mut self) {
+		self.shared.cancel_gain_override();
 		self.active = None;
 		self.prepared_next = None;
 		self.pending_next = None;
@@ -475,6 +600,9 @@ impl AudioRuntime {
 		self.upcoming.clear();
 		self.cycle_template.clear();
 		self.markers.clear();
+		self.ring_tracks.clear();
+		self.override_track = None;
+		self.pending_override = None;
 		self.drain_end = None;
 	}
 
@@ -519,6 +647,9 @@ impl AudioRuntime {
 		self.prepared_current = None;
 		self.pending_current = None;
 		self.markers.clear();
+		self.ring_tracks.clear();
+		self.override_track = None;
+		self.pending_override = None;
 		self.drain_end = None;
 		self.cycle = plan.cycle;
 		self.cycle_template = plan.upcoming.clone();
@@ -587,6 +718,17 @@ impl AudioRuntime {
 		}
 		self.upcoming = upcoming;
 		if self.priming {
+			if let Some(current) = self.prepared_current.as_mut() {
+				if current.plan.same_track(&plan.current) {
+					current.plan.gain = plan.current.gain;
+					current.plan.duration_ms = plan.current.duration_ms;
+				}
+			}
+			if let Some(job) = self.pending_current.as_mut() {
+				if job.plan.same_track(&plan.current) {
+					job.plan.gain = plan.current.gain;
+				}
+			}
 			if self.current_plan.as_ref().is_some_and(|current| {
 				current.same_track(&plan.current)
 			}) {
@@ -617,6 +759,11 @@ impl AudioRuntime {
 		);
 		if !keep_pending {
 			self.pending_next = None;
+		} else if let (Some(job), Some(next)) = (
+			self.pending_next.as_mut(),
+			self.upcoming.front(),
+		) {
+			job.plan.gain = next.gain;
 		}
 	}
 
@@ -772,14 +919,7 @@ impl AudioRuntime {
 		let Some(prepared) = self.prepared_current.take() else {
 			return false;
 		};
-		let start_frame = self.produced_frames;
-		self.markers.push_back(StartMarker {
-			start_frame,
-			queue_id: prepared.plan.queue_id,
-			start_ms: prepared.start_ms,
-			duration_ms: prepared.stream.duration_ms,
-		});
-		self.active = Some(ActiveTrack::new(prepared.plan, prepared.stream));
+		self.activate_track(prepared.plan, prepared.stream, prepared.start_ms);
 		self.priming = false;
 		self.wait_for_next = false;
 		self.current_plan = None;
@@ -787,8 +927,115 @@ impl AudioRuntime {
 		true
 	}
 
+	fn activate_track(&mut self, mut plan: PlanItem, stream: TrackStream, start_ms: u64) {
+		let start_frame = self.produced_frames;
+		let gain = sanitize_gain(plan.gain);
+		plan.gain = gain;
+		let instance = self.next_track_instance;
+		self.next_track_instance += 1;
+		if let Some(producer) = self.gain_producer.as_mut() {
+			if (
+				producer
+				. try_push(GainEvent { frame: start_frame, gain })
+				. is_err()
+			) {
+				log::warn!("the audio gain event queue is full");
+			}
+		}
+		self.ring_tracks.push_back(RingTrack {
+			instance,
+			queue_id: plan.queue_id,
+			start_frame,
+			end_frame: None,
+			gain,
+		});
+		self.markers.push_back(StartMarker {
+			start_frame,
+			queue_id: plan.queue_id,
+			start_ms,
+			duration_ms: stream.duration_ms,
+			gain,
+		});
+		self.active = Some(ActiveTrack::new(plan, stream, instance));
+	}
+
+	fn finish_ring_track(&mut self, instance: u64, end_frame: u64) {
+		if let Some(track) = self.ring_tracks.iter_mut().find(|track| track.instance == instance) {
+			track.end_frame = Some(end_frame);
+		}
+		if self.override_track.is_some_and(|(track, _)| track == instance) {
+			self.shared.set_gain_override_until(end_frame);
+			self.override_track = None;
+		}
+	}
+
+	fn prune_ring_tracks(&mut self, played: u64) {
+		while let Some(track) = self.ring_tracks.front() {
+			if track.end_frame.is_some_and(|end| end <= played) {
+				self.ring_tracks.pop_front();
+			} else {
+				break;
+			}
+		}
+	}
+
+	fn apply_track_gain(&mut self, queue_id: u64, gain: f32) {
+		let gain = sanitize_gain(gain);
+		let played = self.shared.played_frames();
+		self.prune_ring_tracks(played);
+		let Some(index) = self.ring_tracks.iter().position(|track| {
+			track.queue_id == queue_id
+			&& track.start_frame <= played
+			&& track.end_frame.is_none_or(|end| played < end)
+		}) else {
+			return;
+		};
+		let old_gain = self.ring_tracks[index].gain;
+		if (old_gain - gain).abs() <= 0.000_1 {
+			return;
+		}
+		let instance = self.ring_tracks[index].instance;
+		let until = self.ring_tracks[index].end_frame.unwrap_or(NO_GAIN_OVERRIDE_FRAME);
+		self.ring_tracks[index].gain = gain;
+		let ratio = old_gain / gain;
+		let generation = (
+			self
+			. shared
+			. schedule_gain_override(played, until, gain, ratio)
+		);
+		self.pending_override = Some(PendingOverride { generation });
+		self.override_track = if until == NO_GAIN_OVERRIDE_FRAME {
+			Some((instance, false))
+		} else {
+			None
+		};
+		if let Some(active) = self.active.as_mut() {
+			if active.instance == instance {
+				active.plan.gain = gain;
+			}
+		}
+	}
+
+	fn emit_gain_applied(&mut self) {
+		let Some(pending) = self.pending_override.as_ref() else {
+			return;
+		};
+		if self.shared.gain_override_applied_generation() < pending.generation {
+			return;
+		}
+		self.pending_override = None;
+		let volume = self.shared.volume();
+		(self.sink)(AudioSignal::TrackGainApplied {
+			session: self.session,
+			volume,
+		});
+	}
+
 	fn service_playback(&mut self) {
 		self.emit_signals();
+		self.emit_gain_applied();
+		let played = self.shared.played_frames();
+		self.prune_ring_tracks(played);
 		if self.pending_next.is_some() {
 			self.poll_pending_next();
 		}
@@ -823,6 +1070,7 @@ impl AudioRuntime {
 			};
 			if !active.pushed_done {
 				let mut failure = None;
+				let mut finished = None;
 				if let Some(producer) = self.producer.as_mut() {
 					loop {
 						if let Err(error) = active.stream.fill_pending(DECODE_TARGET_FRAMES) {
@@ -835,6 +1083,7 @@ impl AudioRuntime {
 						if active.stream.is_finished() {
 							active.pushed_done = true;
 							active.end_frame = Some(self.produced_frames);
+							finished = Some((active.instance, self.produced_frames));
 							break;
 						}
 						if pushed == 0 || producer.vacant_len() < 2 {
@@ -844,6 +1093,10 @@ impl AudioRuntime {
 				} else {
 					active.pushed_done = true;
 					active.end_frame = Some(self.produced_frames);
+					finished = Some((active.instance, self.produced_frames));
+				}
+				if let Some((instance, end_frame)) = finished {
+					self.finish_ring_track(instance, end_frame);
 				}
 				if let Some(error) = failure {
 					self.active = Some(active);
@@ -860,14 +1113,7 @@ impl AudioRuntime {
 				}) {
 					self.upcoming.pop_front();
 				}
-				let start_frame = self.produced_frames;
-				self.markers.push_back(StartMarker {
-					start_frame,
-					queue_id: prepared.plan.queue_id,
-					start_ms: prepared.start_ms,
-					duration_ms: prepared.stream.duration_ms,
-				});
-				self.active = Some(ActiveTrack::new(prepared.plan, prepared.stream));
+				self.activate_track(prepared.plan, prepared.stream, prepared.start_ms);
 				continue;
 			}
 			if self.has_future_audio() {
@@ -896,6 +1142,7 @@ impl AudioRuntime {
 				start_frame: marker.start_frame,
 				start_ms: marker.start_ms,
 				duration_ms: marker.duration_ms,
+				gain: marker.gain,
 			});
 		}
 		if let Some(end_frame) = self.drain_end {
@@ -925,6 +1172,10 @@ impl AudioRuntime {
 	}
 
 	fn flush_ring(&mut self) {
+		self.shared.cancel_gain_override();
+		self.pending_override = None;
+		self.override_track = None;
+		self.ring_tracks.clear();
 		let Some(producer) = self.producer.as_ref() else {
 			self.produced_frames = self.shared.played_frames();
 			return;
@@ -946,6 +1197,7 @@ impl AudioRuntime {
 	fn rebuild_stream(&mut self, requested: Option<&str>, device_changed: bool) {
 		self.stream = None;
 		self.producer = None;
+		self.gain_producer = None;
 		self.clear_playback_state();
 		self.cycle = false;
 		self.produced_frames = self.shared.played_frames();
@@ -995,12 +1247,13 @@ impl AudioRuntime {
 		};
 		let device_name_value = device_name(&device);
 		match create_output_stream(&device, supported, self.shared.clone()) {
-			Ok((stream, producer, rate)) => {
+			Ok((stream, producer, gain_producer, rate)) => {
 				self.output_rate = rate;
 				self.shared.sample_rate.store(rate, Ordering::Release);
 				self.active_device = Some(device_name_value);
 				self.stream = Some(stream);
 				self.producer = Some(producer);
+				self.gain_producer = Some(gain_producer);
 				self.emit_device_signal(device_changed, None);
 			}
 			Err(error) => {
@@ -1040,7 +1293,7 @@ fn create_output_stream(
 	device: &Device,
 	supported: SupportedStreamConfig,
 	shared: Arc<SharedControl>,
-) -> Result<(Stream, HeapProd<f32>, u32), String> {
+) -> Result<(Stream, HeapProd<f32>, HeapProd<GainEvent>, u32), String> {
 	let sample_rate = supported.sample_rate().0;
 	let channels = supported.channels().max(1) as usize;
 	let _ = channels;
@@ -1049,39 +1302,44 @@ fn create_output_stream(
 	let capacity = ((sample_rate as usize * 2).max(16_384) + 1) & !1;
 	let ring = HeapRb::<f32>::new(capacity);
 	let (producer, consumer) = ring.split();
+	let gain_ring = HeapRb::<GainEvent>::new(64);
+	let (gain_producer, gain_consumer) = gain_ring.split();
 	let stream = match format {
-		SampleFormat::I8 => build_stream::<i8>(device, &config, consumer, shared)?,
-		SampleFormat::I16 => build_stream::<i16>(device, &config, consumer, shared)?,
-		SampleFormat::I32 => build_stream::<i32>(device, &config, consumer, shared)?,
-		SampleFormat::I64 => build_stream::<i64>(device, &config, consumer, shared)?,
-		SampleFormat::U8 => build_stream::<u8>(device, &config, consumer, shared)?,
-		SampleFormat::U16 => build_stream::<u16>(device, &config, consumer, shared)?,
-		SampleFormat::U32 => build_stream::<u32>(device, &config, consumer, shared)?,
-		SampleFormat::U64 => build_stream::<u64>(device, &config, consumer, shared)?,
-		SampleFormat::F32 => build_stream::<f32>(device, &config, consumer, shared)?,
-		SampleFormat::F64 => build_stream::<f64>(device, &config, consumer, shared)?,
+		SampleFormat::I8 => build_stream::<i8>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::I16 => build_stream::<i16>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::I32 => build_stream::<i32>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::I64 => build_stream::<i64>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::U8 => build_stream::<u8>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::U16 => build_stream::<u16>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::U32 => build_stream::<u32>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::U64 => build_stream::<u64>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::F32 => build_stream::<f32>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::F64 => build_stream::<f64>(device, &config, consumer, gain_consumer, shared)?,
 		other => return Err(format!("unsupported output sample format: {other:?}")),
 	};
 	stream.play().map_err(|error| format!("could not start audio output: {error}"))?;
-	Ok((stream, producer, sample_rate))
+	Ok((stream, producer, gain_producer, sample_rate))
 }
 
 fn build_stream<T>(
 	device: &Device,
 	config: &StreamConfig,
 	mut consumer: HeapCons<f32>,
+	gain_consumer: HeapCons<GainEvent>,
 	shared: Arc<SharedControl>,
 ) -> Result<Stream, String>
 where T: SizedSample + FromSample<f32>,
 {
 	let channels = (config.channels as usize).max(1);
 	let mut consumer_generation = shared.flush_generation.load(Ordering::Acquire);
+	let mut mixer = OutputMixer::new(gain_consumer);
 	let callback = move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
 		let zero = T::from_sample(0.0_f32);
 		let target_generation = shared.flush_generation.load(Ordering::Acquire);
 		if target_generation != consumer_generation {
 			consumer.clear();
 			consumer_generation = target_generation;
+			mixer.reset();
 			shared.flush_acknowledged.store(target_generation, Ordering::Release);
 			for sample in data.iter_mut() {
 				*sample = zero;
@@ -1094,8 +1352,10 @@ where T: SizedSample + FromSample<f32>,
 			}
 			return;
 		}
-		let volume = shared.volume();
 		let frames = data.len() / channels;
+		let base_frame = shared.played_frames.load(Ordering::Acquire);
+		mixer.begin_block(&shared, base_frame);
+		let volume = if shared.muted() { 0.0 } else { shared.volume() };
 		let mut filled_samples = 0_usize;
 		let mut played_frames = 0_u64;
 		for _ in 0..frames {
@@ -1103,8 +1363,10 @@ where T: SizedSample + FromSample<f32>,
 			if consumer.pop_slice(&mut frame) < 2 {
 				break;
 			}
-			let left = frame[0] * volume;
-			let right = frame[1] * volume;
+			let gain = mixer.gain_at(base_frame + played_frames);
+			let scale = gain * volume;
+			let left = frame[0] * scale;
+			let right = frame[1] * scale;
 			if channels == 1 {
 				data[filled_samples] = T::from_sample((left + right) * 0.5);
 			} else {
@@ -1150,6 +1412,7 @@ mod tests {
 			track: Track::local(path),
 			source: StreamSource::Local { path: path.to_path_buf() },
 			duration_ms: None,
+			gain: 1.0,
 		}
 	}
 
@@ -1167,6 +1430,17 @@ mod tests {
 		runtime.producer = Some(producer);
 		runtime.output_rate = output_rate;
 		(runtime, signal_rx, consumer)
+	}
+
+	fn setup_test_runtime_with_gain(
+		capacity: usize,
+		output_rate: u32,
+	) -> (AudioRuntime, StdReceiver<AudioSignal>, HeapCons<f32>, HeapCons<GainEvent>) {
+		let (mut runtime, signals, consumer) = setup_test_runtime(capacity, output_rate);
+		let ring = HeapRb::<GainEvent>::new(64);
+		let (producer, gain_consumer) = ring.split();
+		runtime.gain_producer = Some(producer);
+		(runtime, signals, consumer, gain_consumer)
 	}
 
 	fn ack_flushes(shared: &Arc<SharedControl>, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
@@ -1555,7 +1829,7 @@ mod tests {
 			username: String::new(),
 			password: String::new(),
 		};
-		runtime.active = Some(ActiveTrack::new(active_plan, active_stream));
+		runtime.active = Some(ActiveTrack::new(active_plan, active_stream, 1));
 		let mut next_plan = plan_item(2, &path_b);
 		let next_stream = TrackStream::open(&next_plan, 48_000, 0).unwrap();
 		next_plan.source = StreamSource::WebDav {
@@ -1660,6 +1934,7 @@ mod tests {
 			track: Track::local(Path::new("track.mp3")),
 			source,
 			duration_ms: None,
+			gain: 1.0,
 		};
 		let local_source = || StreamSource::Local { path: cached.clone() };
 		let webdav_source = || StreamSource::WebDav {
@@ -1734,6 +2009,7 @@ mod tests {
 			track: Track::local(Path::new("track.mp3")),
 			source,
 			duration_ms: None,
+			gain: 1.0,
 		};
 		let local_source = || StreamSource::Local { path: cached.clone() };
 		let webdav_source = || StreamSource::WebDav {
@@ -1816,6 +2092,7 @@ mod tests {
 			track: Track::local(Path::new("track.mp3")),
 			source,
 			duration_ms: None,
+			gain: 1.0,
 		};
 		let local_source = || StreamSource::Local { path: cached.clone() };
 		let fast_source = || StreamSource::WebDav {
@@ -1978,6 +2255,7 @@ mod tests {
 					password: String::new(),
 				},
 				duration_ms: None,
+				gain: 1.0,
 			}],
 			cycle: false,
 			start_ms: 0,
@@ -2142,5 +2420,113 @@ mod tests {
 		assert_eq!(session, 9);
 		assert_eq!(queue_id, 5);
 		assert!(active);
+	}
+
+	#[test]
+	fn output_mixer_applies_gain_events_at_exact_frames() {
+		let shared = SharedControl::new();
+		let ring = HeapRb::<GainEvent>::new(16);
+		let (mut producer, consumer) = ring.split();
+		producer.try_push(GainEvent { frame: 0, gain: 2.0 }).unwrap();
+		producer.try_push(GainEvent { frame: 3, gain: 0.5 }).unwrap();
+		producer.try_push(GainEvent { frame: 5, gain: 1.5 }).unwrap();
+		let mut mixer = OutputMixer::new(consumer);
+		mixer.begin_block(&shared, 0);
+		let gains: Vec<f32> = (0..7).map(|frame| mixer.gain_at(frame)).collect();
+		assert_eq!(gains, vec![2.0, 2.0, 2.0, 0.5, 0.5, 1.5, 1.5]);
+	}
+
+	#[test]
+	fn output_mixer_override_compensates_volume_once_and_ends_at_until() {
+		let shared = SharedControl::new();
+		shared.set_volume(0.8);
+		let ring = HeapRb::<GainEvent>::new(16);
+		let (mut producer, consumer) = ring.split();
+		producer.try_push(GainEvent { frame: 0, gain: 1.5 }).unwrap();
+		producer.try_push(GainEvent { frame: 10, gain: 1.0 }).unwrap();
+		let mut mixer = OutputMixer::new(consumer);
+		mixer.begin_block(&shared, 0);
+		assert_eq!(mixer.gain_at(0), 1.5);
+		let generation = shared.schedule_gain_override(5, 10, 3.0, 0.5);
+		mixer.begin_block(&shared, 5);
+		assert!((shared.volume() - 0.4).abs() < 1.0e-6);
+		assert_eq!(mixer.gain_at(5), 3.0);
+		assert_eq!(mixer.gain_at(9), 3.0);
+		assert_eq!(shared.gain_override_applied_generation(), generation);
+		mixer.begin_block(&shared, 10);
+		assert!((shared.volume() - 0.4).abs() < 1.0e-6);
+		assert_eq!(mixer.gain_at(10), 1.0);
+		assert_eq!(mixer.gain_at(12), 1.0);
+	}
+
+	#[test]
+	fn output_mixer_volume_compensation_clamps_at_full_volume() {
+		let shared = SharedControl::new();
+		shared.set_volume(0.9);
+		let ring = HeapRb::<GainEvent>::new(8);
+		let (_producer, consumer) = ring.split();
+		let mut mixer = OutputMixer::new(consumer);
+		shared.schedule_gain_override(0, 4, 0.5, 2.0);
+		mixer.begin_block(&shared, 0);
+		assert_eq!(shared.volume(), 1.0);
+		assert_eq!(mixer.gain_at(0), 0.5);
+	}
+
+	#[test]
+	fn apply_track_gain_schedules_override_and_emits_applied_volume() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("long.wav");
+		let frames = 48_000_usize;
+		write_test_wav(&path, 48_000, &vec![0.25_f32; frames], &vec![0.25_f32; frames]);
+		let (mut runtime, signals, mut consumer, _gain_consumer) = (
+			setup_test_runtime_with_gain(10_000, 48_000)
+		);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let plan = AudioPlan {
+			session: 3,
+			current: plan_item(7, &path),
+			upcoming: Vec::new(),
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(runtime.active.is_some());
+		let _ = callback_block(&mut consumer, &runtime, 480);
+		runtime.handle_command(AudioCommand::ApplyTrackGain { queue_id: 7, gain: 2.0 });
+		assert_eq!(runtime.ring_tracks[0].gain, 2.0);
+		assert_eq!(runtime.shared.gain_override_from(), 480);
+		assert_eq!(runtime.shared.gain_override_gain(), 2.0);
+		assert!((runtime.shared.gain_override_ratio() - 0.5).abs() < 1.0e-6);
+		assert_eq!(runtime.shared.gain_override_until(), NO_GAIN_OVERRIDE_FRAME);
+		let generation = runtime.pending_override.as_ref().expect("pending override").generation;
+		runtime.shared.compensate_volume(0.5);
+		runtime.shared.mark_gain_override_applied(generation);
+		runtime.service_playback();
+		let mut applied_volume = None;
+		while let Ok(signal) = signals.try_recv() {
+			if let AudioSignal::TrackGainApplied { session, volume } = signal {
+				assert_eq!(session, 3);
+				applied_volume = Some(volume);
+			}
+		}
+		assert!((applied_volume.expect("gain applied signal") - 0.4).abs() < 1.0e-5);
+		assert!(runtime.pending_override.is_none());
+		let mut guard = 0;
+		while runtime.shared.gain_override_until() == NO_GAIN_OVERRIDE_FRAME && guard < 500 {
+			let _ = callback_block(&mut consumer, &runtime, 480);
+			runtime.service_playback();
+			guard += 1;
+		}
+		assert_eq!(runtime.shared.gain_override_until(), runtime.produced_frames);
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
 	}
 }

@@ -137,7 +137,7 @@ impl Ui {
 				} else {
 					snapshot.audio_devices.len() as f32 * 60.0
 				};
-				desc_h + 10.0 + rows + 18.0 + note_h + 12.0
+				desc_h + 10.0 + rows + 18.0 + 88.0 + note_h + 12.0
 			}
 			SettingsTab::Storage => {
 				let desc = "Played WebDAV tracks are copied into a local cache so they can be replayed quickly, even if the connection is slow.";
@@ -616,6 +616,59 @@ impl Ui {
 			y += 8.0;
 		}
 		y += 10.0;
+		let normalization = snapshot.settings.loudness_normalization;
+		let card = Rect::new(x, y, width, 72.0);
+		let id = self.reserve_id();
+		let hovered = self.is_hovered(id);
+		self.painter.rounded_rect(
+			card,
+			12.0,
+			if hovered { theme::HOVER_STRONG } else { theme::ELEVATED },
+		);
+		if !hovered {
+			self.draw_rounded_border(card, 12.0, theme::BORDER_SOFT);
+		}
+		self.painter.text_in(
+			Rect::new(card.x + 18.0, card.y + 10.0, card.w - 90.0, 22.0),
+			"Normalize track loudness",
+			style(14.5, w600(), theme::TEXT),
+			Align::Left,
+		);
+		self.painter.text_in(
+			Rect::new(card.x + 18.0, card.y + 33.0, card.w - 90.0, 18.0),
+			"Match tracks to -14 LUFS with -1 dBTP peak protection.",
+			style(12.0, w400(), theme::TEXT_SECONDARY),
+			Align::Left,
+		);
+		self.painter.text_in(
+			Rect::new(card.x + 18.0, card.y + 50.0, card.w - 90.0, 16.0),
+			"Takes effect for upcoming tracks.",
+			style(11.5, w400(), theme::TEXT_MUTED),
+			Align::Left,
+		);
+		let switch = Rect::new(card.right() - 18.0 - 40.0, card.y + 25.0, 40.0, 22.0);
+		self.painter.rounded_rect(
+			switch,
+			11.0,
+			if normalization {
+				theme::ACCENT
+			} else {
+				Color::alpha(0xffffff, 0.12)
+			},
+		);
+		let knob_x = if normalization {
+			switch.x + switch.w - 11.0
+		} else {
+			switch.x + 11.0
+		};
+		self.painter.circle(knob_x, switch.y + switch.h * 0.5, 8.0, theme::TEXT);
+		self.push_hotspot(
+			id,
+			card,
+			Action::ToggleLoudnessNormalization,
+			CursorKind::PointingHand,
+		);
+		y += 72.0 + 16.0;
 		let note = "Legato plays through the system's shared output. Exclusive, bit-perfect playback is on the roadmap.";
 		self.draw_wrapped(x, y, width, note, style(12.0, w400(), theme::TEXT_MUTED), Align::Left);
 	}

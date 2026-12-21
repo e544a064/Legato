@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::audio::decoder::{MediaInput, TrackDecoder};
+use crate::audio::decoder::{MediaInput, TrackDecoder, write_test_wav};
 use crate::audio::{AudioBackend, AudioCommand, AudioPlan, AudioSignal, StreamSource};
 use crate::cache::{CacheDownloadOutcome, CacheManager, download_to_cache};
 use crate::engine::{
@@ -33,6 +33,7 @@ use crate::secrets::{MemorySecretStore, SecretStore, remote_secret_key};
 struct FakeAudioState {
 	commands: Mutex<Vec<AudioCommand>>,
 	paused: AtomicBool,
+	muted: AtomicBool,
 	volume_bits: AtomicU32,
 	played_frames: AtomicU64,
 	sample_rate: AtomicU32,
@@ -72,6 +73,17 @@ impl FakeAudio {
 		self.loads().last().cloned().expect("expected at least one audio plan")
 	}
 
+	fn applied_gain(&self, queue_id: u64) -> Option<f32> {
+		self
+		. commands()
+		. into_iter()
+		. rev()
+		. find_map(|command| match command {
+			AudioCommand::ApplyTrackGain { queue_id: id, gain } if id == queue_id => Some(gain),
+			_ => None,
+		})
+	}
+
 	fn stop_count(&self) -> usize {
 		self
 		. commands()
@@ -88,6 +100,10 @@ impl FakeAudio {
 		self.state.paused.load(Ordering::Acquire)
 	}
 
+	fn muted(&self) -> bool {
+		self.state.muted.load(Ordering::Acquire)
+	}
+
 	fn volume(&self) -> f32 {
 		f32::from_bits(self.state.volume_bits.load(Ordering::Acquire))
 	}
@@ -96,6 +112,10 @@ impl FakeAudio {
 impl AudioBackend for FakeAudio {
 	fn set_paused(&self, paused: bool) {
 		self.state.paused.store(paused, Ordering::Release);
+	}
+
+	fn set_muted(&self, muted: bool) {
+		self.state.muted.store(muted, Ordering::Release);
 	}
 
 	fn set_volume(&self, volume: f32) {
@@ -244,6 +264,20 @@ fn write_wav(path: &Path, sample_rate: u32, frames: usize, value: f32) {
 		std::fs::create_dir_all(parent).unwrap();
 	}
 	std::fs::write(path, wav_bytes(sample_rate, frames, value)).unwrap();
+}
+
+fn write_tone_wav(path: &Path, sample_rate: u32, seconds: f32, amplitude: f32) {
+	if let Some(parent) = path.parent() {
+		std::fs::create_dir_all(parent).unwrap();
+	}
+	let frames = (sample_rate as f32 * seconds).round() as usize;
+	let samples: Vec<f32> = (0..frames)
+	. map(|index| {
+		let phase = std::f64::consts::TAU * 997.0 * index as f64 / sample_rate as f64;
+		(phase.sin() * amplitude as f64) as f32
+	})
+	. collect();
+	write_test_wav(path, sample_rate, &samples, &samples);
 }
 
 fn track_names(snapshot: &AppSnapshot) -> Vec<String> {
@@ -433,16 +467,19 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(engine.audio.last_plan().start_ms, 5);
 	assert!(!engine.audio.paused());
 
-	// Volume and mute use the effective volume.
+	// Volume and mute are tracked independently so loudness compensation can
+	// adjust the volume bar without losing the user's volume while muted.
 	engine.send(Command::SetVolume { volume: 0.5 });
 	engine.wait_for("volume", |snapshot| (snapshot.playback.volume - 0.5).abs() < 0.001);
 	assert!((engine.audio.volume() - 0.5).abs() < 0.001);
 	engine.send(Command::ToggleMute);
 	let snapshot = engine.wait_for("muted", |snapshot| snapshot.playback.muted);
 	assert_eq!(snapshot.playback.status, PlaybackStatus::Playing);
-	assert_eq!(engine.audio.volume(), 0.0);
+	assert!(engine.audio.muted());
+	assert!((engine.audio.volume() - 0.5).abs() < 0.001);
 	engine.send(Command::ToggleMute);
 	engine.wait_for("unmuted", |snapshot| !snapshot.playback.muted);
+	assert!(!engine.audio.muted());
 	assert!((engine.audio.volume() - 0.5).abs() < 0.001);
 
 	// Shuffle and repeat update the plan for the loaded session.
@@ -658,6 +695,7 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 		start_frame: 100,
 		start_ms: 0,
 		duration_ms: Some(5000),
+		gain: 1.0,
 	});
 	engine.wait_for("track started", |snapshot| snapshot.playback.duration_ms == 5000);
 	engine.audio.set_played_frames(10_100);
@@ -674,6 +712,7 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 		start_frame: 48_100,
 		start_ms: 250,
 		duration_ms: Some(6000),
+		gain: 1.0,
 	});
 	let snapshot = engine.wait_for(
 		"advanced to b",
@@ -1271,7 +1310,7 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		|snapshot| snapshot.playback.status == PlaybackStatus::Playing,
 	);
 	let current_id = snapshot.queue.current().unwrap().id;
-	let plan = engine.audio.last_plan();
+	let plan = engine.audio.loads().into_iter().next().expect("expected the initial audio plan");
 	match &plan.current.source {
 		StreamSource::WebDav { url, username, password } => {
 			assert_eq!(url, &server.file_url);
@@ -1282,6 +1321,10 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 	}
 	let cached = engine.wait_for("remote cached", |snapshot| snapshot.cache.entries == 1);
 	assert!(cached.cache.used_bytes >= wav.len() as u64);
+	assert_eq!(cached.settings.loudness_normalization, true);
+	engine.wait_until("cached remote track analyzed", || {
+		engine.data_dir.join("loudness.json").is_file()
+	});
 	let cache_files: Vec<PathBuf> = (
 		std::fs::read_dir(&engine.cache_dir)
 		. unwrap()
@@ -1715,4 +1758,88 @@ fn native_path_overrides_take_precedence() {
 	);
 	assert_eq!(data_dir, exe_dir.join("data"));
 	assert_eq!(cache_dir, cache_override);
+}
+
+#[test]
+fn local_tracks_are_normalized_when_queued_and_settings_persist() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("music");
+	let path = music.join("quiet.wav");
+	write_tone_wav(&path, 48_000, 1.0, 0.1);
+	let track = Track::local(&path);
+	let engine = TestEngine::start(&temp);
+	assert!(engine.handle.latest().settings.loudness_normalization);
+	engine.send(Command::AddToQueue { track });
+	let snapshot = engine.wait_for("track queued", |snapshot| snapshot.queue.items.len() == 1);
+	let current_id = snapshot.queue.current().unwrap().id;
+	engine.wait_until("local track analyzed", || {
+		engine.data_dir.join("loudness.json").is_file()
+	});
+	engine.send(Command::PlayPause);
+	engine.wait_for("playing", |snapshot| snapshot.playback.status == PlaybackStatus::Playing);
+	let analysis_plan = engine.audio.last_plan();
+	assert!(
+		analysis_plan.current.gain > 1.5 && analysis_plan.current.gain < 2.5,
+		"gain was {}",
+		analysis_plan.current.gain,
+	);
+	engine.send(Command::SetLoudnessNormalization { enabled: false });
+	engine.wait_for(
+		"normalization disabled",
+		|snapshot| !snapshot.settings.loudness_normalization,
+	);
+	let loads_before = engine.audio.loads().len();
+	engine.send(Command::PlayQueueItem { queue_id: current_id });
+	engine.wait_until("unnormalized plan", || engine.audio.loads().len() > loads_before);
+	assert_eq!(engine.audio.last_plan().current.gain, 1.0);
+	let data_dir = engine.data_dir.clone();
+	let cache_dir = engine.cache_dir.clone();
+	engine.shutdown();
+	std::thread::sleep(Duration::from_millis(80));
+
+	let restored = TestEngine::start_at(data_dir, cache_dir);
+	let snapshot = restored.wait_for("settings restored", |snapshot| {
+		!snapshot.settings.loudness_normalization
+	});
+	assert_eq!(snapshot.queue.items.len(), 1);
+	restored.shutdown();
+}
+
+#[test]
+fn late_local_analysis_applies_gain_and_compensates_volume() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = temp.path().join("late.wav");
+	write_tone_wav(&path, 48_000, 1.0, 0.1);
+	let track = Track::local(&path);
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::PlayNow { track });
+	let snapshot = engine.wait_for("playing", |snapshot| {
+		snapshot.playback.status == PlaybackStatus::Playing
+	});
+	let current_id = snapshot.queue.current().unwrap().id;
+	let first_plan = engine.audio.loads().into_iter().next().expect("initial plan");
+	assert_eq!(first_plan.current.gain, 1.0);
+	let session = first_plan.session;
+	engine.inject(AudioSignal::TrackStarted {
+		session,
+		queue_id: current_id,
+		start_frame: 0,
+		start_ms: 0,
+		duration_ms: Some(1000),
+		gain: 1.0,
+	});
+	engine.wait_until("late gain command", || {
+		engine.audio.applied_gain(current_id).is_some_and(|gain| gain > 1.5)
+	});
+	let gain = engine.audio.applied_gain(current_id).unwrap();
+	let compensated = 0.8 / gain;
+	engine.inject(AudioSignal::TrackGainApplied {
+		session,
+		volume: compensated,
+	});
+	let snapshot = engine.wait_for("volume compensated", |snapshot| {
+		(snapshot.playback.volume - compensated).abs() < 0.001
+	});
+	assert_eq!(snapshot.playback.status, PlaybackStatus::Playing);
+	engine.shutdown();
 }

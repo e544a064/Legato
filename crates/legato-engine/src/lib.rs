@@ -3,6 +3,7 @@
 mod audio;
 mod cache;
 mod engine;
+mod loudness;
 pub mod model;
 mod queue;
 pub mod secrets;

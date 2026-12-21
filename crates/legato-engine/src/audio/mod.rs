@@ -29,6 +29,7 @@ pub(crate) struct PlanItem {
 	pub track: Track,
 	pub source: StreamSource,
 	pub duration_ms: Option<u64>,
+	pub gain: f32,
 }
 
 impl PlanItem {
@@ -37,6 +38,14 @@ impl PlanItem {
 		&& (self.track.id == other.track.id)
 	}
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GainEvent {
+	pub frame: u64,
+	pub gain: f32,
+}
+
+pub(crate) const NO_GAIN_OVERRIDE_FRAME: u64 = u64::MAX;
 
 /// A complete playback plan. A new session restarts playback at `start_ms`;
 /// the same session only updates what comes after the current track.
@@ -55,6 +64,10 @@ pub(crate) enum AudioCommand {
 	CacheReady {
 		queue_id: u64,
 		path: PathBuf,
+	},
+	ApplyTrackGain {
+		queue_id: u64,
+		gain: f32,
 	},
 	SetDevice(Option<String>),
 	Stop,
@@ -79,6 +92,7 @@ pub(crate) enum AudioSignal {
 		start_frame: u64,
 		start_ms: u64,
 		duration_ms: Option<u64>,
+		gain: f32,
 	},
 	Ended {
 		session: u64,
@@ -89,12 +103,17 @@ pub(crate) enum AudioSignal {
 		message: String,
 		active: bool,
 	},
+	TrackGainApplied {
+		session: u64,
+		volume: f32,
+	},
 }
 
 pub(crate) type AudioSignalSink = Arc<dyn Fn(AudioSignal) + Send + Sync>;
 
 pub(crate) trait AudioBackend: Send + Sync {
 	fn set_paused(&self, paused: bool);
+	fn set_muted(&self, muted: bool);
 	fn set_volume(&self, volume: f32);
 	fn send(&self, command: AudioCommand);
 	fn played_frames(&self) -> u64;
@@ -104,22 +123,36 @@ pub(crate) trait AudioBackend: Send + Sync {
 
 pub(crate) struct SharedControl {
 	paused: AtomicBool,
+	muted: AtomicBool,
 	volume_bits: AtomicU32,
 	played_frames: AtomicU64,
 	flush_generation: AtomicU64,
 	flush_acknowledged: AtomicU64,
 	sample_rate: AtomicU32,
+	override_generation: AtomicU64,
+	override_from: AtomicU64,
+	override_until: AtomicU64,
+	override_gain_bits: AtomicU32,
+	override_ratio_bits: AtomicU32,
+	override_applied_generation: AtomicU64,
 }
 
 impl SharedControl {
 	pub fn new() -> Self {
 		Self {
 			paused: AtomicBool::new(false),
+			muted: AtomicBool::new(false),
 			volume_bits: AtomicU32::new(0.8_f32.to_bits()),
 			played_frames: AtomicU64::new(0),
 			flush_generation: AtomicU64::new(0),
 			flush_acknowledged: AtomicU64::new(0),
 			sample_rate: AtomicU32::new(48_000),
+			override_generation: AtomicU64::new(0),
+			override_from: AtomicU64::new(NO_GAIN_OVERRIDE_FRAME),
+			override_until: AtomicU64::new(0),
+			override_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+			override_ratio_bits: AtomicU32::new(1.0_f32.to_bits()),
+			override_applied_generation: AtomicU64::new(0),
 		}
 	}
 
@@ -131,6 +164,14 @@ impl SharedControl {
 		self.paused.load(Ordering::Acquire)
 	}
 
+	pub fn set_muted(&self, muted: bool) {
+		self.muted.store(muted, Ordering::Release);
+	}
+
+	pub fn muted(&self) -> bool {
+		self.muted.load(Ordering::Acquire)
+	}
+
 	pub fn set_volume(&self, volume: f32) {
 		let clamped = volume.clamp(0.0, 1.0);
 		self.volume_bits.store(clamped.to_bits(), Ordering::Release);
@@ -138,6 +179,83 @@ impl SharedControl {
 
 	pub fn volume(&self) -> f32 {
 		f32::from_bits(self.volume_bits.load(Ordering::Acquire))
+	}
+
+	pub fn compensate_volume(&self, ratio: f32) -> f32 {
+		loop {
+			let current_bits = self.volume_bits.load(Ordering::Acquire);
+			let current = f32::from_bits(current_bits);
+			let next = (current * ratio).clamp(0.0, 1.0);
+			let result = (
+				self
+				. volume_bits
+				. compare_exchange_weak(
+					current_bits,
+					next.to_bits(),
+					Ordering::AcqRel,
+					Ordering::Acquire,
+				)
+			);
+			if result.is_ok() {
+				return next;
+			}
+		}
+	}
+
+	pub fn schedule_gain_override(
+		&self,
+		from: u64,
+		until: u64,
+		gain: f32,
+		volume_ratio: f32,
+	) -> u64 {
+		self.override_from.store(from, Ordering::Release);
+		self.override_until.store(until, Ordering::Release);
+		self.override_gain_bits.store(gain.to_bits(), Ordering::Release);
+		self
+		. override_ratio_bits
+		. store(volume_ratio.to_bits(), Ordering::Release);
+		self.override_generation.fetch_add(1, Ordering::AcqRel) + 1
+	}
+
+	pub fn set_gain_override_until(&self, until: u64) {
+		self.override_until.store(until, Ordering::Release);
+	}
+
+	pub fn cancel_gain_override(&self) {
+		self.override_from.store(NO_GAIN_OVERRIDE_FRAME, Ordering::Release);
+		self.override_until.store(0, Ordering::Release);
+		self.override_generation.fetch_add(1, Ordering::AcqRel);
+	}
+
+	pub fn gain_override_generation(&self) -> u64 {
+		self.override_generation.load(Ordering::Acquire)
+	}
+
+	pub fn gain_override_from(&self) -> u64 {
+		self.override_from.load(Ordering::Acquire)
+	}
+
+	pub fn gain_override_until(&self) -> u64 {
+		self.override_until.load(Ordering::Acquire)
+	}
+
+	pub fn gain_override_gain(&self) -> f32 {
+		f32::from_bits(self.override_gain_bits.load(Ordering::Acquire))
+	}
+
+	pub fn gain_override_ratio(&self) -> f32 {
+		f32::from_bits(self.override_ratio_bits.load(Ordering::Acquire))
+	}
+
+	pub fn mark_gain_override_applied(&self, generation: u64) {
+		self
+		. override_applied_generation
+		. store(generation, Ordering::Release);
+	}
+
+	pub fn gain_override_applied_generation(&self) -> u64 {
+		self.override_applied_generation.load(Ordering::Acquire)
 	}
 
 	pub fn played_frames(&self) -> u64 {
@@ -163,6 +281,10 @@ impl AudioHandle {
 impl AudioBackend for AudioHandle {
 	fn set_paused(&self, paused: bool) {
 		self.shared.set_paused(paused);
+	}
+
+	fn set_muted(&self, muted: bool) {
+		self.shared.set_muted(muted);
 	}
 
 	fn set_volume(&self, volume: f32) {

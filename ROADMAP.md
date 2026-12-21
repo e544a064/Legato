@@ -92,7 +92,7 @@ This roadmap separates what shipped in v0.1 from the next planned steps. It is a
 - **Bit-perfect / exclusive output:** WASAPI exclusive, CoreAudio hog mode, ALSA direct/hw devices, integer/DSD-aware paths; device-rate switching for same-rate tracks.
 - **Higher-quality resampling:** windowed-sinc/polyphase resampler, selectable quality, noise-shaped dither when reducing bit depth.
 - **Gapless refinements:** verify MP3 encoder delay/padding via LAME/Xing tags across real-world files; gapless across device/sample-rate changes where the platform permits; network underrun handling that reports buffering/stalls without breaking the queue.
-- **DSP:** ReplayGain/EBU R128 track and album loudness, optional crossfade (explicitly separate from gapless), parametric EQ, balance, mono downmix, playback speed/pitch where practical.
+- **DSP:** ReplayGain tag reading and album loudness (track EBU R128 normalization shipped), optional crossfade (explicitly separate from gapless), parametric EQ, balance, mono downmix, playback speed/pitch where practical.
 - **Audio device resilience:** hot-plug detection, automatic fallback, device-specific buffer sizing, optional per-device remembered volume.
 - **Remote gapless under slow networks:** deeper configurable prefetch window, concurrent next-track prefetch, explicit buffering indicator while the next track is still downloading.
 

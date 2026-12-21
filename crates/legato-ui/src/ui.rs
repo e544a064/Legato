@@ -187,6 +187,7 @@ pub(crate) enum Action {
 	CycleRepeat,
 	SeekBar,
 	ToggleMute,
+	ToggleLoudnessNormalization,
 	VolumeBar,
 	Focus(Field),
 	AddFolderSubmit,
@@ -1483,6 +1484,11 @@ impl Ui {
 			Action::SeekBar | Action::VolumeBar => {}
 			Action::ToggleMute => {
 				self.engine.send(Command::ToggleMute);
+			}
+			Action::ToggleLoudnessNormalization => {
+				self.engine.send(Command::SetLoudnessNormalization {
+					enabled: !self.snapshot.settings.loudness_normalization,
+				});
 			}
 			Action::Focus(field) => {
 				self.focused = Some(field);

@@ -20,11 +20,12 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 - **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
 - **Gapless playback.** The next queued track is prepared off the audio thread while the current one plays and appended to the same continuous output stream at an exact frame marker; seeks prime the current seek position and next track atomically before publishing audio. MP3 and Ogg Vorbis encoder delay/padding and boundary silence are trimmed, same-rate tracks pass through without resampling, mixed sample rates use a streaming cubic resampler, and boundary-silence trimming keeps queued transitions seamless on files with silent intros or tails.
+- **Loudness normalization.** Tracks are matched to −14 LUFS with a −1 dBTP true-peak ceiling and a +12 dB maximum boost cap using EBU R128 K-weighted integrated loudness. Local files are analyzed as soon as they enter the queue, cached WebDAV files as soon as their cache download completes, and results are stored in `loudness.json`. Uncached WebDAV streams start immediately at unity gain; once caching and analysis finish while the track is playing, its gain is applied with frame-accurate volume-bar compensation so the audible level does not jump. The **Normalize track loudness** toggle in Settings → Audio is on by default.
 - **Text fields** support typing, Backspace, Enter, Tab, IME commits and clipboard paste (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS, and `Shift+Insert` on Windows/Linux). Pasted line breaks and control characters are stripped; spaces and Unicode are preserved. Settings paste works in every textbox: folder path, WebDAV display name/URL/folder/username/password, and cache folder.
 - **Settings.**
   - Music folders: add and remove local roots.
   - WebDAV: add/edit/remove/test connections, optional folder inside the server, Koofr preset, optional "Use Koofr preset" action inside the form. Folder paths accept `/` or `\`, ignore surrounding slashes/spaces, percent-encode spaces and Unicode in requests, and reject `.`/`..` segments.
-  - Audio: choose the output device from the system's available devices.
+  - Audio: choose the output device from the system's available devices and toggle **Normalize track loudness**.
   - Storage: cache usage, cache limit (256 MB to 4 GB), and cache folder.
 - **Persistence.** Settings, queue, current selection, shuffle/repeat modes, volume and active output device are stored in the platform data directory. Restoring the app does not start playback automatically.
 - **Credentials.** WebDAV passwords are stored only in the operating system credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in `settings.json` or in UI snapshots.
@@ -33,7 +34,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 
 - **Library** (grouping by artist, album, genre and so on) is visible in the sidebar as a disabled "SOON" placeholder. Aggregating local and remote sources into the Library is the headline item in [ROADMAP.md](ROADMAP.md).
 - Explorer actions apply to **one track at a time**; multi-select and bulk insertion are on the roadmap.
-- No playlist files, tag editing, search, cover art, lyrics, equalizer, ReplayGain, tray icon, or OS media-key integration yet.
+- No playlist files, tag editing, search, cover art, lyrics, equalizer, or OS media-key integration yet.
 - Text fields do not yet have select-all, copy, cut, undo, or caret movement; paste inserts at the end of the field.
 
 ## Getting started
@@ -159,7 +160,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 82 tests, all headless and hardware-independent:
+The current suite has 93 tests, all headless and hardware-independent:
 
 - **Queue logic (14 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, retaining only the current track, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -173,6 +174,8 @@ The current suite has 82 tests, all headless and hardware-independent:
 - **Clear queue prompt (1 test):** the confirmation message reflects playback state and track count, and the action is unavailable when nothing would be removed.
 - **Queue action feedback (4 tests):** queue-count increases trigger pulse feedback, empty counts and removals do not, rapid additions stack up to three pulses, track confirmations and pulses expire after their animations, and the latest track action owns the confirmation.
 - **Tooltips (2 tests):** tooltips wait for the hover delay before showing, stay pending through the settle grace window, appear above the hovered button with a below fallback near the top edge, and clamp horizontally inside the window.
+- **Loudness analysis (5 tests):** K-weighting coefficients match the 48 kHz reference; integrated loudness tracks level and gates silence; true-peak detection finds inter-sample peaks; gain respects target, peak ceiling and boost cap; WAV analysis and cache fingerprints round-trip.
+- **Loudness normalization (6 tests):** gain events apply at exact output frames; late gain overrides compensate the volume bar once and expire at the track end; compensation clamps at full volume; the audio runtime schedules overrides and emits applied-volume signals; local queue analysis applies cached gain and persists the settings toggle; late local analysis emits a gain command and compensates the volume bar.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
@@ -191,6 +194,7 @@ A manual UI checklist for a release candidate:
 4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue while playing (confirm the dialog, the current track remains and playback continues), then clear while stopped (the queue empties).
 5. Add a WebDAV server with an optional folder, test, save, browse, stream, then play again to confirm the cached copy is used. Confirm the connection opens directly into that folder and has no breadcrumb above the connection name.
 6. Restart the app and confirm settings and queue are restored without playback starting.
+7. Toggle **Normalize track loudness** in Settings → Audio, confirm quiet and loud tracks play at matched loudness, and confirm an uncached WebDAV track compensates the volume bar without an audible jump once analysis finishes.
 
 ## Style
 

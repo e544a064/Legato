@@ -23,6 +23,11 @@ use crate::cache::{
 	MIN_CACHE_LIMIT_MB,
 	download_to_cache,
 };
+use crate::loudness::{
+	LoudnessAnalysis,
+	LoudnessCache,
+	analyze_file,
+};
 use crate::model::{
 	APP_VERSION,
 	AppSnapshot,
@@ -41,6 +46,7 @@ use crate::model::{
 	PlaybackStatus,
 	QueueEntry,
 	RemoteConfig,
+	RepeatMode,
 	Settings,
 	SourceKey,
 	Track,
@@ -55,6 +61,7 @@ const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const POSITION_EMIT_STEP_MS: u64 = 200;
 const CACHE_PREFETCH_AHEAD: usize = 3;
+const LOUDNESS_WORKERS: usize = 2;
 
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -256,6 +263,17 @@ pub(crate) enum Signal {
 		path: PathBuf,
 		result: Result<CacheDownloadOutcome, String>,
 	},
+	LoudnessAnalyzed {
+		key: String,
+		fingerprint: String,
+		result: Result<LoudnessAnalysis, String>,
+	},
+}
+
+struct LoudnessJob {
+	key: String,
+	fingerprint: String,
+	path: PathBuf,
 }
 
 enum ListRequest {
@@ -302,6 +320,7 @@ struct Engine {
 
 	settings_path: PathBuf,
 	queue_path: PathBuf,
+	loudness_path: PathBuf,
 	default_cache_dir: PathBuf,
 	settings: Settings,
 	queue: Queue,
@@ -311,6 +330,10 @@ struct Engine {
 	cache_job: Option<ActiveCacheJob>,
 	cache_skipped: HashSet<String>,
 	cache_job_id: u64,
+	loudness: LoudnessCache,
+	loudness_pending: std::collections::VecDeque<LoudnessJob>,
+	loudness_scheduled: HashSet<String>,
+	loudness_running: usize,
 
 	playback: PlaybackState,
 	session_counter: u64,
@@ -350,6 +373,7 @@ impl Engine {
 		let data_dir = config.data_dir.clone();
 		let settings_path = data_dir.join("settings.json");
 		let queue_path = data_dir.join("queue.json");
+		let loudness_path = data_dir.join("loudness.json");
 		let mut startup_warning: Option<String> = None;
 		if let Err(error) = std::fs::create_dir_all(&data_dir) {
 			let message = format!("Could not create data folder {}: {error}", data_dir.display());
@@ -374,6 +398,14 @@ impl Engine {
 					|| format!("Could not read queue.json: {error}"),
 				);
 				Queue::default()
+			}
+		};
+		let loudness = match load_json::<LoudnessCache>(&loudness_path) {
+			Ok(Some(cache)) => cache,
+			Ok(None) => LoudnessCache::default(),
+			Err(error) => {
+				log::warn!("could not read loudness.json: {error}");
+				LoudnessCache::default()
 			}
 		};
 		let cache_dir = settings.cache_dir.clone().unwrap_or_else(|| config.cache_dir.clone());
@@ -412,6 +444,7 @@ impl Engine {
 		if let Some(current) = queue.current() {
 			playback.duration_ms = current.track.duration_ms.unwrap_or(0);
 		}
+		audio.set_muted(playback.muted);
 		audio.set_volume(playback.volume);
 		audio.set_paused(true);
 
@@ -423,6 +456,7 @@ impl Engine {
 			audio,
 			settings_path,
 			queue_path,
+			loudness_path,
 			default_cache_dir: config.cache_dir,
 			settings,
 			queue,
@@ -432,6 +466,10 @@ impl Engine {
 			cache_job: None,
 			cache_skipped: HashSet::new(),
 			cache_job_id: 0,
+			loudness,
+			loudness_pending: std::collections::VecDeque::new(),
+			loudness_scheduled: HashSet::new(),
+			loudness_running: 0,
 			playback,
 			session_counter: 0,
 			active_audio_session: None,
@@ -458,6 +496,7 @@ impl Engine {
 		};
 		engine.refresh_cache_info();
 		engine.refresh_cache_prefetch();
+		engine.schedule_queue_loudness();
 		if let Some(warning) = engine.startup_warning.take() {
 			engine.notify(NoticeKind::Error, warning);
 		}
@@ -604,10 +643,6 @@ impl Engine {
 		}
 	}
 
-	fn effective_volume(&self) -> f32 {
-		if self.playback.muted { 0.0 } else { self.playback.volume }
-	}
-
 	fn enrich_track(&self, track: &mut Track) {
 		let TrackLocator::Local { path } = &track.locator else {
 			return;
@@ -640,6 +675,115 @@ impl Engine {
 		if millis > 0 {
 			track.duration_ms = Some(millis.min(u64::MAX as u128) as u64);
 		}
+	}
+
+	fn track_normalization_gain(&self, track: &Track) -> f32 {
+		if !self.settings.loudness_normalization {
+			return 1.0;
+		}
+		let Some((key, fingerprint, _)) = self.loudness_source_for_track(track) else {
+			return 1.0;
+		};
+		self
+		. loudness
+		. analysis_for(&key, &fingerprint)
+		. map_or(1.0, |analysis| analysis.gain)
+	}
+
+	fn loudness_source_for_track(&self, track: &Track) -> Option<(String, String, PathBuf)> {
+		match &track.locator {
+			TrackLocator::Local { path } => {
+				let fingerprint = local_loudness_fingerprint(path)?;
+				Some((format!("local|{}", path_key(path)), fingerprint, path.clone()))
+			}
+			TrackLocator::WebDav { server_id, url } => {
+				let cached = self.cache.cached_path(track)?;
+				let fingerprint = cached_loudness_fingerprint(&cached)?;
+				Some((format!("webdav|{server_id}|{url}"), fingerprint, cached))
+			}
+		}
+	}
+
+	fn schedule_queue_loudness(&mut self) {
+		if !self.settings.loudness_normalization {
+			return;
+		}
+		let tracks: Vec<Track> = (
+			self
+			. queue
+			. snapshot()
+			. items
+			. into_iter()
+			. map(|entry| entry.track)
+			. collect()
+		);
+		for track in tracks {
+			self.schedule_track_loudness(&track);
+		}
+		self.pump_loudness_jobs();
+	}
+
+	fn schedule_track_loudness(&mut self, track: &Track) {
+		let Some((key, fingerprint, path)) = self.loudness_source_for_track(track) else {
+			return;
+		};
+		if self.loudness.analysis_for(&key, &fingerprint).is_some() {
+			return;
+		}
+		let token = format!("{key}|{fingerprint}");
+		if !self.loudness_scheduled.insert(token) {
+			return;
+		}
+		self.loudness_pending.push_back(LoudnessJob { key, fingerprint, path });
+	}
+
+	fn pump_loudness_jobs(&mut self) {
+		while self.loudness_running < LOUDNESS_WORKERS {
+			let Some(job) = self.loudness_pending.pop_front() else {
+				break;
+			};
+			self.loudness_running += 1;
+			let signal_tx = self.signal_tx.clone();
+			let task = tokio::task::spawn_blocking(move || {
+				let result = analyze_file(&job.path);
+				let _ = signal_tx.send(Signal::LoudnessAnalyzed {
+					key: job.key,
+					fingerprint: job.fingerprint,
+					result,
+				});
+			});
+			let _ = task;
+		}
+	}
+
+	fn apply_loudness_update(&mut self, key: &str, fingerprint: &str) {
+		if !self.settings.loudness_normalization {
+			return;
+		}
+		let current_matches = self.queue.current().is_some_and(|current| {
+			let Some((track_key, track_fingerprint, _)) = (
+				self.loudness_source_for_track(&current.track)
+			) else {
+				return false;
+			};
+			track_key == key && track_fingerprint == fingerprint
+		});
+		if current_matches && !self.awaiting_start {
+			let queue = self.queue.snapshot();
+			if queue.items.len() > 1 || queue.repeat != RepeatMode::Off {
+				self.send_plan_update();
+			}
+			if let Some(current) = self.queue.current() {
+				let gain = self.track_normalization_gain(&current.track);
+				self.audio.send(AudioCommand::ApplyTrackGain {
+					queue_id: current.id,
+					gain,
+				});
+			}
+		} else {
+			self.send_plan_update();
+		}
+		self.emit();
 	}
 
 	fn resolve_plan_item(&self, entry: &QueueEntry) -> PlanItem {
@@ -678,6 +822,7 @@ impl Engine {
 			track: entry.track.clone(),
 			source,
 			duration_ms,
+			gain: self.track_normalization_gain(&entry.track),
 		}
 	}
 
@@ -946,6 +1091,7 @@ impl Engine {
 				if let Some(id) = self.queue.play_now(&[track]) {
 					self.queue.jump_to(id);
 					self.save_queue();
+					self.schedule_queue_loudness();
 					self.load_current(0, PlaybackStatus::Playing);
 					self.emit();
 				}
@@ -956,6 +1102,7 @@ impl Engine {
 				let ids = self.queue.play_next(&[track]);
 				if !ids.is_empty() {
 					self.save_queue();
+					self.schedule_queue_loudness();
 					self.send_plan_update();
 					self.reset_cache_prefetch();
 					self.emit();
@@ -967,6 +1114,7 @@ impl Engine {
 				let ids = self.queue.add_to_queue(&[track]);
 				if !ids.is_empty() {
 					self.save_queue();
+					self.schedule_queue_loudness();
 					self.send_plan_update();
 					self.reset_cache_prefetch();
 					self.emit();
@@ -1012,13 +1160,25 @@ impl Engine {
 				if self.playback.volume > 0.0 {
 					self.playback.muted = false;
 				}
-				self.audio.set_volume(self.effective_volume());
+				self.audio.set_volume(self.playback.volume);
+				self.audio.set_muted(self.playback.muted);
 				self.emit();
 			}
 			Command::ToggleMute => {
 				self.playback.muted = !self.playback.muted;
-				self.audio.set_volume(self.effective_volume());
+				self.audio.set_muted(self.playback.muted);
 				self.emit();
+			}
+			Command::SetLoudnessNormalization { enabled } => {
+				if self.settings.loudness_normalization != enabled {
+					self.settings.loudness_normalization = enabled;
+					self.save_settings();
+					if enabled {
+						self.schedule_queue_loudness();
+					}
+					self.send_plan_update();
+					self.emit();
+				}
 			}
 			Command::ToggleShuffle => {
 				self.toggle_shuffle();
@@ -1797,6 +1957,7 @@ impl Engine {
 						) {
 							self.send_plan_update();
 						}
+						self.schedule_queue_loudness();
 						self.emit();
 					}
 					Ok(CacheDownloadOutcome::Skipped) => {
@@ -1809,6 +1970,32 @@ impl Engine {
 					}
 				}
 				self.refresh_cache_prefetch();
+			}
+			Signal::LoudnessAnalyzed { key, fingerprint, result } => {
+				self.loudness_running = self.loudness_running.saturating_sub(1);
+				let token = format!("{key}|{fingerprint}");
+				self.loudness_scheduled.remove(&token);
+				match result {
+					Ok(analysis) => {
+						let changed = self
+						. loudness
+						. analysis_for(&key, &fingerprint)
+						!= Some(&analysis);
+						self
+						. loudness
+						. store(key.clone(), fingerprint.clone(), analysis);
+						if let Err(error) = write_json(&self.loudness_path, &self.loudness) {
+							log::warn!("could not save loudness cache: {error}");
+						}
+						if changed {
+							self.apply_loudness_update(&key, &fingerprint);
+						}
+					}
+					Err(error) => {
+						log::warn!("could not analyze track loudness: {error}");
+					}
+				}
+				self.pump_loudness_jobs();
 			}
 		}
 	}
@@ -1852,6 +2039,7 @@ impl Engine {
 				start_frame,
 				start_ms,
 				duration_ms,
+				gain,
 			} => {
 				if self.active_audio_session != Some(session) {
 					return;
@@ -1875,6 +2063,23 @@ impl Engine {
 				}
 				self.save_queue();
 				self.reset_cache_prefetch();
+				let desired_gain = self.track_normalization_gain(&current.track);
+				if (
+					self.settings.loudness_normalization
+					&& (desired_gain - gain).abs() > 0.000_1
+				) {
+					self.audio.send(AudioCommand::ApplyTrackGain {
+						queue_id,
+						gain: desired_gain,
+					});
+				}
+				self.emit();
+			}
+			AudioSignal::TrackGainApplied { session, volume } => {
+				if self.active_audio_session != Some(session) {
+					return;
+				}
+				self.playback.volume = volume.clamp(0.0, 1.0);
 				self.emit();
 			}
 			AudioSignal::Ended { session } => {
@@ -2030,6 +2235,28 @@ fn list_local_entries(
 		. then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
 	});
 	Ok(entries)
+}
+
+fn local_loudness_fingerprint(path: &Path) -> Option<String> {
+	let metadata = std::fs::metadata(path).ok()?;
+	if !metadata.is_file() {
+		return None;
+	}
+	let modified = metadata
+	. modified()
+	. ok()
+	. and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+	. map(|duration| format!("{}.{}", duration.as_secs(), duration.subsec_nanos()))
+	. unwrap_or_else(|| "unknown".to_string());
+	Some(format!("local:{}:{modified}", metadata.len()))
+}
+
+fn cached_loudness_fingerprint(path: &Path) -> Option<String> {
+	let metadata = std::fs::metadata(path).ok()?;
+	if !metadata.is_file() {
+		return None;
+	}
+	Some(format!("cache:{}", metadata.len()))
 }
 
 fn path_key(path: &Path) -> String {

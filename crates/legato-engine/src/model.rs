@@ -62,6 +62,12 @@ pub struct Settings {
 	pub output_device: Option<String>,
 	pub cache_limit_mb: u64,
 	pub cache_dir: Option<PathBuf>,
+	#[serde(default = "default_loudness_normalization")]
+	pub loudness_normalization: bool,
+}
+
+fn default_loudness_normalization() -> bool {
+	true
 }
 
 impl Default for Settings {
@@ -72,6 +78,7 @@ impl Default for Settings {
 			output_device: None,
 			cache_limit_mb: 1024,
 			cache_dir: None,
+			loudness_normalization: true,
 		}
 	}
 }
@@ -410,6 +417,7 @@ pub enum Command {
 	Seek { position_ms: u64 },
 	SetVolume { volume: f32 },
 	ToggleMute,
+	SetLoudnessNormalization { enabled: bool },
 	ToggleShuffle,
 	CycleRepeat,
 	AddLocalRoot { path: String },
