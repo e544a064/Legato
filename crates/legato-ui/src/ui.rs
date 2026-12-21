@@ -6,6 +6,7 @@ use legato_engine::EngineHandle;
 use legato_engine::model::{
 	AppSnapshot,
 	Command,
+	ExplorerEntry,
 	ExplorerLocation,
 	PlaybackStatus,
 	SourceKey,
@@ -176,6 +177,7 @@ pub(crate) enum Action {
 	SelectQueue(u64),
 	QueueActivate(u64),
 	QueueRemove(u64),
+	QueueReveal(u64),
 	QueueDragStart(u64),
 	ClearQueue,
 	ConfirmClearQueue,
@@ -332,6 +334,7 @@ pub struct Ui {
 
 	pub(crate) explorer_location: Option<ExplorerLocation>,
 	pub(crate) explorer_selected: Option<usize>,
+	pub(crate) pending_explorer_reveal: Option<PendingExplorerReveal>,
 	pub(crate) explorer_list_rect: Rect,
 	pub(crate) queue_selected: Option<u64>,
 	pub(crate) queue_geometry: Option<QueueGeometry>,
@@ -361,6 +364,12 @@ const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
 const TOOLTIP_SETTLE_GRACE: Duration = Duration::from_millis(80);
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingExplorerReveal {
+	pub location: ExplorerLocation,
+	pub track_id: String,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TooltipTarget {
@@ -510,6 +519,7 @@ impl Ui {
 			settings_scroll: 0.0,
 			explorer_location,
 			explorer_selected: None,
+			pending_explorer_reveal: None,
 			explorer_list_rect: Rect::default(),
 			queue_selected: None,
 			queue_geometry: None,
@@ -763,6 +773,7 @@ impl Ui {
 			return;
 		}
 		if let Some(command) = mouse_navigation(button, self.view) {
+			self.pending_explorer_reveal = None;
 			self.engine.send(command);
 			return;
 		}
@@ -1144,6 +1155,7 @@ impl Ui {
 				}
 			}
 			KeyInput::Backspace if self.view == MainView::Explorer && !ctrl => {
+				self.pending_explorer_reveal = None;
 				self.engine.send(Command::GoBack);
 			}
 			_ => {}
@@ -1164,6 +1176,31 @@ impl Ui {
 			self.explorer_scroll = bottom - rect.h;
 		}
 		self.explorer_scroll = self.explorer_scroll.max(0.0);
+		self.remember_explorer_scroll();
+	}
+
+	fn apply_pending_explorer_reveal(&mut self, list_rect: Rect, max_scroll: f32) {
+		let Some(pending) = self.pending_explorer_reveal.clone() else {
+			return;
+		};
+		if (
+			self.snapshot.explorer.location.as_ref() != Some(&pending.location)
+			|| self.snapshot.explorer.loading
+		) {
+			return;
+		}
+		self.pending_explorer_reveal = None;
+		if self.snapshot.explorer.error.is_some() {
+			return;
+		}
+		let Some(index) = (
+			reveal_track_index(&self.snapshot.explorer.entries, &pending.track_id)
+		) else {
+			return;
+		};
+		self.explorer_selected = Some(index);
+		self.context_menu = None;
+		self.explorer_scroll = reveal_scroll_for_index(index, list_rect.h, max_scroll);
 		self.remember_explorer_scroll();
 	}
 
@@ -1192,6 +1229,7 @@ impl Ui {
 		if let Some(location) = entry.location {
 			self.view = MainView::Explorer;
 			self.explorer_selected = None;
+			self.pending_explorer_reveal = None;
 			self.explorer_scroll = 0.0;
 			self.engine.send(Command::OpenLocation(location));
 		} else if let Some(track) = entry.track {
@@ -1204,6 +1242,7 @@ impl Ui {
 			self.remember_explorer_scroll();
 		}
 		self.view = MainView::Settings;
+		self.pending_explorer_reveal = None;
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
 		self.context_menu = None;
@@ -1215,6 +1254,7 @@ impl Ui {
 			self.remember_explorer_scroll();
 		}
 		self.view = MainView::Queue;
+		self.pending_explorer_reveal = None;
 		self.context_menu = None;
 		self.focused = None;
 	}
@@ -1322,6 +1362,7 @@ impl Ui {
 			Action::OpenLocalRoot { root_id } => {
 				self.show_explorer();
 				self.explorer_selected = None;
+				self.pending_explorer_reveal = None;
 				self.engine.send(Command::OpenSource(ExplorerLocation::Local {
 					root_id,
 					relative: String::new(),
@@ -1341,6 +1382,7 @@ impl Ui {
 				};
 				self.show_explorer();
 				self.explorer_selected = None;
+				self.pending_explorer_reveal = None;
 				let root_url = remote.root_url().unwrap_or_else(|_| remote.url.clone());
 				self.engine.send(Command::OpenSource(ExplorerLocation::WebDav {
 					url: root_url.clone(),
@@ -1373,17 +1415,21 @@ impl Ui {
 				}
 			}
 			Action::Back => {
+				self.pending_explorer_reveal = None;
 				self.engine.send(Command::GoBack);
 			}
 			Action::Forward => {
+				self.pending_explorer_reveal = None;
 				self.engine.send(Command::GoForward);
 			}
 			Action::Refresh => {
+				self.pending_explorer_reveal = None;
 				self.engine.send(Command::RefreshExplorer);
 			}
 			Action::OpenFolder(location) => {
 				self.view = MainView::Explorer;
 				self.explorer_selected = None;
+				self.pending_explorer_reveal = None;
 				self.explorer_scroll = 0.0;
 				self.context_menu = None;
 				self.engine.send(Command::OpenLocation(location));
@@ -1448,6 +1494,37 @@ impl Ui {
 			}
 			Action::QueueRemove(queue_id) => {
 				self.engine.send(Command::RemoveQueueItem { queue_id });
+			}
+			Action::QueueReveal(queue_id) => {
+				let Some(track) = (
+					self
+					. snapshot
+					. queue
+					. items
+					. iter()
+					. find(|entry| entry.id == queue_id)
+					. map(|entry| entry.track.clone())
+				) else {
+					return;
+				};
+				let Ok(location) = track.explorer_location(&self.snapshot.settings) else {
+					return;
+				};
+				let already_loaded = (
+					self.snapshot.explorer.location.as_ref() == Some(&location)
+					&& !self.snapshot.explorer.loading
+					&& self.snapshot.explorer.error.is_none()
+				);
+				self.show_explorer();
+				self.explorer_selected = None;
+				self.pending_explorer_reveal = Some(PendingExplorerReveal {
+					location: location.clone(),
+					track_id: track.id,
+				});
+				if !already_loaded {
+					self.explorer_scroll = 0.0;
+					self.engine.send(Command::OpenLocation(location));
+				}
 			}
 			Action::QueueDragStart(_) => {}
 			Action::ClearQueue => {
@@ -1633,6 +1710,23 @@ pub(crate) fn clear_queue_prompt(snapshot: &AppSnapshot) -> Option<String> {
 	}
 }
 
+fn reveal_track_index(entries: &[ExplorerEntry], track_id: &str) -> Option<usize> {
+	entries
+	. iter()
+	. position(|entry| {
+		entry
+		. track
+		. as_ref()
+		. is_some_and(|track| track.id == track_id)
+	})
+}
+
+fn reveal_scroll_for_index(index: usize, viewport_height: f32, max_scroll: f32) -> f32 {
+	let row_center = (index as f32 + 0.5) * views::EXPLORER_ROW_HEIGHT;
+	let desired = row_center - viewport_height * 0.5;
+	desired.clamp(0.0, max_scroll.max(0.0))
+}
+
 fn mouse_navigation(button: UiMouseButton, view: MainView) -> Option<Command> {
 	if view != MainView::Explorer {
 		return None;
@@ -1806,6 +1900,33 @@ mod tests {
 		assert_eq!(left.x, 8.0);
 		let right = views::tooltip_rect(Rect::new(780.0, 200.0, 30.0, 30.0), 70.0, &layout);
 		assert_eq!(right.x, 702.0);
+	}
+
+	#[test]
+	fn reveal_track_index_finds_only_the_matching_track_row() {
+		let track = Track::local(std::path::Path::new("C:/Music/Album/Track.wav"));
+		let entries = vec![
+			ExplorerEntry::folder(
+				"Album".to_string(),
+				ExplorerLocation::Local {
+					root_id: "music".to_string(),
+					relative: "Album".to_string(),
+				},
+			),
+			ExplorerEntry::track(track.clone()),
+		];
+		assert_eq!(reveal_track_index(&entries, &track.id), Some(1));
+		assert_eq!(reveal_track_index(&entries, "local:C:/Music/Other.wav"), None);
+	}
+
+	#[test]
+	fn reveal_scroll_centers_the_row_and_clamps_to_bounds() {
+		let viewport = 300.0;
+		let max_scroll = 500.0;
+		let centered = reveal_scroll_for_index(10, viewport, max_scroll);
+		assert!((centered - (10.5 * views::EXPLORER_ROW_HEIGHT - 150.0)).abs() < 0.01);
+		assert_eq!(reveal_scroll_for_index(0, viewport, max_scroll), 0.0);
+		assert_eq!(reveal_scroll_for_index(20, viewport, max_scroll), 500.0);
 	}
 
 	#[test]

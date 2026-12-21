@@ -15,6 +15,7 @@ use super::{
 	Rect,
 	ScrollArea,
 	ScrollTarget,
+	TooltipTarget,
 	Ui,
 };
 use crate::icons::{self, Icon};
@@ -302,6 +303,56 @@ impl Ui {
 			self.push_hotspot(id, rect, action, CursorKind::PointingHand);
 		}
 		id
+	}
+
+	pub(super) fn quick_icon_button(
+		&mut self,
+		rect: Rect,
+		icon: Icon,
+		size: f32,
+		color: Color,
+		action: Action,
+		confirmed: Option<f32>,
+		tooltip: &'static str,
+		enabled: bool,
+	) {
+		let id = self.reserve_id();
+		let hovered = enabled && self.is_hovered(id);
+		if hovered {
+			self.painter.rounded_rect(rect, 8.0, theme::HOVER_STRONG);
+		}
+		if let Some(alpha) = confirmed {
+			let alpha = alpha.clamp(0.0, 1.0);
+			self.painter.rounded_rect(rect, 8.0, theme::SUCCESS.with_alpha(0.18 * alpha));
+			icons::draw(
+				&mut self.painter,
+				rect.x + rect.w * 0.5,
+				rect.y + rect.h * 0.5,
+				Icon::Check,
+				size,
+				theme::SUCCESS.with_alpha(alpha),
+			);
+		} else {
+			icons::draw(
+				&mut self.painter,
+				rect.x + rect.w * 0.5,
+				rect.y + rect.h * 0.5,
+				icon,
+				size,
+				if hovered { theme::TEXT } else { color },
+			);
+		}
+		self.push_hotspot(
+			id,
+			rect,
+			action,
+			if enabled { CursorKind::PointingHand } else { CursorKind::Default },
+		);
+		self.tooltip_targets.push(TooltipTarget {
+			id,
+			rect,
+			label: tooltip,
+		});
 	}
 
 	fn draw_sidebar(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {

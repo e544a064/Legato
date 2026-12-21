@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 pub const APP_NAME: &str = "Legato";
 pub const APP_VERSION: &str = match option_env!("LEGATO_VERSION") {
@@ -138,6 +139,16 @@ impl Track {
 		matches!(self.locator, TrackLocator::WebDav { .. })
 	}
 
+	/// The explorer folder containing this track, if its source is still configured.
+	pub fn explorer_location(&self, settings: &Settings) -> Result<ExplorerLocation, String> {
+		match &self.locator {
+			TrackLocator::Local { path } => local_track_explorer_location(path, settings),
+			TrackLocator::WebDav { server_id, url } => {
+				webdav_track_explorer_location(server_id, url, settings)
+			}
+		}
+	}
+
 	/// Title shown for the track, preferring an embedded title tag.
 	pub fn display_title(&self) -> &str {
 		self.title
@@ -229,6 +240,121 @@ impl Default for PlaybackState {
 			muted: false,
 		}
 	}
+}
+
+fn local_track_explorer_location(
+	path: &Path,
+	settings: &Settings,
+) -> Result<ExplorerLocation, String> {
+	let mut best: Option<(&LocalRoot, PathBuf)> = None;
+	for root in &settings.local_roots {
+		let Ok(relative) = path.strip_prefix(&root.path) else {
+			continue;
+		};
+		if relative.as_os_str().is_empty() {
+			continue;
+		}
+		let root_depth = root.path.components().count();
+		let replace = best.as_ref().is_none_or(|(current, _)| {
+			root_depth > current.path.components().count()
+		});
+		if replace {
+			best = Some((root, relative.to_path_buf()));
+		}
+	}
+	let Some((root, relative)) = best else {
+		return Err("This track's folder is no longer in Local.".to_string());
+	};
+	let parent = relative.parent().unwrap_or(Path::new(""));
+	let parts: Vec<String> = (
+		parent
+		. components()
+		. filter_map(|component| match component {
+			Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+			_ => None,
+		})
+		. collect()
+	);
+	Ok(ExplorerLocation::Local {
+		root_id: root.id.clone(),
+		relative: parts.join("/"),
+	})
+}
+
+fn webdav_track_explorer_location(
+	server_id: &str,
+	track_url: &str,
+	settings: &Settings,
+) -> Result<ExplorerLocation, String> {
+	let Some(remote) = (
+		settings
+		. remotes
+		. iter()
+		. find(|remote| remote.id == server_id)
+	) else {
+		return Err("This track's WebDAV connection is no longer configured.".to_string());
+	};
+	let root_url = remote.root_url()?;
+	let root = (
+		Url::parse(&root_url)
+		. map_err(|_| "That WebDAV address is not valid.".to_string())?
+	);
+	let mut track = (
+		Url::parse(track_url)
+		. map_err(|_| "That track address is not valid.".to_string())?
+	);
+	if (
+		track.scheme() != root.scheme()
+		|| track.host_str() != root.host_str()
+		|| track.port_or_known_default() != root.port_or_known_default()
+		|| !track.path().starts_with(root.path())
+		|| track.path() == root.path()
+	) {
+		return Err("This track is outside the configured WebDAV source.".to_string());
+	}
+	track.set_query(None);
+	track.set_fragment(None);
+	{
+		let mut segments = (
+			track
+			. path_segments_mut()
+			. map_err(|_| "That WebDAV track address cannot be used as a folder.".to_string())?
+		);
+		segments.pop_if_empty();
+		segments.pop();
+		segments.push("");
+	}
+	let parent_url = track.to_string();
+	let relative = track.path().strip_prefix(root.path()).unwrap_or("");
+	let mut crumbs = vec![Crumb {
+		name: remote.name.clone(),
+		url: root_url.clone(),
+	}];
+	let mut crumb_url = root;
+	for segment in relative.split('/').filter(|part| !part.is_empty()) {
+		let name = crate::webdav::percent_decode(segment);
+		let mut next = crumb_url.clone();
+		{
+			let mut segments = (
+				next
+				. path_segments_mut()
+				. map_err(|_| "That WebDAV track address cannot be used as a folder.".to_string())?
+			);
+			segments.pop_if_empty();
+			segments.push(&name);
+			segments.push("");
+		}
+		crumb_url = next;
+		crumbs.push(Crumb {
+			name,
+			url: crumb_url.to_string(),
+		});
+	}
+	Ok(ExplorerLocation::WebDav {
+		server_id: server_id.to_string(),
+		url: parent_url,
+		crumbs,
+	})
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -448,3 +574,117 @@ pub enum Command {
 
 /// Convenience map of remote credentials held in memory for the current session.
 pub type PasswordMap = HashMap<String, String>;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn settings_with_root(path: &str) -> Settings {
+		Settings {
+			local_roots: vec![LocalRoot {
+				id: "music".to_string(),
+				name: "Music".to_string(),
+				path: PathBuf::from(path),
+			}],
+			..Settings::default()
+		}
+	}
+
+	#[test]
+	fn local_track_resolves_to_containing_folder_in_deepest_root() {
+		let mut settings = settings_with_root("C:/Music");
+		settings.local_roots.push(LocalRoot {
+			id: "album".to_string(),
+			name: "Album".to_string(),
+			path: PathBuf::from("C:/Music/Album"),
+		});
+		let track = Track::local(Path::new("C:/Music/Album/Disc 1/Track.wav"));
+		assert_eq!(
+			track.explorer_location(&settings).unwrap(),
+			ExplorerLocation::Local {
+				root_id: "album".to_string(),
+				relative: "Disc 1".to_string(),
+			},
+		);
+		let root_track = Track::local(Path::new("C:/Music/Track.wav"));
+		assert_eq!(
+			root_track.explorer_location(&settings).unwrap(),
+			ExplorerLocation::Local {
+				root_id: "music".to_string(),
+				relative: String::new(),
+			},
+		);
+	}
+
+	#[test]
+	fn local_track_outside_configured_roots_is_unavailable() {
+		let settings = settings_with_root("C:/Music");
+		let outside = Track::local(Path::new("C:/Other/Track.wav"));
+		assert!(outside.explorer_location(&settings).is_err());
+		let removed = Track::local(Path::new("C:/Music/Track.wav"));
+		assert!(removed.explorer_location(&Settings::default()).is_err());
+	}
+
+	#[test]
+	fn webdav_track_resolves_parent_and_builds_decoded_crumbs_inside_scoped_root() {
+		let settings = Settings {
+			remotes: vec![RemoteConfig {
+				id: "dav".to_string(),
+				name: "Music".to_string(),
+				url: "https://example.test/dav/".to_string(),
+				folder: "Music".to_string(),
+				username: "user".to_string(),
+			}],
+			..Settings::default()
+		};
+		let track = Track::webdav(
+			"dav",
+			"https://example.test/dav/Music/Album%20One/Track%20One.wav",
+			"Track One.wav",
+		);
+		let location = track.explorer_location(&settings).unwrap();
+		assert_eq!(
+			location,
+			ExplorerLocation::WebDav {
+				server_id: "dav".to_string(),
+				url: "https://example.test/dav/Music/Album%20One/".to_string(),
+				crumbs: vec![
+					Crumb {
+						name: "Music".to_string(),
+						url: "https://example.test/dav/Music/".to_string(),
+					},
+					Crumb {
+						name: "Album One".to_string(),
+						url: "https://example.test/dav/Music/Album%20One/".to_string(),
+					},
+				],
+			},
+		);
+	}
+
+	#[test]
+	fn webdav_track_outside_configured_source_or_missing_remote_is_unavailable() {
+		let settings = Settings {
+			remotes: vec![RemoteConfig {
+				id: "dav".to_string(),
+				name: "Music".to_string(),
+				url: "https://example.test/dav/".to_string(),
+				folder: "Music".to_string(),
+				username: "user".to_string(),
+			}],
+			..Settings::default()
+		};
+		let outside = Track::webdav(
+			"dav",
+			"https://example.test/dav/Other/Track.wav",
+			"Track.wav",
+		);
+		assert!(outside.explorer_location(&settings).is_err());
+		let missing_remote = Track::webdav(
+			"gone",
+			"https://example.test/dav/Music/Track.wav",
+			"Track.wav",
+		);
+		assert!(missing_remote.explorer_location(&settings).is_err());
+	}
+}

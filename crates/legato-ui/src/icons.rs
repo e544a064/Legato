@@ -7,6 +7,7 @@ pub enum Icon {
 	Queue,
 	Library,
 	Folder,
+	Locate,
 	Cloud,
 	Settings,
 	Plus,
@@ -98,6 +99,24 @@ pub fn draw(painter: &mut Painter, cx: f32, cy: f32, icon: Icon, s: f32, color: 
 				at(-0.44, 0.34),
 			];
 			painter.polyline(&points, w, color, true);
+		}
+		Icon::Locate => {
+			let ring: Vec<(f32, f32)> = (0..=16).map(|step| {
+				let angle = TAU * step as f32 / 16.0;
+				(cx + angle.cos() * 0.23 * s, cy + angle.sin() * 0.23 * s)
+			}).collect();
+			painter.polyline(&ring, w, color, true);
+			painter.circle(cx, cy, 0.065 * s, color);
+			for (dx, dy) in [(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+				painter.line(
+					cx + dx * 0.31 * s,
+					cy + dy * 0.31 * s,
+					cx + dx * 0.45 * s,
+					cy + dy * 0.45 * s,
+					w,
+					color,
+				);
+			}
 		}
 		Icon::Cloud => {
 			let points_cloud = [

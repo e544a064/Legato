@@ -6,7 +6,7 @@ use legato_engine::model::{AppSnapshot, ExplorerEntryKind};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, CursorKind, Layout, TooltipTarget, TrackMenuAction, Ui};
+use crate::ui::{Action, CursorKind, Layout, TrackMenuAction, Ui};
 
 use super::EXPLORER_ROW_HEIGHT;
 
@@ -145,16 +145,30 @@ impl Ui {
 			(area.bottom() - area.y - 126.0 - 8.0).max(10.0),
 		);
 		self.explorer_list_rect = list_rect;
+		let pending_reveal_here = (
+			self
+			. pending_explorer_reveal
+			. as_ref()
+			. is_some_and(|pending| {
+				snapshot.explorer.location.as_ref() == Some(&pending.location)
+			})
+		);
 
 		if snapshot.explorer.loading {
 			self.draw_explorer_loading(list_rect);
 			return;
 		}
 		if let Some(error) = snapshot.explorer.error.clone() {
+			if pending_reveal_here {
+				self.pending_explorer_reveal = None;
+			}
 			self.draw_explorer_error(area, list_rect, &error);
 			return;
 		}
 		if snapshot.explorer.entries.is_empty() {
+			if pending_reveal_here {
+				self.pending_explorer_reveal = None;
+			}
 			self.draw_explorer_empty(area, list_rect);
 			return;
 		}
@@ -162,6 +176,7 @@ impl Ui {
 		let count = snapshot.explorer.entries.len();
 		let content_height = count as f32 * EXPLORER_ROW_HEIGHT;
 		let max_scroll = (content_height - list_rect.h + 8.0).max(0.0);
+		self.apply_pending_explorer_reveal(list_rect, max_scroll);
 		self.explorer_scroll = self.explorer_scroll.clamp(0.0, max_scroll);
 		self.remember_explorer_scroll();
 		self.add_scroll_area(list_rect, crate::ui::ScrollTarget::Explorer, max_scroll);
@@ -345,6 +360,7 @@ impl Ui {
 								action,
 								confirmed,
 								tooltip,
+								true,
 							);
 							button_x += 30.0;
 						}
@@ -362,50 +378,6 @@ impl Ui {
 			);
 			self.draw_scrollbar(track, list_rect.h, self.explorer_scroll, max_scroll);
 		}
-	}
-
-	fn quick_icon_button(
-		&mut self,
-		rect: Rect,
-		icon: Icon,
-		size: f32,
-		color: Color,
-		action: Action,
-		confirmed: Option<f32>,
-		tooltip: &'static str,
-	) {
-		let id = self.reserve_id();
-		let hovered = self.is_hovered(id);
-		if hovered {
-			self.painter.rounded_rect(rect, 8.0, theme::HOVER_STRONG);
-		}
-		if let Some(alpha) = confirmed {
-			let alpha = alpha.clamp(0.0, 1.0);
-			self.painter.rounded_rect(rect, 8.0, theme::SUCCESS.with_alpha(0.18 * alpha));
-			icons::draw(
-				&mut self.painter,
-				rect.x + rect.w * 0.5,
-				rect.y + rect.h * 0.5,
-				Icon::Check,
-				size,
-				theme::SUCCESS.with_alpha(alpha),
-			);
-		} else {
-			icons::draw(
-				&mut self.painter,
-				rect.x + rect.w * 0.5,
-				rect.y + rect.h * 0.5,
-				icon,
-				size,
-				if hovered { theme::TEXT } else { color },
-			);
-		}
-		self.push_hotspot(id, rect, action, CursorKind::PointingHand);
-		self.tooltip_targets.push(TooltipTarget {
-			id,
-			rect,
-			label: tooltip,
-		});
 	}
 
 	fn draw_explorer_loading(&mut self, list_rect: Rect) {

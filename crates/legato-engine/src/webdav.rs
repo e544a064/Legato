@@ -273,7 +273,7 @@ fn name_from_url(url: &Url) -> String {
 	percent_decode(segment)
 }
 
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
 	let bytes = value.as_bytes();
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut index = 0;

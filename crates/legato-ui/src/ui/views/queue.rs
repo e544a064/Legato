@@ -170,7 +170,7 @@ impl Ui {
 			}
 
 			let text_x = row.x + 72.0;
-			let trailing = 52.0 + 36.0;
+			let trailing = 52.0 + 36.0 + 30.0;
 			let text_width = (row.w - 72.0 - trailing).max(30.0);
 			self.painter.text_in(
 				Rect::new(text_x, row.y + 7.0, text_width, 21.0),
@@ -194,12 +194,30 @@ impl Ui {
 			);
 			if let Some(duration_ms) = entry.track.duration_ms {
 				self.painter.text_in(
-					Rect::new(row.right() - 90.0, row.y, 48.0, row.h),
+					Rect::new(row.right() - 120.0, row.y, 48.0, row.h),
 					&format_duration(duration_ms),
 					style(12.0, w500(), theme::TEXT_MUTED),
 					Align::Right,
 				);
 			}
+
+			let reveal_enabled = entry.track.explorer_location(&snapshot.settings).is_ok();
+			let reveal_rect = Rect::new(
+				row.right() - 66.0,
+				row.y + (row.h - 30.0) * 0.5,
+				30.0,
+				30.0,
+			);
+			self.quick_icon_button(
+				reveal_rect,
+				Icon::Locate,
+				15.0,
+				if reveal_enabled { theme::TEXT_MUTED } else { theme::TEXT_FAINT },
+				Action::QueueReveal(entry.id),
+				None,
+				if reveal_enabled { "Show in explorer" } else { "Source unavailable" },
+				reveal_enabled,
+			);
 
 			let remove_id = self.reserve_id();
 			let remove_hovered = self.is_hovered(remove_id);

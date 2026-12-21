@@ -16,7 +16,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
   - **Play next** (insert after the current track without switching)
   - **Add to queue** (append)
   - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected. Hovering those quick-action buttons shows tooltips with their labels. Triggering any of them briefly shows a green checkmark on that row button and a fading row highlight; actions that grow the queue also pulse the sidebar queue badge.
-- **Queue view.** Current track highlight, next-track display, remove, clear with a confirmation dialog (clearing while a track is playing or paused keeps that track and continues playback), and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
+- **Queue view.** Current track highlight, next-track display, remove, **Show in explorer** (opens the track's containing folder in its configured Local or WebDAV source, selects it, and scrolls it into view; dimmed when the source is no longer configured), clear with a confirmation dialog (clearing while a track is playing or paused keeps that track and continues playback), and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
 - **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
 - **Gapless playback.** The next queued track is prepared off the audio thread while the current one plays and appended to the same continuous output stream at an exact frame marker; seeks prime the current seek position and next track atomically before publishing audio. MP3 and Ogg Vorbis encoder delay/padding and boundary silence are trimmed, same-rate tracks pass through without resampling, mixed sample rates use a streaming cubic resampler, and boundary-silence trimming keeps queued transitions seamless on files with silent intros or tails.
@@ -160,7 +160,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 93 tests, all headless and hardware-independent:
+The current suite has 99 tests, all headless and hardware-independent:
 
 - **Queue logic (14 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, retaining only the current track, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -176,6 +176,7 @@ The current suite has 93 tests, all headless and hardware-independent:
 - **Tooltips (2 tests):** tooltips wait for the hover delay before showing, stay pending through the settle grace window, appear above the hovered button with a below fallback near the top edge, and clamp horizontally inside the window.
 - **Loudness analysis (5 tests):** K-weighting coefficients match the 48 kHz reference; integrated loudness tracks level and gates silence; true-peak detection finds inter-sample peaks; gain respects target, peak ceiling and boost cap; WAV analysis and cache fingerprints round-trip.
 - **Loudness normalization (6 tests):** gain events apply at exact output frames; late gain overrides compensate the volume bar once and expire at the track end; compensation clamps at full volume; the audio runtime schedules overrides and emits applied-volume signals; local queue analysis applies cached gain and persists the settings toggle; late local analysis emits a gain command and compensates the volume bar.
+- **Track reveal (6 tests):** local tracks resolve to their containing folder with nested roots preferred; removed or outside roots are unavailable; WebDAV tracks resolve within a scoped root with decoded folder crumbs; missing or outside WebDAV sources are unavailable; reveal matching finds the track row; reveal scroll centers the row and clamps at list bounds.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
@@ -191,7 +192,7 @@ A manual UI checklist for a release candidate:
 1. Add a folder, reopen it, hover a track’s quick-action buttons to confirm their tooltips, queue a track with **Add to queue**, confirm the row checkmark and sidebar queue badge pulse, start another with double-click, confirm the inserted track plays directly after the current one.
 2. Confirm **Play next** inserts without switching, briefly shows the row checkmark and queue badge pulse, and **Next in queue** updates.
 3. Pause/resume, seek by clicking and dragging the progress bar, mute and change volume.
-4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue while playing (confirm the dialog, the current track remains and playback continues), then clear while stopped (the queue empties).
+4. Remove the current row in Queue (should advance), drag the handle to reorder, use **Show in explorer** on a local and a WebDAV queue row to confirm each opens its containing folder with the track selected and visible, clear the queue while playing (confirm the dialog, the current track remains and playback continues), then clear while stopped (the queue empties).
 5. Add a WebDAV server with an optional folder, test, save, browse, stream, then play again to confirm the cached copy is used. Confirm the connection opens directly into that folder and has no breadcrumb above the connection name.
 6. Restart the app and confirm settings and queue are restored without playback starting.
 7. Toggle **Normalize track loudness** in Settings → Audio, confirm quiet and loud tracks play at matched loudness, and confirm an uncached WebDAV track compensates the volume bar without an audible jump once analysis finishes.
