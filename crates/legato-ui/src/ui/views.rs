@@ -73,7 +73,9 @@ impl Ui {
 		self.explorer_list_rect = Rect::default();
 
 		self.painter.begin_frame(queue, width, height, scale, width_px, height_px);
-		let text_occluders = self.overlay_occluders(&layout, &snapshot);
+		let now = Instant::now();
+		let text_occluders = self.overlay_occluders(&layout, &snapshot, now);
+		self.tooltip_targets.clear();
 		self.painter.set_text_occluders(text_occluders);
 		self.painter.rect(Rect::new(0.0, 0.0, width, height), theme::BG);
 		self.draw_sidebar(&layout, &snapshot);
@@ -90,14 +92,15 @@ impl Ui {
 		}
 		self.draw_bottom_bar(&layout, &snapshot);
 		self.painter.set_overlay_layer(true);
-		self.draw_overlays(&layout, &snapshot);
+		self.draw_overlays(&layout, &snapshot, now);
 		self.painter.set_overlay_layer(false);
 
-		if self.pointer_inside {
-			self.hovered_id = self.topmost_hotspot_id(self.pointer.0, self.pointer.1);
+		let hovered = if self.pointer_inside {
+			self.topmost_hotspot_id(self.pointer.0, self.pointer.1)
 		} else {
-			self.hovered_id = None;
-		}
+			None
+		};
+		self.set_hovered_id(hovered);
 		self.painter.paint(device, queue, encoder, target);
 	}
 
@@ -731,7 +734,12 @@ impl Ui {
 		}
 	}
 
-	fn overlay_occluders(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) -> Vec<Rect> {
+	fn overlay_occluders(
+		&mut self,
+		layout: &Layout,
+		snapshot: &Arc<AppSnapshot>,
+		now: Instant,
+	) -> Vec<Rect> {
 		if self.clear_queue_confirm {
 			return vec![Rect::new(0.0, 0.0, layout.width, layout.height)];
 		}
@@ -748,7 +756,35 @@ impl Ui {
 				expand_overlay_rect(context_menu_rect(layout, &menu), OVERLAY_OCCLUDER_MARGIN),
 			);
 		}
+		if let Some((rect, _)) = self.tooltip_layout(layout, now) {
+			occluders.push(expand_overlay_rect(rect, OVERLAY_OCCLUDER_MARGIN));
+		}
 		occluders
+	}
+
+	fn tooltip_layout(&mut self, layout: &Layout, now: Instant) -> Option<(Rect, &'static str)> {
+		if (
+			!self.pointer_inside
+			|| self.active.is_some()
+			|| self.context_menu.is_some()
+			|| self.clear_queue_confirm
+			|| !self.tooltip_visible(now)
+		) {
+			return None;
+		}
+		let hovered_id = self.hovered_id?;
+		let (anchor, label) = (
+			self
+			. tooltip_targets
+			. iter()
+			. find(|target| target.id == hovered_id)
+			. map(|target| (target.rect, target.label))?
+		);
+		let text_style = style(12.0, w500(), theme::TEXT);
+		let text_width = self
+		. painter
+		. measure_text(label, text_style.size, text_style.weight);
+		Some((tooltip_rect(anchor, text_width, layout), label))
 	}
 
 	fn drag_overlay_rect(&self, layout: &Layout, snapshot: &Arc<AppSnapshot>) -> Option<Rect> {
@@ -775,7 +811,7 @@ impl Ui {
 		(Rect::new(x, 18.0, width, height), lines, text_height)
 	}
 
-	fn draw_overlays(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
+	fn draw_overlays(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>, now: Instant) {
 		if self.clear_queue_confirm {
 			self.draw_clear_queue_dialog(layout, snapshot);
 			return;
@@ -878,6 +914,19 @@ impl Ui {
 		// Context menu
 		if let Some(menu) = self.context_menu.clone() {
 			self.draw_context_menu(layout, &menu);
+		}
+
+		// Tooltip
+		if let Some((rect, label)) = self.tooltip_layout(layout, now) {
+			self.painter.shadow(rect, 8.0);
+			self.painter.rounded_rect(rect, 8.0, theme::ELEVATED);
+			self.draw_rounded_border(rect, 8.0, theme::BORDER);
+			self.painter.text_in(
+				rect,
+				label,
+				style(12.0, w500(), theme::TEXT),
+				Align::Center,
+			);
 		}
 	}
 
@@ -1027,6 +1076,21 @@ fn badge_bump_curve(progress: f32) -> f32 {
 	} else {
 		1.0 - ease_out_cubic((progress - rise) / (1.0 - rise))
 	}
+}
+
+pub(super) fn tooltip_rect(anchor: Rect, text_width: f32, layout: &Layout) -> Rect {
+	let width = text_width + 20.0;
+	let height = 26.0;
+	let gap = 7.0;
+	let above_y = anchor.y - height - gap;
+	let y = if above_y >= 8.0 {
+		above_y
+	} else {
+		anchor.bottom() + gap
+	};
+	let centered = anchor.x + anchor.w * 0.5 - width * 0.5;
+	let x = centered.clamp(8.0, (layout.width - width - 8.0).max(8.0));
+	Rect::new(x, y, width, height)
 }
 
 fn expand_overlay_rect(rect: Rect, margin: f32) -> Rect {

@@ -15,7 +15,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
   - double-click or Enter: **Play now** (insert directly after the current track and switch to it)
   - **Play next** (insert after the current track without switching)
   - **Add to queue** (append)
-  - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected. Triggering any of them briefly shows a green checkmark on that row button and a fading row highlight; actions that grow the queue also pulse the sidebar queue badge.
+  - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected. Hovering those quick-action buttons shows tooltips with their labels. Triggering any of them briefly shows a green checkmark on that row button and a fading row highlight; actions that grow the queue also pulse the sidebar queue badge.
 - **Queue view.** Current track highlight, next-track display, remove, clear with a confirmation dialog (clearing while a track is playing or paused keeps that track and continues playback), and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track.
 - **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
@@ -159,7 +159,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 80 tests, all headless and hardware-independent:
+The current suite has 82 tests, all headless and hardware-independent:
 
 - **Queue logic (14 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, retaining only the current track, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -172,6 +172,7 @@ The current suite has 80 tests, all headless and hardware-independent:
 - **Engine integration (8 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, clearing the queue while playing or paused while preserving the current track and keeping playback state, clearing an inactive queue completely, a no-op clear with only the active track, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
 - **Clear queue prompt (1 test):** the confirmation message reflects playback state and track count, and the action is unavailable when nothing would be removed.
 - **Queue action feedback (4 tests):** queue-count increases trigger pulse feedback, empty counts and removals do not, rapid additions stack up to three pulses, track confirmations and pulses expire after their animations, and the latest track action owns the confirmation.
+- **Tooltips (2 tests):** tooltips wait for the hover delay before showing, stay pending through the settle grace window, appear above the hovered button with a below fallback near the top edge, and clamp horizontally inside the window.
 - **UI paste sanitisation (2 tests):** pasted text drops line breaks/control characters while preserving spaces, Unicode, quotes and symbols.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
@@ -184,7 +185,7 @@ What is **not** automated in CI: real audio-device output, actual GPU window pre
 
 A manual UI checklist for a release candidate:
 
-1. Add a folder, reopen it, queue a track with **Add to queue**, confirm the row checkmark and sidebar queue badge pulse, start another with double-click, confirm the inserted track plays directly after the current one.
+1. Add a folder, reopen it, hover a track’s quick-action buttons to confirm their tooltips, queue a track with **Add to queue**, confirm the row checkmark and sidebar queue badge pulse, start another with double-click, confirm the inserted track plays directly after the current one.
 2. Confirm **Play next** inserts without switching, briefly shows the row checkmark and queue badge pulse, and **Next in queue** updates.
 3. Pause/resume, seek by clicking and dragging the progress bar, mute and change volume.
 4. Remove the current row in Queue (should advance), drag the handle to reorder, clear the queue while playing (confirm the dialog, the current track remains and playback continues), then clear while stopped (the queue empties).

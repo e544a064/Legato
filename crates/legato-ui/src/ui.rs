@@ -315,7 +315,9 @@ pub struct Ui {
 	pub(crate) pointer: (f32, f32),
 	pub(crate) pointer_inside: bool,
 	pub(crate) hovered_id: Option<u64>,
+	pub(crate) hover_started: Instant,
 	pub(crate) hotspots: Vec<Hotspot>,
+	pub(crate) tooltip_targets: Vec<TooltipTarget>,
 	pub(crate) scroll_areas: Vec<ScrollArea>,
 	pub(crate) next_hotspot_id: u64,
 	pub(crate) active: Option<ActiveInteraction>,
@@ -356,6 +358,15 @@ const QUEUE_TRACK_CHECK_HOLD: Duration = Duration::from_millis(600);
 const QUEUE_TRACK_CHECK_FADE: Duration = Duration::from_millis(300);
 const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
+const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
+const TOOLTIP_SETTLE_GRACE: Duration = Duration::from_millis(80);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TooltipTarget {
+	pub id: u64,
+	pub rect: Rect,
+	pub label: &'static str,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueueTrackFeedback {
@@ -454,6 +465,14 @@ fn queue_grew(previous_len: usize, next_len: usize) -> bool {
 	next_len > previous_len
 }
 
+fn tooltip_ready(started: Instant, now: Instant) -> bool {
+	now.saturating_duration_since(started) >= TOOLTIP_DELAY
+}
+
+fn tooltip_pending(started: Instant, now: Instant) -> bool {
+	now.saturating_duration_since(started) < TOOLTIP_DELAY + TOOLTIP_SETTLE_GRACE
+}
+
 impl Ui {
 	pub fn new(
 		engine: EngineHandle,
@@ -476,7 +495,9 @@ impl Ui {
 			pointer: (-1.0, -1.0),
 			pointer_inside: false,
 			hovered_id: None,
+			hover_started: Instant::now(),
 			hotspots: Vec::new(),
+			tooltip_targets: Vec::new(),
 			scroll_areas: Vec::new(),
 			next_hotspot_id: 1,
 			active: None,
@@ -620,6 +641,42 @@ impl Ui {
 		|| self.focused.is_some()
 		|| self.active.is_some()
 		|| self.queue_feedback.is_active(Instant::now())
+		|| self.tooltip_waiting(Instant::now())
+	}
+
+	pub(crate) fn set_hovered_id(&mut self, hovered_id: Option<u64>) {
+		if self.hovered_id != hovered_id {
+			self.hovered_id = hovered_id;
+			self.hover_started = Instant::now();
+		}
+	}
+
+	pub(crate) fn tooltip_visible(&self, now: Instant) -> bool {
+		tooltip_ready(self.hover_started, now)
+	}
+
+	fn tooltip_waiting(&self, now: Instant) -> bool {
+		if (
+			!self.pointer_inside
+			|| self.active.is_some()
+			|| self.context_menu.is_some()
+			|| self.clear_queue_confirm
+		) {
+			return false;
+		}
+		let Some(hovered_id) = self.hovered_id else {
+			return false;
+		};
+		let hovering_tooltip = (
+			self
+			. tooltip_targets
+			. iter()
+			. any(|target| target.id == hovered_id)
+		);
+		if !hovering_tooltip {
+			return false;
+		}
+		tooltip_pending(self.hover_started, now)
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
@@ -643,7 +700,7 @@ impl Ui {
 			}
 			UiInput::PointerLeft => {
 				self.pointer_inside = false;
-				self.hovered_id = None;
+				self.set_hovered_id(None);
 			}
 			UiInput::Wheel { x, y, delta_y } => {
 				self.pointer = (x, y);
@@ -676,11 +733,12 @@ impl Ui {
 	}
 
 	fn update_hover(&mut self) {
-		self.hovered_id = (
+		let hovered = (
 			self
 			. topmost_hotspot(self.pointer.0, self.pointer.1)
 			. map(|hotspot| hotspot.id)
 		);
+		self.set_hovered_id(hovered);
 	}
 
 	fn click_target(action: &Action) -> Option<ClickTarget> {
@@ -1709,6 +1767,39 @@ mod tests {
 		assert!(queue_grew(2, 4));
 		assert!(!queue_grew(2, 2));
 		assert!(!queue_grew(3, 2));
+	}
+
+	#[test]
+	fn tooltip_waits_for_hover_delay_before_showing() {
+		let start = Instant::now();
+		assert!(!tooltip_ready(start, start));
+		assert!(tooltip_pending(start, start));
+		let before = start + TOOLTIP_DELAY - Duration::from_millis(1);
+		assert!(!tooltip_ready(start, before));
+		assert!(tooltip_pending(start, before));
+		let ready = start + TOOLTIP_DELAY;
+		assert!(tooltip_ready(start, ready));
+		assert!(tooltip_pending(start, ready));
+		let settled = start + TOOLTIP_DELAY + TOOLTIP_SETTLE_GRACE;
+		assert!(tooltip_ready(start, settled));
+		assert!(!tooltip_pending(start, settled));
+	}
+
+	#[test]
+	fn tooltip_rect_places_above_and_clamps_within_the_window() {
+		let layout = Layout {
+			width: 800.0,
+			height: 600.0,
+			..Layout::default()
+		};
+		let centered = views::tooltip_rect(Rect::new(100.0, 200.0, 30.0, 30.0), 70.0, &layout);
+		assert_eq!(centered, Rect::new(70.0, 167.0, 90.0, 26.0));
+		let below = views::tooltip_rect(Rect::new(100.0, 20.0, 30.0, 30.0), 70.0, &layout);
+		assert_eq!(below.y, 57.0);
+		let left = views::tooltip_rect(Rect::new(0.0, 200.0, 30.0, 30.0), 70.0, &layout);
+		assert_eq!(left.x, 8.0);
+		let right = views::tooltip_rect(Rect::new(780.0, 200.0, 30.0, 30.0), 70.0, &layout);
+		assert_eq!(right.x, 702.0);
 	}
 
 	#[test]

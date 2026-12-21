@@ -6,7 +6,7 @@ use legato_engine::model::{AppSnapshot, ExplorerEntryKind};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, CursorKind, Layout, TrackMenuAction, Ui};
+use crate::ui::{Action, CursorKind, Layout, TooltipTarget, TrackMenuAction, Ui};
 
 use super::EXPLORER_ROW_HEIGHT;
 
@@ -293,13 +293,33 @@ impl Ui {
 					);
 					if hovered || selected || track_feedback.is_some() {
 						let actions = [
-							(Icon::Play, Action::TrackPlayNow(index), theme::ACCENT_BRIGHT),
-							(Icon::PlayNext, Action::TrackPlayNext(index), theme::TEXT_SECONDARY),
-							(Icon::ListPlus, Action::TrackAddToQueue(index), theme::TEXT_SECONDARY),
-							(Icon::More, Action::TrackMenu(index), theme::TEXT_SECONDARY),
+							(
+								Icon::Play,
+								Action::TrackPlayNow(index),
+								theme::ACCENT_BRIGHT,
+								"Play now",
+							),
+							(
+								Icon::PlayNext,
+								Action::TrackPlayNext(index),
+								theme::TEXT_SECONDARY,
+								"Play next",
+							),
+							(
+								Icon::ListPlus,
+								Action::TrackAddToQueue(index),
+								theme::TEXT_SECONDARY,
+								"Add to queue",
+							),
+							(
+								Icon::More,
+								Action::TrackMenu(index),
+								theme::TEXT_SECONDARY,
+								"More actions",
+							),
 						];
 						let mut button_x = row.right() - 6.0 - 30.0 * actions.len() as f32;
-						for (icon, action, color) in actions {
+						for (icon, action, color, tooltip) in actions {
 							let action_kind = match &action {
 								Action::TrackPlayNow(_) => Some(TrackMenuAction::PlayNow),
 								Action::TrackPlayNext(_) => Some(TrackMenuAction::PlayNext),
@@ -324,6 +344,7 @@ impl Ui {
 								color,
 								action,
 								confirmed,
+								tooltip,
 							);
 							button_x += 30.0;
 						}
@@ -351,6 +372,7 @@ impl Ui {
 		color: Color,
 		action: Action,
 		confirmed: Option<f32>,
+		tooltip: &'static str,
 	) {
 		let id = self.reserve_id();
 		let hovered = self.is_hovered(id);
@@ -379,6 +401,11 @@ impl Ui {
 			);
 		}
 		self.push_hotspot(id, rect, action, CursorKind::PointingHand);
+		self.tooltip_targets.push(TooltipTarget {
+			id,
+			rect,
+			label: tooltip,
+		});
 	}
 
 	fn draw_explorer_loading(&mut self, list_rect: Rect) {
