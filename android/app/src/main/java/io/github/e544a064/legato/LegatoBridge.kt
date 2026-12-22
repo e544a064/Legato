@@ -115,6 +115,15 @@ object LegatoBridge {
 	fun detachActivity(activity: MainActivity) {
 		if (activityRef?.get() === activity) {
 			activityRef = null
+			mainHandler.removeCallbacks(selectionPoll)
+			textField = null
+			textFieldKey = null
+			suppressTextEvents = false
+			reportedText = null
+			reportedSelectionStart = -1
+			reportedSelectionEnd = -1
+			activeTextKey = null
+			activeTextActivation = -1L
 		}
 	}
 

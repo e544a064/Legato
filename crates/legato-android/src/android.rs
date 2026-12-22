@@ -1233,6 +1233,9 @@ pub fn android_main(app: AndroidApp) {
 	let _ = VM.set(vm);
 	DESTROY_REQUESTED.store(false, Ordering::Release);
 	BACK_PRESSED.store(false, Ordering::Release);
+	if let Ok(mut events) = TEXT_EVENTS.lock() {
+		events.clear();
+	}
 	let engine = ensure_engine(&app);
 	let event_loop = match (
 		EventLoop::builder()

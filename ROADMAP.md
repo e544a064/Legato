@@ -62,6 +62,7 @@ This roadmap separates what shipped in each `v0.1.x` release from the next plann
 - Background playback through a MediaSession foreground service with notification and lock-screen/headset controls, audio focus handling, noisy-output pausing and a playback wake lock.
 - Android text fields backed by a transparent native `EditText` overlay for autocorrect, password/URI keyboards and IME input, with tap-to-place-caret and a long-press text menu (Paste, Select all, Copy, Cut) using the Android clipboard, plus a desktop `LEGATO_MOBILE_PREVIEW=1` layout preview.
 - Android Keystore-backed WebDAV credential storage.
+- Task-removal lifecycle recovery: removing the app from recents while background playback continues keeps the engine in the foreground service's process, and reopening the app creates a new Activity whose event loop reattaches to the running engine and restores the last main screen. This currently relies on the vendored patched winit noted under mobile follow-ups.
 
 ## v0.1 follow-ups (validation and hardening)
 
@@ -160,7 +161,8 @@ This roadmap separates what shipped in each `v0.1.x` release from the next plann
 
 - iOS shell using the same engine and UI, adapting input and audio-session lifecycle to AVAudioSession.
 - iPad/tablet and foldable layout refinements beyond the current phone-first mobile presentation.
-- Android release hardening: automated emulator smoke tests in CI, signed release workflow, and lifecycle recovery after the task is removed while background playback is active.
+- Android release hardening: automated emulator smoke tests in CI and a signed release workflow.
+- Replace the vendored patched winit. `vendor/winit` is winit 0.30.13 with one change: the process-wide "one event loop" guard is relaxed on Android so a recreated Activity can create a new event loop while the background playback engine keeps the process alive. Alternatives for a future version: upgrade to a winit release that supports event loop recreation for recreated Android activities (or contribute the change upstream), which would remove the patch; host the Android UI directly on `android-activity` with a raw `ANativeWindow` wgpu surface and its own input loop, dropping winit on Android; or move playback into a dedicated `:playback` process with IPC so the UI process can exit on task removal and always start fresh.
 
 ## Later: accessibility and internationalization
 
