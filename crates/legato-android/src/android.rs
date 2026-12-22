@@ -104,7 +104,13 @@ fn with_java_env<R>(
 ) -> Option<R> {
 	let vm = java_vm()?;
 	let mut guard = vm.attach_current_thread().ok()?;
-	callback(&mut guard).ok()
+	let result = callback(&mut guard);
+	if matches!(guard.exception_check(), Ok(true)) {
+		android_log(6, "cleared a Java exception from a JNI bridge call");
+		let _ = guard.exception_describe();
+		let _ = guard.exception_clear();
+	}
+	result.ok()
 }
 
 fn bridge_class<'local>(

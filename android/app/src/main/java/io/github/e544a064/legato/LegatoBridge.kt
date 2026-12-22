@@ -158,6 +158,7 @@ object LegatoBridge {
 		}
 	}
 
+	@JvmStatic
 	fun releaseTree(treeUri: String) {
 		val context = context() ?: return
 		try {
