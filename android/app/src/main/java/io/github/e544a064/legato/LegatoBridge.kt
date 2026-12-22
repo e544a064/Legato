@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -15,6 +16,8 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.EditText
@@ -51,20 +54,34 @@ object LegatoBridge {
 			val edit = textField
 			val key = textFieldKey
 			if (edit != null && key != null && edit.visibility == android.view.View.VISIBLE) {
-				val text = edit.text.toString()
-				if (
-					text != reportedText
-					|| edit.selectionStart != reportedSelectionStart
-					|| edit.selectionEnd != reportedSelectionEnd
-				) {
-					reportedText = text
-					reportedSelectionStart = edit.selectionStart
-					reportedSelectionEnd = edit.selectionEnd
-					nativeTextChanged(key, text, edit.selectionStart, edit.selectionEnd)
-				}
+				reportText(edit)
 			}
 			mainHandler.postDelayed(this, 100L)
 		}
+	}
+
+	private fun reportText(edit: EditText) {
+		if (suppressTextEvents) {
+			return
+		}
+		val key = textFieldKey ?: return
+		val text = edit.text.toString()
+		val start = edit.selectionStart
+		val end = edit.selectionEnd
+		if (start < 0 || end < 0) {
+			return
+		}
+		if (
+			text == reportedText
+			&& start == reportedSelectionStart
+			&& end == reportedSelectionEnd
+		) {
+			return
+		}
+		reportedText = text
+		reportedSelectionStart = start
+		reportedSelectionEnd = end
+		nativeTextChanged(key, text, start, end)
 	}
 
 	@JvmStatic
@@ -305,12 +322,28 @@ object LegatoBridge {
 			}
 		}
 		val root = activity.window?.decorView as? ViewGroup ?: throw IllegalStateException("No decor view")
-		val edit = EditText(activity).apply {
+		val density = activity.resources.displayMetrics.density.coerceAtLeast(0.25f)
+		val textInset = (12.0 * density).toInt()
+		val edit = object : EditText(activity) {
+			override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+				super.onSelectionChanged(selStart, selEnd)
+				if (textField === this) {
+					reportText(this)
+				}
+			}
+		}
+		edit.apply {
 			setBackgroundColor(Color.TRANSPARENT)
 			setTextColor(Color.TRANSPARENT)
 			setHintTextColor(Color.TRANSPARENT)
+			highlightColor = Color.TRANSPARENT
+			isCursorVisible = false
 			setHint("")
-			setPadding(0, 0, 0, 0)
+			setPadding(textInset, 0, textInset, 0)
+			gravity = Gravity.CENTER_VERTICAL or Gravity.START
+			includeFontPadding = false
+			setTypeface(Typeface.createFromAsset(activity.assets, "fonts/Inter-Regular.ttf"))
+			setTextSize(TypedValue.COMPLEX_UNIT_PX, 14.0f * density)
 			isFocusable = true
 			isFocusableInTouchMode = true
 			setSingleLine(true)
@@ -320,12 +353,7 @@ object LegatoBridge {
 				override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
 				override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
 				override fun afterTextChanged(s: Editable?) {
-					if (suppressTextEvents) {
-						return
-					}
-					val key = textFieldKey ?: return
-					val value = s?.toString() ?: ""
-					nativeTextChanged(key, value, selectionStart, selectionEnd)
+					reportText(edit)
 				}
 			})
 			setOnEditorActionListener { _, _, _ ->

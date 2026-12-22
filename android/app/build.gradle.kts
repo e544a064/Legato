@@ -17,9 +17,17 @@ val hasReleaseSigning = listOf(
 	releaseKeyPassword,
 ).all { !it.isNullOrBlank() }
 
+val interFontAssetsDir = layout.buildDirectory.dir("generated/legatoAssets").get().asFile
+
 android {
 	namespace = "io.github.e544a064.legato"
 	compileSdk = 35
+
+	sourceSets {
+		getByName("main") {
+			assets.srcDir(interFontAssetsDir)
+		}
+	}
 
 	defaultConfig {
 		applicationId = "io.github.e544a064.legato"
@@ -98,6 +106,13 @@ val buildRust = tasks.register<Exec>("buildRust") {
 	)
 }
 
+val syncInterFont = tasks.register<Copy>("syncInterFont") {
+	group = "build"
+	description = "Copies the Inter font used by text fields into the app assets"
+	from(rootProject.file("../crates/legato-ui/assets/fonts/Inter-Regular.ttf"))
+	into(File(interFontAssetsDir, "fonts"))
+}
+
 tasks.named("preBuild") {
-	dependsOn(buildRust)
+	dependsOn(buildRust, syncInterFont)
 }

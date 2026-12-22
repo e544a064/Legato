@@ -90,6 +90,15 @@ impl TextSelection {
 	fn collapsed(at: usize) -> Self {
 		Self { start: at, end: at }
 	}
+
+	fn normalized(first: usize, second: usize, len: usize) -> Self {
+		let first = clamp_index(first, len);
+		let second = clamp_index(second, len);
+		Self {
+			start: first.min(second),
+			end: first.max(second),
+		}
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1681,15 +1690,12 @@ impl Ui {
 			. copied()
 			. unwrap_or_else(|| TextSelection::collapsed(len))
 		);
-		let end = clamp_index(selection.end, len);
-		let start = clamp_index(selection.start, end);
-		TextSelection { start, end }
+		TextSelection::normalized(selection.start, selection.end, len)
 	}
 
 	fn set_selection(&mut self, field: Field, selection: TextSelection, len: usize) {
-		let end = clamp_index(selection.end, len);
-		let start = clamp_index(selection.start, end);
-		self.text_selections.insert(field, TextSelection { start, end });
+		let selection = TextSelection::normalized(selection.start, selection.end, len);
+		self.text_selections.insert(field, selection);
 		self.last_caret_toggle = Instant::now();
 	}
 
@@ -1713,12 +1719,13 @@ impl Ui {
 			return;
 		}
 		let filtered = sanitize_single_line_text(&text);
-		let start = clamp_index(utf16_to_byte(&filtered, selection_start), filtered.len());
-		let end = clamp_index(utf16_to_byte(&filtered, selection_end), filtered.len());
+		let len = filtered.len();
+		let start = clamp_index(utf16_to_byte(&filtered, selection_start), len);
+		let end = clamp_index(utf16_to_byte(&filtered, selection_end), len);
 		if let Some(value) = self.focused_value_mut(field) {
 			*value = filtered;
 		}
-		self.set_selection(field, TextSelection { start: start.min(end), end }, end);
+		self.set_selection(field, TextSelection { start, end }, len);
 		self.clear_field_error(field);
 	}
 
@@ -2775,6 +2782,22 @@ mod tests {
 		assert_eq!(byte_to_utf16(text, 7), 5);
 		assert_eq!(byte_to_utf16(text, text.len()), 5);
 		assert_eq!(utf16_to_byte(text, 99), text.len());
+	}
+
+	#[test]
+	fn reversed_text_selections_keep_both_endpoints() {
+		assert_eq!(
+			TextSelection::normalized(8, 3, 10),
+			TextSelection { start: 3, end: 8 },
+		);
+		assert_eq!(
+			TextSelection::normalized(12, 7, 10),
+			TextSelection { start: 7, end: 10 },
+		);
+		assert_eq!(
+			TextSelection::normalized(4, 4, 10),
+			TextSelection { start: 4, end: 4 },
+		);
 	}
 
 	#[test]

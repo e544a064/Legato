@@ -1110,7 +1110,7 @@ impl Ui {
 		} else {
 			self.painter.text_in(text_rect, &shown, text_style, Align::Left);
 		}
-		if focused && !self.layout.mobile && selection.start != selection.end {
+		if focused && selection.start != selection.end {
 			let start_byte = char_byte_at(&display, leading + selection_start_chars);
 			let start_x = text_rect.x + (
 				self
@@ -1128,7 +1128,7 @@ impl Ui {
 				theme::ACCENT.with_alpha(0.26),
 			);
 		}
-		if focused && !self.layout.mobile && fresh_caret(self) {
+		if focused && fresh_caret(self) {
 			let caret_width = (
 				self
 				. painter
