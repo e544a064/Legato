@@ -27,6 +27,7 @@ pub enum Icon {
 	VolumeMute,
 	Close,
 	More,
+	MoreVertical,
 	Check,
 	ArrowLeft,
 	ArrowRight,
@@ -342,6 +343,11 @@ pub fn draw(painter: &mut Painter, cx: f32, cy: f32, icon: Icon, s: f32, color: 
 		Icon::More => {
 			for offset in [-0.26_f32, 0.0, 0.26] {
 				painter.circle(cx + offset * s, cy, 0.075 * s, color);
+			}
+		}
+		Icon::MoreVertical => {
+			for offset in [-0.26_f32, 0.0, 0.26] {
+				painter.circle(cx, cy + offset * s, 0.075 * s, color);
 			}
 		}
 		Icon::Check => {

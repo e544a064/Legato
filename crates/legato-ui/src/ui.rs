@@ -251,6 +251,13 @@ pub(crate) struct TextFieldMenu {
 	pub y: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueMenu {
+	pub x: f32,
+	pub y: f32,
+	pub queue_id: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClickTarget {
 	Explorer(usize),
@@ -301,6 +308,8 @@ pub(crate) enum Action {
 	QueueActivate(u64),
 	QueueRemove(u64),
 	QueueReveal(u64),
+	ShowQueueMenu(u64),
+	DismissQueueMenu,
 	QueueDragStart(u64),
 	ClearQueue,
 	ConfirmClearQueue,
@@ -513,6 +522,7 @@ pub struct Ui {
 	pub(crate) queue_selected: Option<u64>,
 	pub(crate) queue_geometry: Option<QueueGeometry>,
 	pub(crate) context_menu: Option<ContextMenu>,
+	pub(crate) queue_menu: Option<QueueMenu>,
 	pub(crate) clear_queue_confirm: bool,
 
 	pub(crate) seek_rect: Rect,
@@ -713,6 +723,7 @@ impl Ui {
 			queue_selected: None,
 			queue_geometry: None,
 			context_menu: None,
+			queue_menu: None,
 			clear_queue_confirm: false,
 			seek_rect: Rect::default(),
 			volume_rect: Rect::default(),
@@ -787,6 +798,7 @@ impl Ui {
 			self.explorer_location = new_location;
 			self.explorer_selected = None;
 			self.context_menu = None;
+			self.queue_menu = None;
 		}
 		self.explorer_scroll_memory.prune(&snapshot);
 		if let Some(selected) = self.explorer_selected {
@@ -797,6 +809,11 @@ impl Ui {
 		if let Some(selected) = self.queue_selected {
 			if !snapshot.queue.items.iter().any(|entry| entry.id == selected) {
 				self.queue_selected = None;
+			}
+		}
+		if let Some(menu) = self.queue_menu {
+			if !snapshot.queue.items.iter().any(|entry| entry.id == menu.queue_id) {
+				self.queue_menu = None;
 			}
 		}
 		if let Some(ActiveInteraction::QueueDrag { queue_id, .. }) = &self.active {
@@ -1048,6 +1065,10 @@ impl Ui {
 			self.context_menu = None;
 			return true;
 		}
+		if self.queue_menu.is_some() {
+			self.queue_menu = None;
+			return true;
+		}
 		if self.remote_form.is_some() && self.view == MainView::Settings {
 			self.remote_form = None;
 			self.remote_form_error = None;
@@ -1162,6 +1183,7 @@ impl Ui {
 		let start_position = self.scroll_position(area.target);
 		let now = Instant::now();
 		self.text_menu = None;
+		self.queue_menu = None;
 		self.touch_scroll = Some(TouchScroll {
 			target: area.target,
 			max_scroll: area.max_scroll,
@@ -1233,6 +1255,7 @@ impl Ui {
 		} else {
 			self.focused = None;
 			self.text_menu = None;
+			self.queue_menu = None;
 			if self.context_menu.is_some() {
 				self.context_menu = None;
 			}
@@ -1412,6 +1435,7 @@ impl Ui {
 		let Some(hotspot) = self.topmost_hotspot(x, y).cloned() else {
 			self.focused = None;
 			self.text_menu = None;
+			self.queue_menu = None;
 			if self.context_menu.is_some() {
 				self.context_menu = None;
 			}
@@ -1577,25 +1601,43 @@ impl Ui {
 	fn open_context_menu(&mut self, x: f32, y: f32) {
 		let Some(hotspot) = self.topmost_hotspot(x, y).cloned() else {
 			self.context_menu = None;
+			self.queue_menu = None;
 			return;
 		};
-		let index = match hotspot.action {
-			Action::SelectExplorer(index) | Action::TrackMenu(index) => Some(index),
-			_ => None,
-		};
-		let Some(index) = index else {
-			self.context_menu = None;
-			return;
-		};
-		let Some(
-			track,
-		) = self.snapshot.explorer.entries.get(index).and_then(|entry| entry.track.clone()) else {
-			self.context_menu = None;
-			return;
-		};
-		self.explorer_selected = Some(index);
-		self.context_menu = Some(ContextMenu { x, y, track });
-		self.last_click = None;
+		match hotspot.action {
+			Action::SelectExplorer(index) | Action::TrackMenu(index) => {
+				let Some(track) = (
+					self
+					. snapshot
+					. explorer
+					. entries
+					. get(index)
+					. and_then(|entry| entry.track.clone())
+				) else {
+					self.context_menu = None;
+					return;
+				};
+				self.explorer_selected = Some(index);
+				self.context_menu = Some(ContextMenu { x, y, track });
+				self.queue_menu = None;
+				self.last_click = None;
+			}
+			Action::SelectQueue(queue_id) | Action::ShowQueueMenu(queue_id) => {
+				if self.snapshot.queue.items.iter().any(|entry| entry.id == queue_id) {
+					self.queue_selected = Some(queue_id);
+					self.context_menu = None;
+					self.text_menu = None;
+					self.queue_menu = Some(QueueMenu { x, y, queue_id });
+					self.last_click = None;
+				} else {
+					self.queue_menu = None;
+				}
+			}
+			_ => {
+				self.context_menu = None;
+				self.queue_menu = None;
+			}
+		}
 	}
 
 	fn handle_wheel(&mut self, x: f32, y: f32, delta_y: f32) {
@@ -2090,6 +2132,7 @@ impl Ui {
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
 		self.context_menu = None;
+		self.queue_menu = None;
 		self.text_menu = None;
 		self.focused = None;
 	}
@@ -2101,6 +2144,7 @@ impl Ui {
 		self.view = MainView::Queue;
 		self.pending_explorer_reveal = None;
 		self.context_menu = None;
+		self.queue_menu = None;
 		self.text_menu = None;
 		self.focused = None;
 	}
@@ -2112,6 +2156,7 @@ impl Ui {
 		self.view = MainView::Sources;
 		self.pending_explorer_reveal = None;
 		self.context_menu = None;
+		self.queue_menu = None;
 		self.text_menu = None;
 		self.focused = None;
 	}
@@ -2122,6 +2167,7 @@ impl Ui {
 			self.explorer_scroll_memory.restore_scroll(location)
 		});
 		self.context_menu = None;
+		self.queue_menu = None;
 		self.text_menu = None;
 		self.focused = None;
 	}
@@ -2395,9 +2441,11 @@ impl Ui {
 				self.engine.send(Command::PlayQueueItem { queue_id });
 			}
 			Action::QueueRemove(queue_id) => {
+				self.queue_menu = None;
 				self.engine.send(Command::RemoveQueueItem { queue_id });
 			}
 			Action::QueueReveal(queue_id) => {
+				self.queue_menu = None;
 				let Some(track) = (
 					self
 					. snapshot
@@ -2428,11 +2476,28 @@ impl Ui {
 					self.engine.send(Command::OpenLocation(location));
 				}
 			}
+			Action::ShowQueueMenu(queue_id) => {
+				if self.snapshot.queue.items.iter().any(|entry| entry.id == queue_id) {
+					self.queue_selected = Some(queue_id);
+					self.context_menu = None;
+					self.text_menu = None;
+					self.queue_menu = Some(QueueMenu {
+						x: self.pointer.0,
+						y: self.pointer.1,
+						queue_id,
+					});
+					self.last_click = None;
+				}
+			}
+			Action::DismissQueueMenu => {
+				self.queue_menu = None;
+			}
 			Action::QueueDragStart(_) => {}
 			Action::ClearQueue => {
 				if clear_queue_prompt(&self.snapshot).is_some() {
 					self.clear_queue_confirm = true;
 					self.context_menu = None;
+					self.queue_menu = None;
 					self.focused = None;
 				}
 			}

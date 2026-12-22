@@ -3,7 +3,7 @@ use std::sync::Arc;
 use legato_engine::model::{format_duration, AppSnapshot, PlaybackStatus};
 
 use crate::icons::{self, Icon};
-use crate::paint::{Align, Color, Rect};
+use crate::paint::{Align, Color, Painter, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
 use crate::ui::{
 	Action,
@@ -130,36 +130,40 @@ impl Ui {
 
 			let drag_id = self.reserve_id();
 			let drag_hovered = self.is_hovered(drag_id);
-			let drag_rect = Rect::new(row.x + 6.0, row.y + 7.0, 28.0, row.h - 14.0);
+			let drag_rect = if self.layout.mobile {
+				Rect::new(row.x + 2.0, row.y + 7.0, 28.0, row.h - 14.0)
+			} else {
+				Rect::new(row.x + 6.0, row.y + 7.0, 28.0, row.h - 14.0)
+			};
 			if drag_hovered {
 				self.painter.rounded_rect(drag_rect, 7.0, theme::HOVER);
 			}
-			icons::draw(
-				&mut self.painter,
-				drag_rect.x + 14.0,
-				drag_rect.y + drag_rect.h * 0.5,
-				Icon::Drag,
-				16.0,
-				if drag_hovered { theme::TEXT } else { theme::TEXT_FAINT },
-			);
+			let center_y = row.y + row.h * 0.5;
+			if !(self.layout.mobile && current) {
+				icons::draw(
+					&mut self.painter,
+					drag_rect.x + drag_rect.w * 0.5,
+					center_y,
+					Icon::Drag,
+					16.0,
+					if drag_hovered { theme::TEXT } else { theme::TEXT_FAINT },
+				);
+			}
 
 			self.push_hotspot(row_id, row, Action::SelectQueue(entry.id), CursorKind::PointingHand);
 
-			// Index or now-playing marker
-			let marker_cx = row.x + 50.0;
-			let center_y = row.y + row.h * 0.5;
-			if current {
-				let playing = snapshot.playback.status == PlaybackStatus::Playing;
-				let bar_color = if playing { theme::ACCENT_BRIGHT } else { theme::ACCENT };
-				let heights = if playing { [8.0_f32, 15.0, 11.0] } else { [6.0, 10.0, 6.0] };
-				for (bar, height) in heights.into_iter().enumerate() {
-					let x = marker_cx - 7.0 + bar as f32 * 6.0;
-					self.painter.rounded_rect(
-						Rect::new(x, center_y - height * 0.5, 3.0, height),
-						1.5,
-						bar_color,
+			let playing = snapshot.playback.status == PlaybackStatus::Playing;
+			if self.layout.mobile {
+				if current {
+					draw_playing_bars(
+						&mut self.painter,
+						drag_rect.x + drag_rect.w * 0.5,
+						center_y,
+						playing,
 					);
 				}
+			} else if current {
+				draw_playing_bars(&mut self.painter, row.x + 50.0, center_y, playing);
 			} else {
 				self.painter.text_in(
 					Rect::new(row.x + 34.0, row.y, 32.0, row.h),
@@ -169,11 +173,25 @@ impl Ui {
 				);
 			}
 
-			let text_x = row.x + 72.0;
-			let trailing = 52.0 + 36.0 + 30.0;
-			let text_width = (row.w - 72.0 - trailing).max(30.0);
+			let (text_x, title_width, subtitle_width, duration_rect) = if self.layout.mobile {
+				(
+					row.x + 36.0,
+					(row.w - 74.0).max(30.0),
+					(row.w - 128.0).max(30.0),
+					Rect::new(row.right() - 86.0, row.y + 28.0, 48.0, 18.0),
+				)
+			} else {
+				let trailing = 52.0 + 36.0 + 30.0;
+				let width = (row.w - 72.0 - trailing).max(30.0);
+				(
+					row.x + 72.0,
+					width,
+					width,
+					Rect::new(row.right() - 120.0, row.y, 48.0, row.h),
+				)
+			};
 			self.painter.text_in(
-				Rect::new(text_x, row.y + 7.0, text_width, 21.0),
+				Rect::new(text_x, row.y + 7.0, title_width, 21.0),
 				entry.track.display_title(),
 				style(
 					14.5,
@@ -187,68 +205,87 @@ impl Ui {
 				Align::Left,
 			);
 			self.painter.text_in(
-				Rect::new(text_x, row.y + 28.0, text_width, 18.0),
+				Rect::new(text_x, row.y + 28.0, subtitle_width, 18.0),
 				entry.track.display_subtitle(),
 				style(12.5, w400(), theme::TEXT_SECONDARY),
 				Align::Left,
 			);
 			if let Some(duration_ms) = entry.track.duration_ms {
 				self.painter.text_in(
-					Rect::new(row.right() - 120.0, row.y, 48.0, row.h),
+					duration_rect,
 					&format_duration(duration_ms),
 					style(12.0, w500(), theme::TEXT_MUTED),
 					Align::Right,
 				);
 			}
 
-			let reveal_enabled = entry.track.explorer_location(&snapshot.settings).is_ok();
-			let reveal_rect = Rect::new(
-				row.right() - 66.0,
-				row.y + (row.h - 30.0) * 0.5,
-				30.0,
-				30.0,
-			);
-			self.quick_icon_button(
-				reveal_rect,
-				Icon::Locate,
-				15.0,
-				if reveal_enabled { theme::TEXT_MUTED } else { theme::TEXT_FAINT },
-				Action::QueueReveal(entry.id),
-				None,
-				if reveal_enabled { "Show in explorer" } else { "Source unavailable" },
-				reveal_enabled,
-			);
+			if self.layout.mobile {
+				let more_rect = Rect::new(
+					row.right() - 32.0,
+					row.y + (row.h - 34.0) * 0.5,
+					26.0,
+					34.0,
+				);
+				self.quick_icon_button(
+					more_rect,
+					Icon::MoreVertical,
+					16.0,
+					theme::TEXT_MUTED,
+					Action::ShowQueueMenu(entry.id),
+					None,
+					"Queue options",
+					true,
+				);
+			} else {
+				let reveal_enabled = entry.track.explorer_location(&snapshot.settings).is_ok();
+				let reveal_rect = Rect::new(
+					row.right() - 66.0,
+					row.y + (row.h - 30.0) * 0.5,
+					30.0,
+					30.0,
+				);
+				self.quick_icon_button(
+					reveal_rect,
+					Icon::Locate,
+					15.0,
+					if reveal_enabled { theme::TEXT_MUTED } else { theme::TEXT_FAINT },
+					Action::QueueReveal(entry.id),
+					None,
+					if reveal_enabled { "Show in explorer" } else { "Source unavailable" },
+					reveal_enabled,
+				);
 
-			let remove_id = self.reserve_id();
-			let remove_hovered = self.is_hovered(remove_id);
-			let remove_rect = Rect::new(
-				row.right() - 36.0,
-				row.y + (row.h - 30.0) * 0.5,
-				30.0,
-				30.0,
-			);
-			if remove_hovered {
-				self.painter.rounded_rect(remove_rect, 8.0, theme::DANGER_SOFT);
+				let remove_id = self.reserve_id();
+				let remove_hovered = self.is_hovered(remove_id);
+				let remove_rect = Rect::new(
+					row.right() - 36.0,
+					row.y + (row.h - 30.0) * 0.5,
+					30.0,
+					30.0,
+				);
+				if remove_hovered {
+					self.painter.rounded_rect(remove_rect, 8.0, theme::DANGER_SOFT);
+				}
+				icons::draw(
+					&mut self.painter,
+					remove_rect.x + 15.0,
+					remove_rect.y + 15.0,
+					Icon::Close,
+					13.0,
+					if remove_hovered { theme::DANGER } else { theme::TEXT_MUTED },
+				);
+				self.push_hotspot(
+					remove_id,
+					remove_rect,
+					Action::QueueRemove(entry.id),
+					CursorKind::PointingHand,
+				);
 			}
-			icons::draw(
-				&mut self.painter,
-				remove_rect.x + 15.0,
-				remove_rect.y + 15.0,
-				Icon::Close,
-				13.0,
-				if remove_hovered { theme::DANGER } else { theme::TEXT_MUTED },
-			);
 			self.push_hotspot(
 				drag_id,
 				drag_rect,
 				Action::QueueDragStart(entry.id),
 				CursorKind::Grabbing,
-			);
-			self.push_hotspot(
-				remove_id,
-				remove_rect,
-				Action::QueueRemove(entry.id),
-				CursorKind::PointingHand,
 			);
 		}
 
@@ -410,6 +447,19 @@ impl Ui {
 			confirm_label,
 			None,
 			Action::ConfirmClearQueue,
+		);
+	}
+}
+
+fn draw_playing_bars(painter: &mut Painter, cx: f32, center_y: f32, playing: bool) {
+	let bar_color = if playing { theme::ACCENT_BRIGHT } else { theme::ACCENT };
+	let heights = if playing { [8.0_f32, 15.0, 11.0] } else { [6.0, 10.0, 6.0] };
+	for (bar, height) in heights.into_iter().enumerate() {
+		let x = cx - 7.0 + bar as f32 * 6.0;
+		painter.rounded_rect(
+			Rect::new(x, center_y - height * 0.5, 3.0, height),
+			1.5,
+			bar_color,
 		);
 	}
 }
