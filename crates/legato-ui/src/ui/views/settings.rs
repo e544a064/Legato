@@ -224,11 +224,13 @@ impl Ui {
 				style(12.5, w600(), theme::TEXT_SECONDARY),
 				Align::Left,
 			);
-			let button_w = 112.0;
+			let add_w = 112.0;
+			let browse_w = 104.0;
+			let gap = 10.0;
 			let input_rect = Rect::new(
 				card.x + 18.0,
 				card.y + 36.0,
-				card.w - 36.0 - button_w - 10.0,
+				card.w - 36.0 - add_w - browse_w - gap * 2.0,
 				40.0,
 			);
 			let folder_value = self.folder_input.clone();
@@ -239,15 +241,21 @@ impl Ui {
 				"C:\\Music or /home/you/Music",
 				false,
 			);
+			self.draw_secondary_button(
+				Rect::new(input_rect.right() + gap, card.y + 36.0, browse_w, 40.0),
+				"Browse…",
+				Some(Icon::Folder),
+				Some(Action::BrowseLocalFolder),
+			);
 			self.draw_primary_button(
-				Rect::new(card.right() - 18.0 - button_w, card.y + 36.0, button_w, 40.0),
+				Rect::new(card.right() - 18.0 - add_w, card.y + 36.0, add_w, 40.0),
 				"Add folder",
 				Some(Icon::Plus),
 				Action::AddFolderSubmit,
 			);
 			self.painter.text_in(
 				Rect::new(card.x + 18.0, card.y + 84.0, card.w - 36.0, 18.0),
-				"Type or paste a path, then press Enter or click Add folder.",
+				"Type or paste a path, or browse for a folder, then click Add folder.",
 				style(11.5, w400(), theme::TEXT_MUTED),
 				Align::Left,
 			);

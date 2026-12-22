@@ -18,6 +18,7 @@ legato-engine = { path = "../legato-engine" }
 legato-ui = { path = "../legato-ui" }
 log = "0.4"
 pollster = "0.3"
+rfd = "0.17"
 tray-icon = { version = "0.24", default-features = false, features = ["gtk"] }
 wgpu = "22"
 winit = "0.30"

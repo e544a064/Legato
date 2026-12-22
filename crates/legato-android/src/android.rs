@@ -901,6 +901,7 @@ impl AndroidUi {
 						Ok(())
 					});
 				}
+				PlatformRequest::PickLocalFolder => {}
 				PlatformRequest::ReadClipboard => {
 					pasted = bridge_string("readClipboard", "()Ljava/lang/String;", &[]);
 				}

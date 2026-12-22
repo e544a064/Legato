@@ -60,6 +60,7 @@ pub struct UiInsets {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformRequest {
 	PickSafFolder,
+	PickLocalFolder,
 	ReadClipboard,
 	WriteClipboard(String),
 }
@@ -130,6 +131,7 @@ pub enum UiInput {
 	},
 	SelectAll,
 	DeleteSelection,
+	LocalFolderPicked(String),
 	FocusLost,
 }
 
@@ -271,6 +273,7 @@ pub(crate) enum Action {
 	OpenRemote { server_id: String },
 	ShowSettings { tab: SettingsTab },
 	PickSafFolder,
+	BrowseLocalFolder,
 	RemoveSafRoot(String),
 	SidebarAddLocal,
 	SidebarAddRemote,
@@ -962,6 +965,10 @@ impl Ui {
 			}
 			UiInput::DeleteSelection => {
 				self.delete_focused_selection();
+			}
+			UiInput::LocalFolderPicked(path) => {
+				self.folder_input = sanitize_single_line_text(&path);
+				self.perform_action(Action::AddFolderSubmit);
 			}
 			UiInput::FocusLost => {
 				self.focused = None;
@@ -2222,6 +2229,9 @@ impl Ui {
 			}
 			Action::PickSafFolder => {
 				self.platform_requests.push(PlatformRequest::PickSafFolder);
+			}
+			Action::BrowseLocalFolder => {
+				self.platform_requests.push(PlatformRequest::PickLocalFolder);
 			}
 			Action::RemoveSafRoot(id) => {
 				self.engine.send(Command::RemoveSafRoot { id });

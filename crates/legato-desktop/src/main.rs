@@ -1,6 +1,7 @@
 #![allow(unused_parens)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use legato_engine::{EngineConfig, EngineHandle};
 use legato_ui::{
 	CursorKind,
 	KeyInput,
+	PlatformRequest,
 	Ui,
 	UiInput,
 	UiLayout,
@@ -58,6 +60,7 @@ enum UserEvent {
 	Snapshot(Arc<AppSnapshot>),
 	Tray(TrayIconEvent),
 	Menu(MenuEvent),
+	FolderPicked(Option<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,10 +116,12 @@ struct App {
 	tray_icon: Option<TrayIcon>,
 	tray_show_id: Option<MenuId>,
 	tray_quit_id: Option<MenuId>,
+	proxy: EventLoopProxy<UserEvent>,
+	pick_folder_open: bool,
 }
 
 impl App {
-	fn new(engine: EngineHandle) -> Self {
+	fn new(engine: EngineHandle, proxy: EventLoopProxy<UserEvent>) -> Self {
 		let snapshot = engine.latest();
 		Self {
 			engine,
@@ -131,6 +136,8 @@ impl App {
 			tray_icon: None,
 			tray_show_id: None,
 			tray_quit_id: None,
+			proxy,
+			pick_folder_open: false,
 		}
 	}
 
@@ -423,9 +430,48 @@ impl App {
 		if let Some(ui) = self.ui.as_mut() {
 			ui.handle_input(input);
 		}
+		self.process_platform_requests();
 		self.update_cursor();
 		if let Some(window) = &self.window {
 			window.request_redraw();
+		}
+	}
+
+	fn process_platform_requests(&mut self) {
+		let requests = (
+			self
+			. ui
+			. as_mut()
+			. map(Ui::take_platform_requests)
+			. unwrap_or_default()
+		);
+		for request in requests {
+			match request {
+				PlatformRequest::PickLocalFolder => {
+					if self.pick_folder_open {
+						continue;
+					}
+					self.pick_folder_open = true;
+					let proxy = self.proxy.clone();
+					let spawned = (
+						std::thread::Builder::new()
+						. name("legato-folder-dialog".to_string())
+						. spawn(move || {
+							let path = (
+								rfd::FileDialog::new()
+								. set_title("Choose a music folder")
+								. pick_folder()
+							);
+							let _ = proxy.send_event(UserEvent::FolderPicked(path));
+						})
+					);
+					if let Err(error) = spawned {
+						log::warn!("could not open the folder dialog: {error}");
+						self.pick_folder_open = false;
+					}
+				}
+				_ => {}
+			}
 		}
 	}
 
@@ -541,6 +587,15 @@ impl ApplicationHandler<UserEvent> for App {
 			}
 			UserEvent::Tray(event) => self.handle_tray_event(event),
 			UserEvent::Menu(event) => self.handle_menu_event(event_loop, event),
+			UserEvent::FolderPicked(path) => {
+				self.pick_folder_open = false;
+				if let Some(path) = path {
+					let path = path.to_string_lossy().into_owned();
+					if !path.is_empty() {
+						self.send_ui_input(UiInput::LocalFolderPicked(path));
+					}
+				}
+			}
 		}
 	}
 
@@ -733,7 +788,8 @@ fn main() -> Result<()> {
 	MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
 		let _ = menu_proxy.send_event(UserEvent::Menu(event));
 	}));
-	let mut app = App::new(engine);
+	let app_proxy = event_loop.create_proxy();
+	let mut app = App::new(engine, app_proxy);
 	event_loop.run_app(&mut app).context("the event loop stopped unexpectedly")?;
 	Ok(())
 }
