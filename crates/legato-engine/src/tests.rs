@@ -307,6 +307,11 @@ fn local_folders_queue_transport_and_settings_flow() {
 	write_wav(&music.join("Album").join("deep.flac"), 44_100, 441, 0.25);
 	std::fs::write(music.join("notes.txt"), "not music").unwrap();
 	let engine = TestEngine::start(&temp);
+	// Keep audio load counts deterministic: background loudness analysis sends plan updates.
+	engine.send(Command::SetLoudnessNormalization { enabled: false });
+	engine.wait_for("loudness normalization off", |snapshot| {
+		!snapshot.settings.loudness_normalization
+	});
 
 	engine.send(Command::AddLocalRoot { path: music.to_string_lossy().into_owned() });
 	let snapshot = engine.wait_for(
