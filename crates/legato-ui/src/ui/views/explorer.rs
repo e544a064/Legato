@@ -287,7 +287,12 @@ impl Ui {
 						18.0,
 						icon_color,
 					);
-					let action_span = if self.layout.mobile { 166.0 } else { 142.0 };
+					let show_actions = hovered || selected || track_feedback.is_some();
+					let action_span = if show_actions {
+						if self.layout.mobile { 166.0 } else { 142.0 }
+					} else {
+						14.0
+					};
 					self.painter.text_in(
 						Rect::new(row.x + 46.0, row.y, row.w - 46.0 - action_span, row.h),
 						&entry.name,
@@ -307,7 +312,7 @@ impl Ui {
 						Action::SelectExplorer(index),
 						CursorKind::PointingHand,
 					);
-					if hovered || selected || track_feedback.is_some() {
+					if show_actions {
 						let actions = [
 							(
 								Icon::Play,
