@@ -104,8 +104,21 @@ impl Ui {
 		self.wrap_lines(text, text_style, width).len() as f32 * text_style.size * 1.5
 	}
 
-	fn remote_form_height(&self) -> f32 {
-		468.0 + if self.remote_form_error.is_some() { 22.0 } else { 0.0 }
+	fn remote_form_buttons_wrapped(&mut self, width: f32) -> bool {
+		let inner_w = width - 36.0;
+		let test_w = self.painter.measure_text("Test connection", 13.5, w500()) + 54.0;
+		let cancel_w = self.painter.measure_text("Cancel", 13.5, w500()) + 44.0;
+		let save_w = 88.0;
+		test_w + 10.0 + cancel_w + 8.0 + save_w > inner_w
+	}
+
+	fn remote_form_height(&mut self, width: f32) -> f32 {
+		let buttons = if self.remote_form_buttons_wrapped(width) {
+			86.0
+		} else {
+			38.0
+		};
+		430.0 + buttons + if self.remote_form_error.is_some() { 22.0 } else { 0.0 }
 	}
 
 	fn settings_content_height(&mut self, snapshot: &Arc<AppSnapshot>, width: f32) -> f32 {
@@ -130,7 +143,7 @@ impl Ui {
 				let desc = "Connect a WebDAV server to stream music without downloading it first. Played tracks are cached locally for faster replay. Add a folder to expose only that part of the server. Koofr works with the preset below and an app password.";
 				let desc_h = self.wrapped_height(desc, description_style, width);
 				let form_h = if self.remote_form.is_some() {
-					self.remote_form_height() + 16.0
+					self.remote_form_height(width) + 16.0
 				} else {
 					0.0
 				};
@@ -389,7 +402,7 @@ impl Ui {
 		y += 42.0 + 16.0;
 
 		if self.remote_form.is_some() {
-			let form_height = self.remote_form_height();
+			let form_height = self.remote_form_height(width);
 			let card = Rect::new(x, y, width, form_height);
 			self.painter.rounded_rect(card, 14.0, theme::ELEVATED);
 			self.draw_rounded_border(card, 14.0, theme::BORDER);
@@ -504,28 +517,53 @@ impl Ui {
 			let button_y = card.y + 412.0 + error_offset;
 			let test_label = "Test connection";
 			let test_w = self.painter.measure_text(test_label, 13.5, w500()) + 54.0;
-			self.draw_secondary_button(
-				Rect::new(inner_x, button_y, test_w, 38.0),
-				test_label,
-				Some(Icon::Wifi),
-				Some(Action::RemoteTestForm),
-			);
 			let save_label = "Save";
 			let save_w = 88.0;
 			let cancel_label = "Cancel";
 			let cancel_w = self.painter.measure_text(cancel_label, 13.5, w500()) + 44.0;
-			self.draw_secondary_button(
-				Rect::new(card.right() - 18.0 - save_w - 8.0 - cancel_w, button_y, cancel_w, 38.0),
-				cancel_label,
-				None,
-				Some(Action::RemoteCancelForm),
-			);
-			self.draw_primary_button(
-				Rect::new(card.right() - 18.0 - save_w, button_y, save_w, 38.0),
-				save_label,
-				Some(Icon::Check),
-				Action::RemoteSaveForm,
-			);
+			if self.remote_form_buttons_wrapped(width) {
+				self.draw_secondary_button(
+					Rect::new(inner_x, button_y, inner_w, 38.0),
+					test_label,
+					Some(Icon::Wifi),
+					Some(Action::RemoteTestForm),
+				);
+				let gap = 10.0;
+				let row_y = button_y + 48.0;
+				let button_w = (inner_w - gap) * 0.5;
+				self.draw_secondary_button(
+					Rect::new(inner_x, row_y, button_w, 38.0),
+					cancel_label,
+					None,
+					Some(Action::RemoteCancelForm),
+				);
+				self.draw_primary_button(
+					Rect::new(inner_x + button_w + gap, row_y, button_w, 38.0),
+					save_label,
+					Some(Icon::Check),
+					Action::RemoteSaveForm,
+				);
+			} else {
+				self.draw_secondary_button(
+					Rect::new(inner_x, button_y, test_w, 38.0),
+					test_label,
+					Some(Icon::Wifi),
+					Some(Action::RemoteTestForm),
+				);
+				let save_x = card.right() - 18.0 - save_w;
+				self.draw_secondary_button(
+					Rect::new(save_x - 8.0 - cancel_w, button_y, cancel_w, 38.0),
+					cancel_label,
+					None,
+					Some(Action::RemoteCancelForm),
+				);
+				self.draw_primary_button(
+					Rect::new(save_x, button_y, save_w, 38.0),
+					save_label,
+					Some(Icon::Check),
+					Action::RemoteSaveForm,
+				);
+			}
 			y += form_height + 16.0;
 		}
 
