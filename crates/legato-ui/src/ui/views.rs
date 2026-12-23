@@ -54,6 +54,13 @@ struct BackViewTransition {
 	outgoing: ViewPreview,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuRowTone {
+	Normal,
+	Accent,
+	Danger,
+}
+
 impl Ui {
 	pub fn paint(
 		&mut self,
@@ -1149,6 +1156,110 @@ impl Ui {
 		(Rect::new(x, 18.0, width, height), lines, text_height)
 	}
 
+	fn with_back_fade_layer(
+		&mut self,
+		progress: Option<f32>,
+		offset: f32,
+		draw: impl FnOnce(&mut Self),
+	) {
+		let progress = progress.unwrap_or(0.0);
+		if progress > 0.0 {
+			self.painter.push_layer(offset * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
+		}
+		draw(self);
+		if progress > 0.0 {
+			self.painter.pop_layer();
+		}
+	}
+
+	fn draw_popup_panel(&mut self, rect: Rect) {
+		self.painter.shadow(rect, 13.0);
+		self.painter.rounded_rect(rect, 13.0, theme::ELEVATED);
+		self.painter.polyline(
+			&[
+				(rect.x + 12.0, rect.y + 0.5),
+				(rect.right() - 12.0, rect.y + 0.5),
+				(rect.right() - 0.5, rect.y + 12.0),
+				(rect.right() - 0.5, rect.bottom() - 12.0),
+				(rect.right() - 12.0, rect.bottom() - 0.5),
+				(rect.x + 12.0, rect.bottom() - 0.5),
+				(rect.x + 0.5, rect.bottom() - 12.0),
+				(rect.x + 0.5, rect.y + 12.0),
+			],
+			1.0,
+			theme::BORDER,
+			true,
+		);
+	}
+
+	fn draw_popup_header(&mut self, rect: Rect, title: &str) {
+		self.painter.text_in(
+			Rect::new(rect.x + 14.0, rect.y + 8.0, rect.w - 28.0, 20.0),
+			title,
+			style(11.5, w600(), theme::TEXT_MUTED),
+			Align::Left,
+		);
+		self.painter.rect(
+			Rect::new(rect.x + 10.0, rect.y + CONTEXT_MENU_HEADER_HEIGHT, rect.w - 20.0, 1.0),
+			theme::BORDER_SOFT,
+		);
+	}
+
+	fn draw_popup_row(
+		&mut self,
+		rect: Rect,
+		label: &str,
+		icon: Option<Icon>,
+		action: Action,
+		tone: MenuRowTone,
+		enabled: bool,
+	) {
+		let id = self.reserve_id();
+		let hovered = enabled && self.is_hovered(id);
+		if hovered {
+			let fill = if tone == MenuRowTone::Danger {
+				theme::DANGER_SOFT
+			} else {
+				theme::HOVER_STRONG
+			};
+			self.painter.rounded_rect(rect, 8.0, fill);
+		}
+		let color = if !enabled {
+			theme::TEXT_FAINT
+		} else if tone == MenuRowTone::Danger {
+			theme::DANGER
+		} else if tone == MenuRowTone::Accent {
+			theme::ACCENT_BRIGHT
+		} else if hovered {
+			theme::TEXT
+		} else {
+			theme::TEXT_SECONDARY
+		};
+		let (text_x, text_w) = match icon {
+			Some(icon) => {
+				icons::draw(
+					&mut self.painter,
+					rect.x + 19.0,
+					rect.y + rect.h * 0.5,
+					icon,
+					15.0,
+					color,
+				);
+				(rect.x + 38.0, rect.w - 46.0)
+			}
+			None => (rect.x + 16.0, rect.w - 32.0),
+		};
+		self.painter.text_in(
+			Rect::new(text_x, rect.y, text_w, rect.h),
+			label,
+			style(13.5, w500(), color),
+			Align::Left,
+		);
+		if enabled {
+			self.push_hotspot(id, rect, action, CursorKind::PointingHand);
+		}
+	}
+
 	fn draw_overlays(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>, now: Instant) {
 		if self.clear_queue_confirm {
 			self.draw_clear_queue_dialog(layout, snapshot);
@@ -1254,15 +1365,10 @@ impl Ui {
 			let progress = (
 				self
 				. back_progress_matching(|target| matches!(target, BackTarget::ContextMenu))
-				. unwrap_or(0.0)
 			);
-			if progress > 0.0 {
-				self.painter.push_layer(8.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
-			}
-			self.draw_context_menu(layout, &menu);
-			if progress > 0.0 {
-				self.painter.pop_layer();
-			}
+			self.with_back_fade_layer(progress, 8.0, |ui| {
+				ui.draw_context_menu(layout, &menu);
+			});
 		}
 
 		// Queue item menu
@@ -1270,15 +1376,10 @@ impl Ui {
 			let progress = (
 				self
 				. back_progress_matching(|target| matches!(target, BackTarget::QueueMenu))
-				. unwrap_or(0.0)
 			);
-			if progress > 0.0 {
-				self.painter.push_layer(8.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
-			}
-			self.draw_queue_menu(layout, snapshot, &menu);
-			if progress > 0.0 {
-				self.painter.pop_layer();
-			}
+			self.with_back_fade_layer(progress, 8.0, |ui| {
+				ui.draw_queue_menu(layout, snapshot, &menu);
+			});
 		}
 
 		// Text field menu (long press on a text box)
@@ -1286,15 +1387,10 @@ impl Ui {
 			let progress = (
 				self
 				. back_progress_matching(|target| matches!(target, BackTarget::TextMenu))
-				. unwrap_or(0.0)
 			);
-			if progress > 0.0 {
-				self.painter.push_layer(8.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
-			}
-			self.draw_text_menu(layout, &menu);
-			if progress > 0.0 {
-				self.painter.pop_layer();
-			}
+			self.with_back_fade_layer(progress, 8.0, |ui| {
+				ui.draw_text_menu(layout, &menu);
+			});
 		}
 
 		// Tooltip
@@ -1312,82 +1408,28 @@ impl Ui {
 	}
 
 	fn draw_context_menu(&mut self, layout: &Layout, menu: &ContextMenu) {
-		let dismiss_id = self.add_hotspot(
+		self.add_hotspot(
 			Rect::new(0.0, 0.0, layout.width, layout.height),
 			Action::DismissMenu,
 			CursorKind::Default,
 		);
-		let _ = dismiss_id;
-		let header_height = CONTEXT_MENU_HEADER_HEIGHT;
 		let item_height = CONTEXT_MENU_ITEM_HEIGHT;
 		let rect = context_menu_rect(layout, menu);
-		self.painter.shadow(rect, 13.0);
-		self.painter.rounded_rect(rect, 13.0, theme::ELEVATED);
-		self.painter.polyline(
-			&[
-				(rect.x + 12.0, rect.y + 0.5),
-				(rect.right() - 12.0, rect.y + 0.5),
-				(rect.right() - 0.5, rect.y + 12.0),
-				(rect.right() - 0.5, rect.bottom() - 12.0),
-				(rect.right() - 12.0, rect.bottom() - 0.5),
-				(rect.x + 12.0, rect.bottom() - 0.5),
-				(rect.x + 0.5, rect.bottom() - 12.0),
-				(rect.x + 0.5, rect.y + 12.0),
-			],
-			1.0,
-			theme::BORDER,
-			true,
-		);
-		// Header shows which track the menu applies to.
-		self.painter.text_in(
-			Rect::new(rect.x + 14.0, rect.y + 8.0, rect.w - 28.0, 20.0),
-			menu.track.display_title(),
-			style(11.5, w600(), theme::TEXT_MUTED),
-			Align::Left,
-		);
-		self.painter.rect(
-			Rect::new(rect.x + 10.0, rect.y + header_height, rect.w - 20.0, 1.0),
-			theme::BORDER_SOFT,
-		);
+		self.draw_popup_panel(rect);
+		self.draw_popup_header(rect, menu.track.display_title());
 		let items = [
-			("Play now", Icon::Play, Action::ContextPlayNow, true),
-			("Play next", Icon::PlayNext, Action::ContextPlayNext, false),
-			("Add to queue", Icon::ListPlus, Action::ContextAddToQueue, false),
+			("Play now", Icon::Play, Action::ContextPlayNow, MenuRowTone::Accent),
+			("Play next", Icon::PlayNext, Action::ContextPlayNext, MenuRowTone::Normal),
+			("Add to queue", Icon::ListPlus, Action::ContextAddToQueue, MenuRowTone::Normal),
 		];
-		for (index, (label, icon, action, is_primary)) in items.into_iter().enumerate() {
+		for (index, (label, icon, action, tone)) in items.into_iter().enumerate() {
 			let item_rect = Rect::new(
 				rect.x + 6.0,
-				rect.y + header_height + 5.0 + index as f32 * item_height,
+				rect.y + CONTEXT_MENU_HEADER_HEIGHT + 5.0 + index as f32 * item_height,
 				rect.w - 12.0,
 				item_height - 2.0,
 			);
-			let id = self.reserve_id();
-			let hovered = self.is_hovered(id);
-			if hovered {
-				self.painter.rounded_rect(item_rect, 8.0, theme::HOVER_STRONG);
-			}
-			let color = if is_primary {
-				theme::ACCENT_BRIGHT
-			} else if hovered {
-				theme::TEXT
-			} else {
-				theme::TEXT_SECONDARY
-			};
-			icons::draw(
-				&mut self.painter,
-				item_rect.x + 19.0,
-				item_rect.y + item_rect.h * 0.5,
-				icon,
-				15.0,
-				color,
-			);
-			self.painter.text_in(
-				Rect::new(item_rect.x + 38.0, item_rect.y, item_rect.w - 46.0, item_rect.h),
-				label,
-				style(13.5, w500(), color),
-				Align::Left,
-			);
-			self.push_hotspot(id, item_rect, action, CursorKind::PointingHand);
+			self.draw_popup_row(item_rect, label, Some(icon), action, tone, true);
 		}
 	}
 
@@ -1406,129 +1448,54 @@ impl Ui {
 		) else {
 			return;
 		};
-		let dismiss_id = self.add_hotspot(
+		self.add_hotspot(
 			Rect::new(0.0, 0.0, layout.width, layout.height),
 			Action::DismissQueueMenu,
 			CursorKind::Default,
 		);
-		let _ = dismiss_id;
-		let header_height = CONTEXT_MENU_HEADER_HEIGHT;
 		let item_height = CONTEXT_MENU_ITEM_HEIGHT;
 		let rect = queue_menu_rect(layout, menu);
-		self.painter.shadow(rect, 13.0);
-		self.painter.rounded_rect(rect, 13.0, theme::ELEVATED);
-		self.painter.polyline(
-			&[
-				(rect.x + 12.0, rect.y + 0.5),
-				(rect.right() - 12.0, rect.y + 0.5),
-				(rect.right() - 0.5, rect.y + 12.0),
-				(rect.right() - 0.5, rect.bottom() - 12.0),
-				(rect.right() - 12.0, rect.bottom() - 0.5),
-				(rect.x + 12.0, rect.bottom() - 0.5),
-				(rect.x + 0.5, rect.bottom() - 12.0),
-				(rect.x + 0.5, rect.y + 12.0),
-			],
-			1.0,
-			theme::BORDER,
-			true,
-		);
-		self.painter.text_in(
-			Rect::new(rect.x + 14.0, rect.y + 8.0, rect.w - 28.0, 20.0),
-			entry.track.display_title(),
-			style(11.5, w600(), theme::TEXT_MUTED),
-			Align::Left,
-		);
-		self.painter.rect(
-			Rect::new(rect.x + 10.0, rect.y + header_height, rect.w - 20.0, 1.0),
-			theme::BORDER_SOFT,
-		);
+		self.draw_popup_panel(rect);
+		self.draw_popup_header(rect, entry.track.display_title());
 		let reveal_enabled = entry.track.explorer_location(&snapshot.settings).is_ok();
 		let items = [
 			(
 				"Show in explorer",
 				Icon::Locate,
 				Action::QueueReveal(menu.queue_id),
-				false,
+				MenuRowTone::Normal,
 				reveal_enabled,
 			),
 			(
 				"Remove from queue",
 				Icon::Trash,
 				Action::QueueRemove(menu.queue_id),
-				true,
+				MenuRowTone::Danger,
 				true,
 			),
 		];
-		for (index, (label, icon, action, danger, enabled)) in items.into_iter().enumerate() {
+		for (index, (label, icon, action, tone, enabled)) in items.into_iter().enumerate() {
 			let item_rect = Rect::new(
 				rect.x + 6.0,
-				rect.y + header_height + 5.0 + index as f32 * item_height,
+				rect.y + CONTEXT_MENU_HEADER_HEIGHT + 5.0 + index as f32 * item_height,
 				rect.w - 12.0,
 				item_height - 2.0,
 			);
-			let id = self.reserve_id();
-			let hovered = enabled && self.is_hovered(id);
-			if hovered {
-				let fill = if danger { theme::DANGER_SOFT } else { theme::HOVER_STRONG };
-				self.painter.rounded_rect(item_rect, 8.0, fill);
-			}
-			let color = if !enabled {
-				theme::TEXT_FAINT
-			} else if danger {
-				theme::DANGER
-			} else if hovered {
-				theme::TEXT
-			} else {
-				theme::TEXT_SECONDARY
-			};
-			icons::draw(
-				&mut self.painter,
-				item_rect.x + 19.0,
-				item_rect.y + item_rect.h * 0.5,
-				icon,
-				15.0,
-				color,
-			);
-			self.painter.text_in(
-				Rect::new(item_rect.x + 38.0, item_rect.y, item_rect.w - 46.0, item_rect.h),
-				label,
-				style(13.5, w500(), color),
-				Align::Left,
-			);
-			if enabled {
-				self.push_hotspot(id, item_rect, action, CursorKind::PointingHand);
-			}
+			self.draw_popup_row(item_rect, label, Some(icon), action, tone, enabled);
 		}
 	}
 
 	fn draw_text_menu(&mut self, layout: &Layout, menu: &TextFieldMenu) {
-		let dismiss_id = self.add_hotspot(
+		self.add_hotspot(
 			Rect::new(0.0, 0.0, layout.width, layout.height),
 			Action::DismissTextMenu,
 			CursorKind::Default,
 		);
-		let _ = dismiss_id;
 		let has_selection = self.has_text_selection();
 		let items = text_menu_items(has_selection);
 		let item_height = CONTEXT_MENU_ITEM_HEIGHT;
 		let rect = text_menu_rect(layout, menu, has_selection);
-		self.painter.shadow(rect, 13.0);
-		self.painter.rounded_rect(rect, 13.0, theme::ELEVATED);
-		self.painter.polyline(
-			&[
-				(rect.x + 12.0, rect.y + 0.5),
-				(rect.right() - 12.0, rect.y + 0.5),
-				(rect.right() - 0.5, rect.y + 12.0),
-				(rect.right() - 0.5, rect.bottom() - 12.0),
-				(rect.right() - 12.0, rect.bottom() - 0.5),
-				(rect.x + 12.0, rect.bottom() - 0.5),
-				(rect.x + 0.5, rect.bottom() - 12.0),
-				(rect.x + 0.5, rect.y + 12.0),
-			],
-			1.0,
-			theme::BORDER,
-			true,
-		);
+		self.draw_popup_panel(rect);
 		for (index, (label, action, is_primary)) in items.into_iter().enumerate() {
 			let item_rect = Rect::new(
 				rect.x + 6.0,
@@ -1536,39 +1503,25 @@ impl Ui {
 				rect.w - 12.0,
 				item_height - 2.0,
 			);
-			let id = self.reserve_id();
-			let hovered = self.is_hovered(id);
-			if hovered {
-				self.painter.rounded_rect(item_rect, 8.0, theme::HOVER_STRONG);
-			}
-			let color = if is_primary {
-				theme::ACCENT_BRIGHT
-			} else if hovered {
-				theme::TEXT
-			} else {
-				theme::TEXT_SECONDARY
-			};
-			self.painter.text_in(
-				Rect::new(item_rect.x + 16.0, item_rect.y, item_rect.w - 32.0, item_rect.h),
-				label,
-				style(13.5, w500(), color),
-				Align::Left,
-			);
-			self.push_hotspot(id, item_rect, action, CursorKind::PointingHand);
+			let tone = if is_primary { MenuRowTone::Accent } else { MenuRowTone::Normal };
+			self.draw_popup_row(item_rect, label, None, action, tone, true);
 		}
 	}
 }
 
-fn context_menu_rect(layout: &Layout, menu: &ContextMenu) -> Rect {
-	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 3.0 + 10.0;
-	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
+fn popup_menu_rect(layout: &Layout, x: f32, y: f32, width: f32, height: f32) -> Rect {
+	Rect::new(x, y, width, height)
 	. clamp_within(layout.width - 8.0, layout.height - 8.0)
 }
 
-pub(super) fn queue_menu_rect(layout: &Layout, menu: &QueueMenu) -> Rect {
+fn context_menu_rect(layout: &Layout, menu: &ContextMenu) -> Rect {
+	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 3.0 + 10.0;
+	popup_menu_rect(layout, menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
+}
+
+fn queue_menu_rect(layout: &Layout, menu: &QueueMenu) -> Rect {
 	let height = CONTEXT_MENU_HEADER_HEIGHT + CONTEXT_MENU_ITEM_HEIGHT * 2.0 + 10.0;
-	Rect::new(menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
-	. clamp_within(layout.width - 8.0, layout.height - 8.0)
+	popup_menu_rect(layout, menu.x, menu.y, CONTEXT_MENU_WIDTH, height)
 }
 
 pub(super) fn text_menu_items(has_selection: bool) -> Vec<(&'static str, Action, bool)> {
@@ -1587,8 +1540,7 @@ fn text_menu_rect(layout: &Layout, menu: &TextFieldMenu, has_selection: bool) ->
 	let width = 190.0_f32.min(layout.width - 16.0);
 	let rows = if has_selection { 4.0 } else { 2.0 };
 	let height = CONTEXT_MENU_ITEM_HEIGHT * rows + 10.0;
-	Rect::new(menu.x, menu.y, width, height)
-	. clamp_within(layout.width - 8.0, layout.height - 8.0)
+	popup_menu_rect(layout, menu.x, menu.y, width, height)
 }
 
 fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
