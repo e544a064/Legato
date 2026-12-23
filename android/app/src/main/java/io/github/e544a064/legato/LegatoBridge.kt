@@ -219,16 +219,20 @@ object LegatoBridge {
 			backCallback = null
 			backCallbackEnabled = false
 			activityRef = null
-			mainHandler.removeCallbacks(selectionPoll)
 			textField = null
-			textFieldKey = null
-			suppressTextEvents = false
-			reportedText = null
-			reportedSelectionStart = -1
-			reportedSelectionEnd = -1
-			activeTextKey = null
-			activeTextActivation = -1L
+			resetTextState()
 		}
+	}
+
+	private fun resetTextState() {
+		mainHandler.removeCallbacks(selectionPoll)
+		textFieldKey = null
+		reportedText = null
+		reportedSelectionStart = -1
+		reportedSelectionEnd = -1
+		activeTextKey = null
+		activeTextActivation = -1L
+		suppressTextEvents = false
 	}
 
 	@JvmStatic
@@ -391,14 +395,7 @@ object LegatoBridge {
 			manager?.hideSoftInputFromWindow(edit.windowToken, 0)
 			edit.clearFocus()
 			edit.visibility = android.view.View.GONE
-			textFieldKey = null
-			reportedText = null
-			reportedSelectionStart = -1
-			reportedSelectionEnd = -1
-			activeTextKey = null
-			activeTextActivation = -1L
-			suppressTextEvents = false
-			mainHandler.removeCallbacks(selectionPoll)
+			resetTextState()
 		}
 	}
 
