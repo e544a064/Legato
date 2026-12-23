@@ -1533,12 +1533,9 @@ impl Engine {
 			return;
 		}
 		self.save_settings();
-		self.source_locations.remove(&SourceKey::Local(id.to_string()));
-		self.back_stack.retain(|location| location.local_root_id() != Some(id));
-		self.forward_stack.retain(|location| location.local_root_id() != Some(id));
-		if self.explorer_location.as_ref().and_then(ExplorerLocation::local_root_id) == Some(id) {
-			self.reset_explorer();
-		}
+		self.forget_source(SourceKey::Local(id.to_string()), |location| {
+			location.local_root_id() == Some(id)
+		});
 		self.notify(NoticeKind::Success, "Removed the folder from Local.");
 		self.emit();
 	}
@@ -1583,12 +1580,9 @@ impl Engine {
 		let root = self.settings.saf_roots.remove(index);
 		self.documents.release_tree(&root.tree_uri);
 		self.save_settings();
-		self.source_locations.remove(&SourceKey::Saf(id.to_string()));
-		self.back_stack.retain(|location| location.saf_root_id() != Some(id));
-		self.forward_stack.retain(|location| location.saf_root_id() != Some(id));
-		if self.explorer_location.as_ref().and_then(ExplorerLocation::saf_root_id) == Some(id) {
-			self.reset_explorer();
-		}
+		self.forget_source(SourceKey::Saf(id.to_string()), |location| {
+			location.saf_root_id() == Some(id)
+		});
 		self.notify(NoticeKind::Success, "Removed the folder from Local.".to_string());
 		self.emit();
 	}
@@ -1602,22 +1596,16 @@ impl Engine {
 		username: String,
 		password: String,
 	) {
-		let normalized = match webdav::normalize_remote_url(&url) {
-			Ok(url) => url,
-			Err(error) => {
-				self.notify(NoticeKind::Error, error);
-				self.emit();
-				return;
+		let (normalized, normalized_folder, display_name) = (
+			match normalize_remote_details(&name, &url, &folder) {
+				Ok(values) => values,
+				Err(error) => {
+					self.notify(NoticeKind::Error, error);
+					self.emit();
+					return;
+				}
 			}
-		};
-		let normalized_folder = match webdav::normalize_remote_folder(&folder) {
-			Ok(folder) => folder,
-			Err(error) => {
-				self.notify(NoticeKind::Error, error);
-				self.emit();
-				return;
-			}
-		};
+		);
 		if let Err(error) = webdav::resolve_remote_root(&normalized, &normalized_folder) {
 			self.notify(NoticeKind::Error, error);
 			self.emit();
@@ -1632,25 +1620,6 @@ impl Engine {
 			. map(|remote| remote.id.clone())
 			. unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 		);
-		let fallback_name = (
-			normalized_folder
-			. rsplit('/')
-			. next()
-			. filter(|value| !value.is_empty())
-			. map(str::to_string)
-			. or_else(|| {
-				url::Url::parse(&normalized)
-				. ok()
-				. and_then(|parsed| parsed.host_str().map(str::to_string))
-			})
-			. unwrap_or_else(|| "WebDAV".to_string())
-		);
-		let trimmed_name = name.trim();
-		let display_name = if trimmed_name.is_empty() {
-			fallback_name
-		} else {
-			trimmed_name.to_string()
-		};
 		let trimmed_username = username.trim().to_string();
 		let secret_key = remote_secret_key(&remote_id);
 
@@ -1701,26 +1670,30 @@ impl Engine {
 			return;
 		}
 		self.passwords.remove(id);
-		self.source_locations.remove(&SourceKey::WebDav(id.to_string()));
+		self.forget_source(SourceKey::WebDav(id.to_string()), |location| {
+			location.webdav_server_id() == Some(id)
+		});
 		if let Err(error) = self.secret_store.delete(&remote_secret_key(id)) {
 			log::warn!("could not remove remote credential: {error}");
-		}
-		self.back_stack.retain(|location| location.webdav_server_id() != Some(id));
-		self.forward_stack.retain(|location| location.webdav_server_id() != Some(id));
-		if (
-			self
-			. explorer_location
-			. as_ref()
-			. and_then(ExplorerLocation::webdav_server_id)
-			== Some(id)
-		) {
-			self.reset_explorer();
 		}
 		self.save_settings();
 		self.cancel_cache_job();
 		self.reset_cache_prefetch();
 		self.notify(NoticeKind::Success, "Removed the WebDAV connection.");
 		self.emit();
+	}
+
+	fn forget_source(
+		&mut self,
+		key: SourceKey,
+		matches: impl Fn(&ExplorerLocation) -> bool,
+	) {
+		self.source_locations.remove(&key);
+		self.back_stack.retain(|location| !matches(location));
+		self.forward_stack.retain(|location| !matches(location));
+		if self.explorer_location.as_ref().is_some_and(matches) {
+			self.reset_explorer();
+		}
 	}
 
 	fn test_remote(
@@ -1732,43 +1705,22 @@ impl Engine {
 		username: String,
 		password: String,
 	) {
-		let normalized = match webdav::normalize_remote_url(&url) {
-			Ok(url) => url,
-			Err(error) => {
-				self.notify(NoticeKind::Error, error);
-				self.emit();
-				return;
+		let (normalized, normalized_folder, label) = (
+			match normalize_remote_details(&name, &url, &folder) {
+				Ok(values) => values,
+				Err(error) => {
+					self.notify(NoticeKind::Error, error);
+					self.emit();
+					return;
+				}
 			}
-		};
-		let normalized_folder = match webdav::normalize_remote_folder(&folder) {
-			Ok(folder) => folder,
-			Err(error) => {
-				self.notify(NoticeKind::Error, error);
-				self.emit();
-				return;
-			}
-		};
+		);
 		let effective_password = if !password.is_empty() {
 			password
 		} else if let Some(id) = id.as_deref() {
 			self.passwords.get(id).cloned().unwrap_or_default()
 		} else {
 			String::new()
-		};
-		let label = if name.trim().is_empty() {
-			normalized_folder
-			. rsplit('/')
-			. next()
-			. filter(|value| !value.is_empty())
-			. map(str::to_string)
-			. or_else(|| {
-				url::Url::parse(&normalized)
-				. ok()
-				. and_then(|parsed| parsed.host_str().map(str::to_string))
-			})
-			. unwrap_or_else(|| "WebDAV".to_string())
-		} else {
-			name.trim().to_string()
 		};
 		let signal_tx = self.signal_tx.clone();
 		let username = username.trim().to_string();
@@ -2500,6 +2452,35 @@ fn cached_loudness_fingerprint(path: &Path) -> Option<String> {
 		return None;
 	}
 	Some(format!("cache:{}", metadata.len()))
+}
+
+fn normalize_remote_details(
+	name: &str,
+	url: &str,
+	folder: &str,
+) -> Result<(String, String, String), String> {
+	let normalized = webdav::normalize_remote_url(url)?;
+	let normalized_folder = webdav::normalize_remote_folder(folder)?;
+	let fallback_name = (
+		normalized_folder
+		. rsplit('/')
+		. next()
+		. filter(|value| !value.is_empty())
+		. map(str::to_string)
+		. or_else(|| {
+			url::Url::parse(&normalized)
+			. ok()
+			. and_then(|parsed| parsed.host_str().map(str::to_string))
+		})
+		. unwrap_or_else(|| "WebDAV".to_string())
+	);
+	let trimmed = name.trim();
+	let display_name = if trimmed.is_empty() {
+		fallback_name
+	} else {
+		trimmed.to_string()
+	};
+	Ok((normalized, normalized_folder, display_name))
 }
 
 fn path_key(path: &Path) -> String {
