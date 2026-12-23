@@ -2164,16 +2164,27 @@ impl Ui {
 		}
 	}
 
+	fn switch_main_view(&mut self, view: MainView) {
+		if self.view == MainView::Explorer && view != MainView::Explorer {
+			self.remember_explorer_scroll();
+		}
+		self.view = view;
+		self.pending_explorer_reveal = None;
+		self.held_explorer_preview = None;
+		self.context_menu = None;
+		self.queue_menu = None;
+		self.text_menu = None;
+		self.focused = None;
+	}
+
 	fn activate_explorer(&mut self, index: usize) {
 		let Some(entry) = self.snapshot.explorer.entries.get(index).cloned() else {
 			return;
 		};
 		if let Some(location) = entry.location {
-			self.view = MainView::Explorer;
+			self.switch_main_view(MainView::Explorer);
 			self.explorer_selected = None;
-			self.pending_explorer_reveal = None;
 			self.explorer_scroll = 0.0;
-			self.held_explorer_preview = None;
 			self.engine.send(Command::OpenLocation(location));
 		} else if let Some(track) = entry.track {
 			self.engine.send(Command::PlayNow { track });
@@ -2181,56 +2192,24 @@ impl Ui {
 	}
 
 	fn open_settings(&mut self, tab: SettingsTab) {
-		if self.view == MainView::Explorer {
-			self.remember_explorer_scroll();
-		}
-		self.view = MainView::Settings;
-		self.pending_explorer_reveal = None;
-		self.held_explorer_preview = None;
+		self.switch_main_view(MainView::Settings);
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
-		self.context_menu = None;
-		self.queue_menu = None;
-		self.text_menu = None;
-		self.focused = None;
 	}
 
 	fn show_queue(&mut self) {
-		if self.view == MainView::Explorer {
-			self.remember_explorer_scroll();
-		}
-		self.view = MainView::Queue;
-		self.pending_explorer_reveal = None;
-		self.held_explorer_preview = None;
-		self.context_menu = None;
-		self.queue_menu = None;
-		self.text_menu = None;
-		self.focused = None;
+		self.switch_main_view(MainView::Queue);
 	}
 
 	fn show_sources(&mut self) {
-		if self.view == MainView::Explorer {
-			self.remember_explorer_scroll();
-		}
-		self.view = MainView::Sources;
-		self.pending_explorer_reveal = None;
-		self.held_explorer_preview = None;
-		self.context_menu = None;
-		self.queue_menu = None;
-		self.text_menu = None;
-		self.focused = None;
+		self.switch_main_view(MainView::Sources);
 	}
 
 	fn show_explorer(&mut self) {
-		self.view = MainView::Explorer;
-		self.held_explorer_preview = None;
+		self.switch_main_view(MainView::Explorer);
 		self.explorer_scroll = self.snapshot.explorer.location.as_ref().map_or(0.0, |location| {
 			self.explorer_scroll_memory.restore_scroll(location)
 		});
-		self.context_menu = None;
-		self.queue_menu = None;
-		self.text_menu = None;
-		self.focused = None;
 	}
 
 	fn record_track_confirmation(&mut self, track_id: &str, action: TrackMenuAction) {
@@ -2328,7 +2307,6 @@ impl Ui {
 			Action::OpenSafRoot { root_id } => {
 				self.show_explorer();
 				self.explorer_selected = None;
-				self.pending_explorer_reveal = None;
 				self.engine.send(Command::OpenSource(ExplorerLocation::Saf {
 					root_id,
 					segments: Vec::new(),
@@ -2346,7 +2324,6 @@ impl Ui {
 			Action::OpenLocalRoot { root_id } => {
 				self.show_explorer();
 				self.explorer_selected = None;
-				self.pending_explorer_reveal = None;
 				self.engine.send(Command::OpenSource(ExplorerLocation::Local {
 					root_id,
 					relative: String::new(),
@@ -2366,7 +2343,6 @@ impl Ui {
 				};
 				self.show_explorer();
 				self.explorer_selected = None;
-				self.pending_explorer_reveal = None;
 				let root_url = remote.root_url().unwrap_or_else(|_| remote.url.clone());
 				self.engine.send(Command::OpenSource(ExplorerLocation::WebDav {
 					url: root_url.clone(),
@@ -2413,11 +2389,9 @@ impl Ui {
 				self.engine.send(Command::RefreshExplorer);
 			}
 			Action::OpenFolder(location) => {
-				self.view = MainView::Explorer;
+				self.switch_main_view(MainView::Explorer);
 				self.explorer_selected = None;
-				self.pending_explorer_reveal = None;
 				self.explorer_scroll = 0.0;
-				self.context_menu = None;
 				self.engine.send(Command::OpenLocation(location));
 			}
 			Action::SelectExplorer(index) => {
