@@ -6,6 +6,13 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 
 ![Legato browsing a local folder and playing a track](docs/screenshot.png)
 
+<p align="center">
+  <img src="docs/android-sources.png" alt="Android Sources showing a local folder and a WebDAV connection" width="30%">
+  <img src="docs/android-webdav.png" alt="Android WebDAV browser showing remote music tracks" width="30%">
+  <img src="docs/android-queue.png" alt="Android Queue playing a WebDAV track with upcoming tracks" width="30%">
+</p>
+<p align="center"><sub>Android: Sources, WebDAV browsing, and the queue.</sub></p>
+
 ## What works in v0.1
 
 - **Local music folders.** Add any number of folders in Settings; they appear under **Local** in the sidebar (or Sources on Android) and open in a folder browser. On desktop, type or paste a path, or click **Browse…** to pick a folder with the system folder dialog. On Android, folders are chosen through the system Storage Access Framework picker, the tree permission is persisted, and audio documents are read through the document provider.
