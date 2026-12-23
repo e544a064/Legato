@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
+	BufferSize,
 	Device,
 	FromSample,
 	SampleFormat,
@@ -42,6 +43,8 @@ const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const BOUNDARY_SILENCE_THRESHOLD: f32 = 1.0e-3;
 const BOUNDARY_SILENCE_MIN_MS: u32 = 20;
 const BOUNDARY_SILENCE_MAX_HOLD_MS: u32 = 10_000;
+const WINDOWS_OUTPUT_BUFFER_MS: u32 = 60;
+const OUTPUT_STALL_LOG_US: u64 = 25_000;
 
 pub(crate) fn spawn_audio_thread(
 	sink: AudioSignalSink,
@@ -481,6 +484,7 @@ struct AudioRuntime {
 	stream: Option<Stream>,
 	producer: Option<HeapProd<f32>>,
 	gain_producer: Option<HeapProd<GainEvent>>,
+	ring_capacity: usize,
 	output_rate: u32,
 	devices: Vec<String>,
 	active_device: Option<String>,
@@ -506,6 +510,7 @@ struct AudioRuntime {
 	produced_frames: u64,
 	drain_end: Option<u64>,
 	flush_generation: u64,
+	last_output_underrun_frames: u64,
 }
 
 impl AudioRuntime {
@@ -520,6 +525,7 @@ impl AudioRuntime {
 			stream: None,
 			producer: None,
 			gain_producer: None,
+			ring_capacity: 0,
 			output_rate: 48_000,
 			devices: Vec::new(),
 			active_device: None,
@@ -544,6 +550,7 @@ impl AudioRuntime {
 			produced_frames: 0,
 			drain_end: None,
 			flush_generation: 0,
+			last_output_underrun_frames: 0,
 		}
 	}
 
@@ -1051,6 +1058,7 @@ impl AudioRuntime {
 	}
 
 	fn service_playback(&mut self) {
+		self.report_output_diagnostics();
 		self.emit_signals();
 		self.emit_gain_applied();
 		let played = self.shared.played_frames();
@@ -1075,6 +1083,24 @@ impl AudioRuntime {
 		self.emit_signals();
 	}
 
+	fn report_output_diagnostics(&mut self) {
+		let max_gap_us = self.shared.take_output_max_callback_gap_us();
+		if max_gap_us >= OUTPUT_STALL_LOG_US {
+			log::warn!(
+				"audio output callback stalled for {:.1} ms between callbacks",
+				max_gap_us as f32 / 1000.0,
+			);
+		}
+		let underrun_frames = self.shared.output_underrun_frames();
+		if underrun_frames > self.last_output_underrun_frames {
+			let new_frames = underrun_frames - self.last_output_underrun_frames;
+			self.last_output_underrun_frames = underrun_frames;
+			log::warn!(
+				"audio output underrun: {new_frames} frames of silence written from an empty ring buffer",
+			);
+		}
+	}
+
 	fn has_future_audio(&self) -> bool {
 		self.prepared_next.is_some()
 		|| self.pending_next.is_some()
@@ -1083,6 +1109,16 @@ impl AudioRuntime {
 	}
 
 	fn fill_ring(&mut self) -> Result<(), String> {
+		let result = self.fill_ring_inner();
+		let capacity = self.ring_capacity;
+		let primed = self.producer.as_ref().is_some_and(|producer| {
+			producer.vacant_len() < capacity
+		});
+		self.shared.set_output_primed(primed);
+		result
+	}
+
+	fn fill_ring_inner(&mut self) -> Result<(), String> {
 		loop {
 			let Some(mut active) = self.active.take() else {
 				break;
@@ -1192,6 +1228,7 @@ impl AudioRuntime {
 
 	fn flush_ring(&mut self) {
 		self.shared.cancel_gain_override();
+		self.shared.set_output_primed(false);
 		self.pending_override = None;
 		self.override_track = None;
 		self.ring_tracks.clear();
@@ -1268,6 +1305,7 @@ impl AudioRuntime {
 		match create_output_stream(&device, supported, self.shared.clone()) {
 			Ok((stream, producer, gain_producer, rate)) => {
 				self.output_rate = rate;
+				self.ring_capacity = ring_capacity_for(rate);
 				self.shared.sample_rate.store(rate, Ordering::Release);
 				self.active_device = Some(device_name_value);
 				self.stream = Some(stream);
@@ -1308,36 +1346,91 @@ fn device_name(device: &Device) -> String {
 	device.name().unwrap_or_else(|_| "Unknown output".to_string())
 }
 
+fn buffered_output_config(config: &StreamConfig, buffer_ms: u32) -> StreamConfig {
+	let frames = (
+		(config.sample_rate.0 as u64 * buffer_ms as u64 + 500) / 1000
+	)
+	. max(1)
+	. min(u32::MAX as u64) as u32;
+	StreamConfig {
+		channels: config.channels,
+		sample_rate: config.sample_rate,
+		buffer_size: BufferSize::Fixed(frames),
+	}
+}
+
 fn create_output_stream(
 	device: &Device,
 	supported: SupportedStreamConfig,
 	shared: Arc<SharedControl>,
 ) -> Result<(Stream, HeapProd<f32>, HeapProd<GainEvent>, u32), String> {
 	let sample_rate = supported.sample_rate().0;
-	let channels = supported.channels().max(1) as usize;
-	let _ = channels;
 	let format = supported.sample_format();
-	let config: StreamConfig = supported.config();
-	let capacity = ((sample_rate as usize * 2).max(16_384) + 1) & !1;
+	let default_config: StreamConfig = supported.config();
+	let mut configs = Vec::new();
+	if cfg!(windows) {
+		configs.push(buffered_output_config(&default_config, WINDOWS_OUTPUT_BUFFER_MS));
+	}
+	configs.push(default_config);
+	let last_index = configs.len() - 1;
+	let mut last_error = None;
+	for (index, config) in configs.into_iter().enumerate() {
+		match build_output_stream_with_ring(device, format, &config, shared.clone()) {
+			Ok((stream, producer, gain_producer)) => {
+				log::info!(
+					"audio output opened: {} Hz, {} ch, {:?}, buffer {:?}",
+					config.sample_rate.0,
+					config.channels,
+					format,
+					config.buffer_size,
+				);
+				return Ok((stream, producer, gain_producer, sample_rate));
+			}
+			Err(error) => {
+				if index < last_index {
+					log::warn!(
+						"could not open audio output with buffer {:?} ({error}); using the device default",
+						config.buffer_size,
+					);
+				}
+				last_error = Some(error);
+			}
+		}
+	}
+	Err(last_error.unwrap_or_else(|| "could not open audio output".to_string()))
+}
+
+fn ring_capacity_for(sample_rate: u32) -> usize {
+	((sample_rate as usize * 2).max(16_384) + 1) & !1
+}
+
+fn build_output_stream_with_ring(
+	device: &Device,
+	format: SampleFormat,
+	config: &StreamConfig,
+	shared: Arc<SharedControl>,
+) -> Result<(Stream, HeapProd<f32>, HeapProd<GainEvent>), String> {
+	let sample_rate = config.sample_rate.0;
+	let capacity = ring_capacity_for(sample_rate);
 	let ring = HeapRb::<f32>::new(capacity);
 	let (producer, consumer) = ring.split();
 	let gain_ring = HeapRb::<GainEvent>::new(64);
 	let (gain_producer, gain_consumer) = gain_ring.split();
 	let stream = match format {
-		SampleFormat::I8 => build_stream::<i8>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::I16 => build_stream::<i16>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::I32 => build_stream::<i32>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::I64 => build_stream::<i64>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::U8 => build_stream::<u8>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::U16 => build_stream::<u16>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::U32 => build_stream::<u32>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::U64 => build_stream::<u64>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::F32 => build_stream::<f32>(device, &config, consumer, gain_consumer, shared)?,
-		SampleFormat::F64 => build_stream::<f64>(device, &config, consumer, gain_consumer, shared)?,
+		SampleFormat::I8 => build_stream::<i8>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::I16 => build_stream::<i16>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::I32 => build_stream::<i32>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::I64 => build_stream::<i64>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::U8 => build_stream::<u8>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::U16 => build_stream::<u16>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::U32 => build_stream::<u32>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::U64 => build_stream::<u64>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::F32 => build_stream::<f32>(device, config, consumer, gain_consumer, shared)?,
+		SampleFormat::F64 => build_stream::<f64>(device, config, consumer, gain_consumer, shared)?,
 		other => return Err(format!("unsupported output sample format: {other:?}")),
 	};
 	stream.play().map_err(|error| format!("could not start audio output: {error}"))?;
-	Ok((stream, producer, gain_producer, sample_rate))
+	Ok((stream, producer, gain_producer))
 }
 
 fn build_stream<T>(
@@ -1352,7 +1445,16 @@ where T: SizedSample + FromSample<f32>,
 	let channels = (config.channels as usize).max(1);
 	let mut consumer_generation = shared.flush_generation.load(Ordering::Acquire);
 	let mut mixer = OutputMixer::new(gain_consumer);
+	let mut last_callback = None;
 	let callback = move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+		let now = Instant::now();
+		if let Some(last) = last_callback {
+			let gap_us = (
+				now.saturating_duration_since(last).as_micros().min(u64::MAX as u128) as u64
+			);
+			shared.record_output_callback_gap(gap_us);
+		}
+		last_callback = Some(now);
 		let zero = T::from_sample(0.0_f32);
 		let target_generation = shared.flush_generation.load(Ordering::Acquire);
 		if target_generation != consumer_generation {
@@ -1400,6 +1502,10 @@ where T: SizedSample + FromSample<f32>,
 		}
 		for sample in &mut data[filled_samples..] {
 			*sample = zero;
+		}
+		let missing_frames = (frames as u64).saturating_sub(played_frames);
+		if missing_frames > 0 && shared.output_primed() {
+			shared.record_output_underrun(missing_frames);
 		}
 		if played_frames > 0 {
 			shared.played_frames.fetch_add(played_frames, Ordering::AcqRel);
@@ -1451,6 +1557,7 @@ mod tests {
 		let ring = HeapRb::<f32>::new(capacity);
 		let (producer, consumer) = ring.split();
 		runtime.producer = Some(producer);
+		runtime.ring_capacity = capacity;
 		runtime.output_rate = output_rate;
 		(runtime, signal_rx, consumer)
 	}
@@ -2551,5 +2658,79 @@ mod tests {
 		assert_eq!(runtime.shared.gain_override_until(), runtime.produced_frames);
 		stop.store(true, Ordering::Release);
 		ack.join().unwrap();
+	}
+
+	#[test]
+	fn buffered_output_config_requests_fixed_windows_headroom() {
+		let config = StreamConfig {
+			channels: 2,
+			sample_rate: cpal::SampleRate(48_000),
+			buffer_size: BufferSize::Default,
+		};
+		let buffered = buffered_output_config(&config, WINDOWS_OUTPUT_BUFFER_MS);
+		assert_eq!(buffered.channels, 2);
+		assert_eq!(buffered.sample_rate, config.sample_rate);
+		assert!(matches!(
+			buffered.buffer_size,
+			BufferSize::Fixed(2880)
+		));
+	}
+
+	#[test]
+	fn paced_callback_crosses_multiple_track_boundaries_without_a_gap() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		let path_c = directory.path().join("c.wav");
+		let frames = 9_600_usize;
+		write_test_wav(&path_a, 48_000, &vec![0.25_f32; frames], &vec![0.25_f32; frames]);
+		write_test_wav(&path_b, 48_000, &vec![-0.25_f32; frames], &vec![-0.25_f32; frames]);
+		write_test_wav(&path_c, 48_000, &vec![0.5_f32; frames], &vec![0.5_f32; frames]);
+		let (mut runtime, _signals, mut consumer) = setup_test_runtime(96_000, 48_000);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let plan = AudioPlan {
+			session: 12,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b), plan_item(3, &path_c)],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(runtime.active.is_some());
+		let mut output = Vec::with_capacity(frames * 3);
+		let mut underrun_blocks = 0_usize;
+		let mut blocks = 0_usize;
+		while output.len() < frames * 3 && blocks < 300 {
+			runtime.service_playback();
+			let (block, underrun) = callback_block(&mut consumer, &runtime, 480);
+			if underrun > 0 {
+				underrun_blocks += 1;
+			}
+			let remaining = frames * 3 - output.len();
+			output.extend_from_slice(&block[..remaining.min(block.len())]);
+			blocks += 1;
+			thread::sleep(Duration::from_millis(10));
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		assert_eq!(output.len(), frames * 3);
+		assert_eq!(underrun_blocks, 0, "paced callback underran across track boundaries");
+		for frame in &output[..frames] {
+			assert!((frame[0] - 0.25).abs() < 0.001);
+		}
+		for frame in &output[frames..frames * 2] {
+			assert!((frame[0] + 0.25).abs() < 0.001);
+		}
+		for frame in &output[frames * 2..] {
+			assert!((frame[0] - 0.5).abs() < 0.001);
+		}
 	}
 }

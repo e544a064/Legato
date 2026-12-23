@@ -138,6 +138,9 @@ pub(crate) struct SharedControl {
 	override_gain_bits: AtomicU32,
 	override_ratio_bits: AtomicU32,
 	override_applied_generation: AtomicU64,
+	output_underrun_frames: AtomicU64,
+	output_max_callback_gap_us: AtomicU64,
+	output_primed: AtomicBool,
 }
 
 impl SharedControl {
@@ -156,6 +159,9 @@ impl SharedControl {
 			override_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
 			override_ratio_bits: AtomicU32::new(1.0_f32.to_bits()),
 			override_applied_generation: AtomicU64::new(0),
+			output_underrun_frames: AtomicU64::new(0),
+			output_max_callback_gap_us: AtomicU64::new(0),
+			output_primed: AtomicBool::new(false),
 		}
 	}
 
@@ -267,6 +273,32 @@ impl SharedControl {
 
 	pub fn sample_rate(&self) -> u32 {
 		self.sample_rate.load(Ordering::Acquire)
+	}
+
+	pub fn record_output_underrun(&self, frames: u64) {
+		self.output_underrun_frames.fetch_add(frames, Ordering::Relaxed);
+	}
+
+	pub fn output_underrun_frames(&self) -> u64 {
+		self.output_underrun_frames.load(Ordering::Relaxed)
+	}
+
+	pub fn record_output_callback_gap(&self, gap_us: u64) {
+		self
+		. output_max_callback_gap_us
+		. fetch_max(gap_us, Ordering::Relaxed);
+	}
+
+	pub fn take_output_max_callback_gap_us(&self) -> u64 {
+		self.output_max_callback_gap_us.swap(0, Ordering::Relaxed)
+	}
+
+	pub fn set_output_primed(&self, primed: bool) {
+		self.output_primed.store(primed, Ordering::Release);
+	}
+
+	pub fn output_primed(&self) -> bool {
+		self.output_primed.load(Ordering::Acquire)
 	}
 }
 
