@@ -232,9 +232,177 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  android:
+    name: Package android-universal
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3.2.2
+        with:
+          # Our explicit sdkmanager step installs every required package;
+          # the action's old 'tools' default no longer exists upstream.
+          packages: ""
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          (yes || true) | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-universal
+
+      - name: Cache Gradle artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Resolve Android version
+        id: android-version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          core="${VERSION%%[-+]*}"
+          IFS=. read -r major minor patch <<< "$core"
+          major=$((10#$major))
+          minor=$((10#$minor))
+          patch=$((10#$patch))
+          version_code=$((major * 1000000 + minor * 1000 + patch))
+          if [ "$version_code" -gt 2100000000 ]; then
+            echo "::error::Android versionCode $version_code exceeds the platform maximum"
+            exit 1
+          fi
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+          echo "Android version $VERSION (versionCode $version_code)"
+
+      - name: Prepare Android signing key
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.LEGATO_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.LEGATO_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.LEGATO_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.LEGATO_ANDROID_KEY_PASSWORD }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            keystore="$RUNNER_TEMP/legato-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            chmod 600 "$keystore"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore=$keystore" >> "$GITHUB_OUTPUT"
+          elif [ "$PUBLISH" = "true" ]; then
+            echo "::error::Android release signing secrets are missing: LEGATO_ANDROID_KEYSTORE_BASE64, LEGATO_ANDROID_KEYSTORE_PASSWORD, LEGATO_ANDROID_KEY_ALIAS, LEGATO_ANDROID_KEY_PASSWORD"
+            exit 1
+          else
+            echo "::warning::Android signing secrets are not configured; building an unsigned dry-run APK"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "keystore=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android release APK
+        shell: bash
+        env:
+          LEGATO_VERSION: ${{ needs.prepare.outputs.version }}
+          LEGATO_VERSION_CODE: ${{ steps.android-version.outputs.version_code }}
+          LEGATO_KEYSTORE_FILE: ${{ steps.signing.outputs.keystore }}
+          LEGATO_KEYSTORE_PASSWORD: ${{ secrets.LEGATO_ANDROID_KEYSTORE_PASSWORD }}
+          LEGATO_KEY_ALIAS: ${{ secrets.LEGATO_ANDROID_KEY_ALIAS }}
+          LEGATO_KEY_PASSWORD: ${{ secrets.LEGATO_ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify and stage Android APK
+        id: stage
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ steps.android-version.outputs.version_code }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          build_tools="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          release_dir="android/app/build/outputs/apk/release"
+          if [ "$SIGNED" = "true" ]; then
+            apk="$release_dir/app-release.apk"
+            asset="legato-$VERSION-android.apk"
+            [ -f "$apk" ] || { echo "::error::Signed release APK not found"; ls -la "$release_dir"; exit 1; }
+            "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          else
+            apk="$release_dir/app-release-unsigned.apk"
+            asset="legato-$VERSION-android-unsigned.apk"
+            [ -f "$apk" ] || { echo "::error::Release APK not found"; ls -la "$release_dir"; exit 1; }
+          fi
+          badging=$("$build_tools/aapt" dump badging "$apk")
+          echo "$badging" | head -n 1
+          expected_package="package: name='io.github.e544a064.legato' versionCode='$VERSION_CODE' versionName='$VERSION'"
+          if ! printf '%s\n' "$badging" | grep -Fq "$expected_package"; then
+            echo "::error::APK identity does not match $expected_package"
+            printf '%s\n' "$badging" | grep -F "package:" || true
+            exit 1
+          fi
+          for lib in lib/arm64-v8a/liblegato_android.so lib/x86_64/liblegato_android.so; do
+            if ! unzip -l "$apk" | grep -Fq "$lib"; then
+              echo "::error::APK is missing $lib"
+              exit 1
+            fi
+          done
+          mkdir -p dist
+          cp "$apk" "dist/$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          echo "Staged dist/$asset"
+
+      - name: Remove temporary signing keystore
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -f "$RUNNER_TEMP/legato-release.jks"
+          fi
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: Publish GitHub release
-    needs: [prepare, build]
+    needs: [prepare, build, android]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -247,9 +415,12 @@ jobs:
           merge-multiple: true
 
       - name: Generate checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cd dist
           sha256sum legato-* > SHA256SUMS.txt
+          grep -F "legato-$VERSION-android.apk" SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish release

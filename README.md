@@ -66,8 +66,18 @@ Tagged releases are published on the [GitHub Releases page](https://github.com/e
 - **Windows:** `legato-<version>-windows-x86_64.zip` contains `legato.exe`, `README.md`, `LICENSE`, and `OFL.txt`. Extract it and run `legato.exe`. The binary is not code-signed, so Windows SmartScreen may show a warning.
 - **macOS:** `legato-<version>-macos-universal.zip` contains `Legato.app` (universal Apple Silicon/Intel binary) plus `README.md`, `LICENSE`, and `OFL.txt`. The app is ad-hoc signed but not notarized, so the first launch may require right-clicking the app and choosing **Open**, or running `xattr -dr com.apple.quarantine Legato.app`.
 - **Linux:** `legato-<version>-linux-x86_64.tar.gz` contains the `legato` executable plus `README.md`, `LICENSE`, and `OFL.txt`. It requires the GTK 3, AppIndicator, ALSA and X11/Wayland runtime libraries and a panel or extension that hosts AppIndicator or StatusNotifier items for the tray icon.
+- **Android:** `legato-<version>-android.apk` is a signed universal APK for `arm64-v8a` and `x86_64` devices running Android 8.0 (API 26) or newer. Enable installation from unknown sources when sideloading it.
 
-Each release also includes `SHA256SUMS.txt`. Release archives are built from the tagged revision; the version in their filenames and in the app's About dialog comes from the release tag.
+Each release also includes `SHA256SUMS.txt`. Release archives and the Android APK are built from the tagged revision; the version in their filenames and in the app's version metadata comes from the release tag.
+
+Android release builds in GitHub Actions require these repository secrets:
+
+- `LEGATO_ANDROID_KEYSTORE_BASE64` — base64-encoded release keystore;
+- `LEGATO_ANDROID_KEYSTORE_PASSWORD`;
+- `LEGATO_ANDROID_KEY_ALIAS`;
+- `LEGATO_ANDROID_KEY_PASSWORD`.
+
+A tagged release fails if these secrets are missing rather than publishing an unsigned APK. `workflow_dispatch` dry runs without them build an unsigned artifact for validation only.
 
 For the first track: open **Settings → Music folders**, enter or paste a folder path and press Enter or click **Add folder** (or click **Browse…** to pick one with the system folder dialog), then click the new folder in the sidebar and hover a track.
 
@@ -105,7 +115,7 @@ cd android
 ./gradlew.bat :app:assembleDebug
 ```
 
-The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The shell uses `io.github.e544a064.legato`, targets API 35 with a minimum of API 26, and packages `arm64-v8a` and `x86_64` native libraries. On desktop, `LEGATO_MOBILE_PREVIEW=1` launches the same mobile presentation in a phone-sized window for layout work without an emulator.
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The shell uses `io.github.e544a064.legato`, targets API 35 with a minimum of API 26, and packages `arm64-v8a` and `x86_64` native libraries. Release builds read `LEGATO_VERSION` and `LEGATO_VERSION_CODE` when set, and use the `LEGATO_KEYSTORE_*` / `LEGATO_KEY_*` environment variables for signing when all four are configured. On desktop, `LEGATO_MOBILE_PREVIEW=1` launches the same mobile presentation in a phone-sized window for layout work without an emulator.
 
 ## Storage locations
 

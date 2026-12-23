@@ -6,6 +6,21 @@ plugins {
 	id("org.jetbrains.kotlin.android")
 }
 
+val appVersion = (
+	providers
+	. environmentVariable("LEGATO_VERSION")
+	. orNull
+	. takeIf { !it.isNullOrBlank() }
+	?: "0.1.0"
+)
+val appVersionCode = (
+	providers
+	. environmentVariable("LEGATO_VERSION_CODE")
+	. orNull
+	?.toIntOrNull()
+	?.takeIf { it > 0 }
+	?: 1
+)
 val releaseStoreFile = providers.environmentVariable("LEGATO_KEYSTORE_FILE").orNull
 val releaseStorePassword = providers.environmentVariable("LEGATO_KEYSTORE_PASSWORD").orNull
 val releaseKeyAlias = providers.environmentVariable("LEGATO_KEY_ALIAS").orNull
@@ -33,8 +48,8 @@ android {
 		applicationId = "io.github.e544a064.legato"
 		minSdk = 26
 		targetSdk = 35
-		versionCode = 1
-		versionName = "0.1.0"
+		versionCode = appVersionCode
+		versionName = appVersion
 		ndk {
 			abiFilters += listOf("arm64-v8a", "x86_64")
 		}
