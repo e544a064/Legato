@@ -461,6 +461,7 @@ impl Engine {
 					sink,
 					settings.output_device.clone(),
 					config.documents.clone(),
+					Some(data_dir.clone().join("audio-diagnostics.log")),
 				))
 			}
 		};

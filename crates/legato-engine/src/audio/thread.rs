@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
@@ -44,12 +46,67 @@ const BOUNDARY_SILENCE_THRESHOLD: f32 = 1.0e-3;
 const BOUNDARY_SILENCE_MIN_MS: u32 = 20;
 const BOUNDARY_SILENCE_MAX_HOLD_MS: u32 = 10_000;
 const WINDOWS_OUTPUT_BUFFER_MS: u32 = 60;
-const OUTPUT_STALL_LOG_US: u64 = 25_000;
+const OUTPUT_LONG_GAP_US: u64 = 25_000;
+const OUTPUT_STATS_INTERVAL: Duration = Duration::from_secs(2);
+
+struct AudioDiag {
+	file: File,
+	started: Instant,
+}
+
+impl AudioDiag {
+	fn open(path: &Path) -> Option<Self> {
+		match File::create(path) {
+			Ok(file) => Some(Self {
+				file,
+				started: Instant::now(),
+			}),
+			Err(error) => {
+				log::warn!(
+					"could not create audio diagnostics log {}: {error}",
+					path.display(),
+				);
+				None
+			}
+		}
+	}
+
+	fn log(&mut self, line: impl AsRef<str>) {
+		let elapsed = self.started.elapsed().as_secs_f32();
+		let _ = writeln!(self.file, "[{elapsed:9.3}] {}", line.as_ref());
+		let _ = self.file.flush();
+	}
+}
+
+fn diag_log(diag: &mut Option<AudioDiag>, line: impl AsRef<str>) {
+	if let Some(diag) = diag.as_mut() {
+		diag.log(line);
+	}
+}
+
+fn describe_source(source: &StreamSource) -> String {
+	match source {
+		StreamSource::Local { path } => format!("local:{}", path.display()),
+		StreamSource::Saf { uri } => format!("saf:{uri}"),
+		StreamSource::WebDav { url, .. } => format!("webdav:{url}"),
+	}
+}
+
+fn describe_plan_item(item: &PlanItem) -> String {
+	format!(
+		"queue_id={} name={:?} source={} gain={:.4}",
+		item.queue_id,
+		item.track.name,
+		describe_source(&item.source),
+		item.gain,
+	)
+}
 
 pub(crate) fn spawn_audio_thread(
 	sink: AudioSignalSink,
 	initial_device: Option<String>,
 	documents: Arc<dyn DocumentProvider>,
+	diagnostics_path: Option<PathBuf>,
 ) -> AudioHandle {
 	let shared = Arc::new(SharedControl::new());
 	let (command_tx, command_rx) = channel();
@@ -58,7 +115,7 @@ pub(crate) fn spawn_audio_thread(
 		thread::Builder::new()
 		. name("legato-audio".to_string())
 		. spawn(move || {
-			let runtime = AudioRuntime::new(sink, thread_shared, documents);
+			let runtime = AudioRuntime::new(sink, thread_shared, documents, diagnostics_path);
 			runtime.run(command_rx, initial_device);
 		})
 	);
@@ -510,7 +567,8 @@ struct AudioRuntime {
 	produced_frames: u64,
 	drain_end: Option<u64>,
 	flush_generation: u64,
-	last_output_underrun_frames: u64,
+	last_output_stats: Instant,
+	diag: Option<AudioDiag>,
 }
 
 impl AudioRuntime {
@@ -518,7 +576,10 @@ impl AudioRuntime {
 		sink: AudioSignalSink,
 		shared: Arc<SharedControl>,
 		documents: Arc<dyn DocumentProvider>,
+		diagnostics_path: Option<PathBuf>,
 	) -> Self {
+		let mut diag = diagnostics_path.and_then(|path| AudioDiag::open(&path));
+		diag_log(&mut diag, "audio diagnostics started");
 		Self {
 			sink,
 			shared,
@@ -550,7 +611,8 @@ impl AudioRuntime {
 			produced_frames: 0,
 			drain_end: None,
 			flush_generation: 0,
-			last_output_underrun_frames: 0,
+			last_output_stats: Instant::now(),
+			diag,
 		}
 	}
 
@@ -582,9 +644,30 @@ impl AudioRuntime {
 		self.producer = None;
 	}
 
+	fn log_diag(&mut self, line: impl AsRef<str>) {
+		diag_log(&mut self.diag, line);
+	}
+
 	fn handle_command(&mut self, command: AudioCommand) -> bool {
 		match command {
 			AudioCommand::Load(plan) => {
+				let upcoming = (
+					plan
+					. upcoming
+					. iter()
+					. map(describe_plan_item)
+					. collect::<Vec<_>>()
+					. join("; ")
+				);
+				let line = format!(
+					"Load session={} current=[{}] upcoming=[{}] cycle={} start_ms={}",
+					plan.session,
+					describe_plan_item(&plan.current),
+					upcoming,
+					plan.cycle,
+					plan.start_ms,
+				);
+				self.log_diag(line);
 				if plan.session != self.session {
 					self.start_plan(plan);
 				} else {
@@ -593,22 +676,34 @@ impl AudioRuntime {
 				false
 			}
 			AudioCommand::CacheReady { queue_id, path } => {
+				self.log_diag(format!(
+					"CacheReady queue_id={queue_id} path={}",
+					path.display(),
+				));
 				self.switch_to_cached(queue_id, &path);
 				false
 			}
 			AudioCommand::ApplyTrackGain { queue_id, gain } => {
+				self.log_diag(format!(
+					"ApplyTrackGain queue_id={queue_id} gain={gain:.4}",
+				));
 				self.apply_track_gain(queue_id, gain);
 				false
 			}
 			AudioCommand::SetDevice(name) => {
+				self.log_diag(format!("SetDevice {name:?}"));
 				self.rebuild_stream(name.as_deref(), true);
 				false
 			}
 			AudioCommand::Stop => {
+				self.log_diag("Stop");
 				self.stop_playback();
 				false
 			}
-			AudioCommand::Shutdown => true,
+			AudioCommand::Shutdown => {
+				self.log_diag("Shutdown");
+				true
+			}
 		}
 	}
 
@@ -666,6 +761,13 @@ impl AudioRuntime {
 	}
 
 	fn start_plan(&mut self, plan: AudioPlan) {
+		self.log_diag(format!(
+			"start_plan session={} start_ms={} cycle={} upcoming_count={}",
+			plan.session,
+			plan.start_ms,
+			plan.cycle,
+			plan.upcoming.len(),
+		));
 		self.session = plan.session;
 		let old_prepared = self.prepared_next.take();
 		let old_pending = self.pending_next.take();
@@ -730,6 +832,13 @@ impl AudioRuntime {
 	}
 
 	fn update_plan(&mut self, plan: AudioPlan) {
+		let active_id = self.active.as_ref().map(|active| active.plan.queue_id);
+		let upcoming_ids: Vec<u64> = plan.upcoming.iter().map(|item| item.queue_id).collect();
+		self.log_diag(format!(
+			"update_plan session={} current_queue={} active_queue={active_id:?} upcoming_ids={upcoming_ids:?}",
+			plan.session,
+			plan.current.queue_id,
+		));
 		self.cycle = plan.cycle;
 		self.cycle_template = plan.upcoming.clone();
 		let mut upcoming: VecDeque<PlanItem> = plan.upcoming.into_iter().collect();
@@ -794,6 +903,7 @@ impl AudioRuntime {
 	}
 
 	fn switch_to_cached(&mut self, queue_id: u64, path: &Path) {
+		let mut notes = Vec::new();
 		if let Some(active) = self.active.as_mut() {
 			if (
 				active.plan.queue_id == queue_id
@@ -802,8 +912,17 @@ impl AudioRuntime {
 				match active.stream.switch_to_file(path) {
 					Ok(()) => {
 						active.plan.source = StreamSource::Local { path: path.to_path_buf() };
+						notes.push(format!(
+							"cache switch: active queue_id={queue_id} switched to local file",
+						));
 					}
-					Err(error) => log::warn!("could not switch active stream to cache: {error}"),
+					Err(error) => {
+						let line = format!(
+							"cache switch: active queue_id={queue_id} failed: {error}",
+						);
+						log::warn!("could not switch active stream to cache: {error}");
+						notes.push(line);
+					}
 				}
 			}
 		}
@@ -817,8 +936,17 @@ impl AudioRuntime {
 						prepared.plan.source = StreamSource::Local {
 							path: path.to_path_buf(),
 						};
+						notes.push(format!(
+							"cache switch: prepared_next queue_id={queue_id} switched to local file",
+						));
 					}
-					Err(error) => log::warn!("could not switch prepared stream to cache: {error}"),
+					Err(error) => {
+						let line = format!(
+							"cache switch: prepared_next queue_id={queue_id} failed: {error}",
+						);
+						log::warn!("could not switch prepared stream to cache: {error}");
+						notes.push(line);
+					}
 				}
 			}
 		}
@@ -832,8 +960,17 @@ impl AudioRuntime {
 						prepared.plan.source = StreamSource::Local {
 							path: path.to_path_buf(),
 						};
+						notes.push(format!(
+							"cache switch: prepared_current queue_id={queue_id} switched to local file",
+						));
 					}
-					Err(error) => log::warn!("could not switch prepared stream to cache: {error}"),
+					Err(error) => {
+						let line = format!(
+							"cache switch: prepared_current queue_id={queue_id} failed: {error}",
+						);
+						log::warn!("could not switch prepared stream to cache: {error}");
+						notes.push(line);
+					}
 				}
 			}
 		}
@@ -844,6 +981,17 @@ impl AudioRuntime {
 			) {
 				current.source = StreamSource::Local { path: path.to_path_buf() };
 			}
+		}
+		if notes.is_empty() {
+			notes.push(format!(
+				"cache switch: queue_id={queue_id} not matched (active={:?} prepared_next={:?} prepared_current={:?})",
+				self.active.as_ref().map(|active| active.plan.queue_id),
+				self.prepared_next.as_ref().map(|prepared| prepared.plan.queue_id),
+				self.prepared_current.as_ref().map(|prepared| prepared.plan.queue_id),
+			));
+		}
+		for note in notes {
+			self.log_diag(note);
 		}
 	}
 
@@ -959,6 +1107,9 @@ impl AudioRuntime {
 		plan.gain = gain;
 		let instance = self.next_track_instance;
 		self.next_track_instance += 1;
+		let pending_frames = stream.pending.len();
+		let source = describe_source(&plan.source);
+		let queue_id = plan.queue_id;
 		if let Some(producer) = self.gain_producer.as_mut() {
 			if (
 				producer
@@ -983,6 +1134,9 @@ impl AudioRuntime {
 			gain,
 		});
 		self.active = Some(ActiveTrack::new(plan, stream, instance));
+		self.log_diag(format!(
+			"activate track queue_id={queue_id} instance={instance} start_frame={start_frame} pending_frames={pending_frames} gain={gain:.4} start_ms={start_ms} source={source}",
+		));
 	}
 
 	fn finish_ring_track(&mut self, instance: u64, end_frame: u64) {
@@ -993,6 +1147,9 @@ impl AudioRuntime {
 			self.shared.set_gain_override_until(end_frame);
 			self.override_track = None;
 		}
+		self.log_diag(format!(
+			"track pushed done instance={instance} end_frame={end_frame}",
+		));
 	}
 
 	fn prune_ring_tracks(&mut self, played: u64) {
@@ -1014,10 +1171,16 @@ impl AudioRuntime {
 			&& track.start_frame <= played
 			&& track.end_frame.is_none_or(|end| played < end)
 		}) else {
+			self.log_diag(format!(
+				"ApplyTrackGain ignored queue_id={queue_id} gain={gain:.4} played={played} (no active ring track)",
+			));
 			return;
 		};
 		let old_gain = self.ring_tracks[index].gain;
 		if (old_gain - gain).abs() <= 0.000_1 {
+			self.log_diag(format!(
+				"ApplyTrackGain unchanged queue_id={queue_id} gain={gain:.4}",
+			));
 			return;
 		}
 		let instance = self.ring_tracks[index].instance;
@@ -1029,6 +1192,9 @@ impl AudioRuntime {
 			. shared
 			. schedule_gain_override(played, until, gain, ratio)
 		);
+		self.log_diag(format!(
+			"ApplyTrackGain applied queue_id={queue_id} instance={instance} old_gain={old_gain:.4} gain={gain:.4} ratio={ratio:.4} from={played} until={until}",
+		));
 		self.pending_override = Some(PendingOverride { generation });
 		self.override_track = if until == NO_GAIN_OVERRIDE_FRAME {
 			Some((instance, false))
@@ -1084,20 +1250,41 @@ impl AudioRuntime {
 	}
 
 	fn report_output_diagnostics(&mut self) {
-		let max_gap_us = self.shared.take_output_max_callback_gap_us();
-		if max_gap_us >= OUTPUT_STALL_LOG_US {
-			log::warn!(
-				"audio output callback stalled for {:.1} ms between callbacks",
-				max_gap_us as f32 / 1000.0,
+		let (long_gaps, long_gap_max_us) = self.shared.take_output_long_gaps();
+		if long_gaps > 0 {
+			let line = format!(
+				"audio callback stalls >=25 ms: count={long_gaps} longest={:.1} ms",
+				long_gap_max_us as f32 / 1000.0,
 			);
+			log::warn!("{line}");
+			self.log_diag(line);
 		}
-		let underrun_frames = self.shared.output_underrun_frames();
-		if underrun_frames > self.last_output_underrun_frames {
-			let new_frames = underrun_frames - self.last_output_underrun_frames;
-			self.last_output_underrun_frames = underrun_frames;
-			log::warn!(
-				"audio output underrun: {new_frames} frames of silence written from an empty ring buffer",
+		let underrun_frames = self.shared.take_output_underrun_frames();
+		if underrun_frames > 0 {
+			let line = format!(
+				"audio output underrun: {underrun_frames} frames of silence written from an empty ring buffer",
 			);
+			log::warn!("{line}");
+			self.log_diag(line);
+		}
+		if self.last_output_stats.elapsed() >= OUTPUT_STATS_INTERVAL {
+			let stats = self.shared.take_output_callback_stats();
+			if stats.callbacks > 0 {
+				let min_frames = if stats.min_frames == u64::MAX {
+					0
+				} else {
+					stats.min_frames
+				};
+				let line = format!(
+					"output stats: callbacks={} frames={}..{} max_gap={:.1} ms",
+					stats.callbacks,
+					min_frames,
+					stats.max_frames,
+					stats.max_gap_us as f32 / 1000.0,
+				);
+				self.log_diag(line);
+			}
+			self.last_output_stats = Instant::now();
 		}
 	}
 
@@ -1189,6 +1376,16 @@ impl AudioRuntime {
 				break;
 			}
 			let marker = self.markers.pop_front().unwrap_or_else(|| unreachable!());
+			let line = format!(
+				"TrackStarted session={} queue_id={} start_frame={} played={} start_ms={} duration_ms={:?} gain={:.4}",
+				self.session,
+				marker.queue_id,
+				marker.start_frame,
+				played,
+				marker.start_ms,
+				marker.duration_ms,
+				marker.gain,
+			);
 			(
 				self.sink
 			)(AudioSignal::TrackStarted {
@@ -1199,11 +1396,18 @@ impl AudioRuntime {
 				duration_ms: marker.duration_ms,
 				gain: marker.gain,
 			});
+			self.log_diag(line);
 		}
 		if let Some(end_frame) = self.drain_end {
 			if played >= end_frame {
+				let line = format!(
+					"Ended session={} end_frame={} played={played}",
+					self.session,
+					end_frame,
+				);
 				self.drain_end = None;
 				(self.sink)(AudioSignal::Ended { session: self.session });
+				self.log_diag(line);
 			}
 		}
 	}
@@ -1232,25 +1436,40 @@ impl AudioRuntime {
 		self.pending_override = None;
 		self.override_track = None;
 		self.ring_tracks.clear();
-		let Some(producer) = self.producer.as_ref() else {
-			self.produced_frames = self.shared.played_frames();
+		let before_played = self.shared.played_frames();
+		if self.producer.is_none() {
+			self.produced_frames = before_played;
+			self.log_diag(format!(
+				"flush_ring skipped (no output) played={before_played}",
+			));
 			return;
-		};
+		}
 		self.flush_generation += 1;
-		self.shared.flush_generation.store(self.flush_generation, Ordering::Release);
-		let deadline = Instant::now() + FLUSH_TIMEOUT;
-		while self.shared.flush_acknowledged.load(Ordering::Acquire) != self.flush_generation {
+		let generation = self.flush_generation;
+		self.shared.flush_generation.store(generation, Ordering::Release);
+		let started = Instant::now();
+		let deadline = started + FLUSH_TIMEOUT;
+		let mut late = false;
+		while self.shared.flush_acknowledged.load(Ordering::Acquire) != generation {
 			if Instant::now() >= deadline {
+				late = true;
 				log::warn!("audio callback did not acknowledge a flush in time");
 				break;
 			}
 			thread::sleep(Duration::from_millis(1));
 		}
-		let _ = producer;
 		self.produced_frames = self.shared.played_frames();
+		let after_played = self.produced_frames;
+		self.log_diag(format!(
+			"flush_ring gen={generation} late={late} elapsed_ms={:.2} before_played={before_played} after_played={after_played}",
+			started.elapsed().as_secs_f32() * 1000.0,
+		));
 	}
 
 	fn rebuild_stream(&mut self, requested: Option<&str>, device_changed: bool) {
+		self.log_diag(format!(
+			"rebuild_stream requested={requested:?} device_changed={device_changed}",
+		));
 		self.stream = None;
 		self.producer = None;
 		self.gain_producer = None;
@@ -1302,7 +1521,15 @@ impl AudioRuntime {
 			}
 		};
 		let device_name_value = device_name(&device);
-		match create_output_stream(&device, supported, self.shared.clone()) {
+		self.log_diag(format!(
+			"selected output device={device_name_value:?} format={:?} rate={} channels={} supported_buffer={:?}",
+			supported.sample_format(),
+			supported.sample_rate().0,
+			supported.channels(),
+			supported.buffer_size(),
+		));
+		let shared = self.shared.clone();
+		match create_output_stream(&device, supported, shared, &mut self.diag) {
 			Ok((stream, producer, gain_producer, rate)) => {
 				self.output_rate = rate;
 				self.ring_capacity = ring_capacity_for(rate);
@@ -1314,6 +1541,7 @@ impl AudioRuntime {
 				self.emit_device_signal(device_changed, None);
 			}
 			Err(error) => {
+				self.log_diag(format!("output open failed: {error}"));
 				self.emit_device_signal(device_changed, Some(error));
 			}
 		}
@@ -1363,6 +1591,7 @@ fn create_output_stream(
 	device: &Device,
 	supported: SupportedStreamConfig,
 	shared: Arc<SharedControl>,
+	diag: &mut Option<AudioDiag>,
 ) -> Result<(Stream, HeapProd<f32>, HeapProd<GainEvent>, u32), String> {
 	let sample_rate = supported.sample_rate().0;
 	let format = supported.sample_format();
@@ -1375,22 +1604,44 @@ fn create_output_stream(
 	let last_index = configs.len() - 1;
 	let mut last_error = None;
 	for (index, config) in configs.into_iter().enumerate() {
+		diag_log(
+			diag,
+			format!(
+				"trying output config rate={} channels={} format={:?} buffer={:?}",
+				config.sample_rate.0,
+				config.channels,
+				format,
+				config.buffer_size,
+			),
+		);
 		match build_output_stream_with_ring(device, format, &config, shared.clone()) {
 			Ok((stream, producer, gain_producer)) => {
-				log::info!(
+				let line = format!(
 					"audio output opened: {} Hz, {} ch, {:?}, buffer {:?}",
 					config.sample_rate.0,
 					config.channels,
 					format,
 					config.buffer_size,
 				);
+				log::info!("{line}");
+				diag_log(diag, line);
 				return Ok((stream, producer, gain_producer, sample_rate));
 			}
 			Err(error) => {
 				if index < last_index {
-					log::warn!(
+					let line = format!(
 						"could not open audio output with buffer {:?} ({error}); using the device default",
 						config.buffer_size,
+					);
+					log::warn!("{line}");
+					diag_log(diag, line);
+				} else {
+					diag_log(
+						diag,
+						format!(
+							"could not open audio output with buffer {:?}: {error}",
+							config.buffer_size,
+						),
 					);
 				}
 				last_error = Some(error);
@@ -1447,14 +1698,20 @@ where T: SizedSample + FromSample<f32>,
 	let mut mixer = OutputMixer::new(gain_consumer);
 	let mut last_callback = None;
 	let callback = move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+		let frames = data.len() / channels;
 		let now = Instant::now();
-		if let Some(last) = last_callback {
-			let gap_us = (
+		let gap_us = match last_callback {
+			Some(last) => (
 				now.saturating_duration_since(last).as_micros().min(u64::MAX as u128) as u64
-			);
-			shared.record_output_callback_gap(gap_us);
-		}
+			),
+			None => 0,
+		};
 		last_callback = Some(now);
+		shared.record_output_callback(
+			frames as u64,
+			gap_us,
+			gap_us >= OUTPUT_LONG_GAP_US,
+		);
 		let zero = T::from_sample(0.0_f32);
 		let target_generation = shared.flush_generation.load(Ordering::Acquire);
 		if target_generation != consumer_generation {
@@ -1473,7 +1730,6 @@ where T: SizedSample + FromSample<f32>,
 			}
 			return;
 		}
-		let frames = data.len() / channels;
 		let base_frame = shared.played_frames.load(Ordering::Acquire);
 		mixer.begin_block(&shared, base_frame);
 		let volume = if shared.muted() { 0.0 } else { shared.volume() };
@@ -1526,7 +1782,7 @@ mod tests {
 	use super::*;
 	use crate::audio::decoder::write_test_wav;
 	use crate::model::Track;
-	use std::io::{BufRead, BufReader, Write as _};
+	use std::io::{BufRead, BufReader};
 	use std::net::{TcpListener, TcpStream};
 	use std::sync::atomic::AtomicBool;
 	use std::sync::mpsc::{Receiver as StdReceiver, channel as std_channel};
@@ -1553,6 +1809,7 @@ mod tests {
 			sink,
 			Arc::new(SharedControl::new()),
 			Arc::new(crate::documents::UnsupportedDocumentProvider),
+			None,
 		);
 		let ring = HeapRb::<f32>::new(capacity);
 		let (producer, consumer) = ring.split();
@@ -2658,6 +2915,26 @@ mod tests {
 		assert_eq!(runtime.shared.gain_override_until(), runtime.produced_frames);
 		stop.store(true, Ordering::Release);
 		ack.join().unwrap();
+	}
+
+	#[test]
+	fn diagnostics_log_records_startup_and_commands() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("audio-diagnostics.log");
+		let (signal_tx, _signal_rx) = std_channel();
+		let sink: AudioSignalSink = Arc::new(move |signal| {
+			let _ = signal_tx.send(signal);
+		});
+		let mut runtime = AudioRuntime::new(
+			sink,
+			Arc::new(SharedControl::new()),
+			Arc::new(crate::documents::UnsupportedDocumentProvider),
+			Some(path.clone()),
+		);
+		runtime.handle_command(AudioCommand::Stop);
+		let content = std::fs::read_to_string(&path).unwrap();
+		assert!(content.contains("audio diagnostics started"));
+		assert!(content.contains("Stop"));
 	}
 
 	#[test]

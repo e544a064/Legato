@@ -157,7 +157,8 @@ The CPAL output callback only reads interleaved stereo `f32` frames from a lock-
 3. When the current track has been fully pushed, it is marked `pushed_done` with an exact output-frame end boundary, and the pre-opened next track is promoted immediately at the same produced-frame position.
 4. Track-started events are tied to absolute consumed-frame positions, so the UI switches to the next track when its first frame becomes audible, not when it was decoded.
 5. Queue edits send a new plan in the same audio session; the active track is untouched, and an uncommitted prefetched track is replaced if the upcoming item changed. Repeat-one/all are represented as a cycling plan.
-6. On Windows, the WASAPI shared-mode stream requests a 60 ms endpoint buffer while callbacks continue at the device period, giving scheduling headroom around track boundaries; empty-ring underruns and unusually long callback stalls are logged. Other hosts keep the device's default buffer.
+6. On Windows, the WASAPI shared-mode stream requests a 60 ms endpoint buffer while callbacks continue at the device period, giving scheduling headroom around track boundaries. Other hosts keep the device's default buffer.
+7. The audio coordinator writes `audio-diagnostics.log` in the app data folder (`target\release\data` for portable builds) with the output configuration and buffer, periodic callback frame/gap statistics, long callback stalls, empty-ring underruns, track markers, cache switches, plan updates and gain changes.
 
 The callback and worker are tested without audio hardware: the test suite drives a real `HeapRb` consumer, generated WAV files at 44.1/48/96 kHz, injected track plans, and asserts exact output-frame counts, constant-value segments across track boundaries, no inserted silence or overlap, repeat looping, and that changing "up next" replaces the prefetched track without restarting playback.
 

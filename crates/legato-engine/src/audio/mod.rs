@@ -139,8 +139,21 @@ pub(crate) struct SharedControl {
 	override_ratio_bits: AtomicU32,
 	override_applied_generation: AtomicU64,
 	output_underrun_frames: AtomicU64,
+	output_callback_count: AtomicU64,
+	output_min_callback_frames: AtomicU64,
+	output_max_callback_frames: AtomicU64,
 	output_max_callback_gap_us: AtomicU64,
+	output_long_gaps: AtomicU64,
+	output_long_gap_max_us: AtomicU64,
 	output_primed: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OutputCallbackStats {
+	pub callbacks: u64,
+	pub min_frames: u64,
+	pub max_frames: u64,
+	pub max_gap_us: u64,
 }
 
 impl SharedControl {
@@ -160,7 +173,12 @@ impl SharedControl {
 			override_ratio_bits: AtomicU32::new(1.0_f32.to_bits()),
 			override_applied_generation: AtomicU64::new(0),
 			output_underrun_frames: AtomicU64::new(0),
+			output_callback_count: AtomicU64::new(0),
+			output_min_callback_frames: AtomicU64::new(u64::MAX),
+			output_max_callback_frames: AtomicU64::new(0),
 			output_max_callback_gap_us: AtomicU64::new(0),
+			output_long_gaps: AtomicU64::new(0),
+			output_long_gap_max_us: AtomicU64::new(0),
 			output_primed: AtomicBool::new(false),
 		}
 	}
@@ -279,18 +297,42 @@ impl SharedControl {
 		self.output_underrun_frames.fetch_add(frames, Ordering::Relaxed);
 	}
 
-	pub fn output_underrun_frames(&self) -> u64 {
-		self.output_underrun_frames.load(Ordering::Relaxed)
+	pub fn take_output_underrun_frames(&self) -> u64 {
+		self.output_underrun_frames.swap(0, Ordering::Relaxed)
 	}
 
-	pub fn record_output_callback_gap(&self, gap_us: u64) {
+	pub fn record_output_callback(&self, frames: u64, gap_us: u64, long_gap: bool) {
+		self.output_callback_count.fetch_add(1, Ordering::Relaxed);
+		self
+		. output_min_callback_frames
+		. fetch_min(frames, Ordering::Relaxed);
+		self
+		. output_max_callback_frames
+		. fetch_max(frames, Ordering::Relaxed);
 		self
 		. output_max_callback_gap_us
 		. fetch_max(gap_us, Ordering::Relaxed);
+		if long_gap {
+			self.output_long_gaps.fetch_add(1, Ordering::Relaxed);
+			self
+			. output_long_gap_max_us
+			. fetch_max(gap_us, Ordering::Relaxed);
+		}
 	}
 
-	pub fn take_output_max_callback_gap_us(&self) -> u64 {
-		self.output_max_callback_gap_us.swap(0, Ordering::Relaxed)
+	pub fn take_output_callback_stats(&self) -> OutputCallbackStats {
+		OutputCallbackStats {
+			callbacks: self.output_callback_count.swap(0, Ordering::Relaxed),
+			min_frames: self.output_min_callback_frames.swap(u64::MAX, Ordering::Relaxed),
+			max_frames: self.output_max_callback_frames.swap(0, Ordering::Relaxed),
+			max_gap_us: self.output_max_callback_gap_us.swap(0, Ordering::Relaxed),
+		}
+	}
+
+	pub fn take_output_long_gaps(&self) -> (u64, u64) {
+		let count = self.output_long_gaps.swap(0, Ordering::Relaxed);
+		let max_gap_us = self.output_long_gap_max_us.swap(0, Ordering::Relaxed);
+		(count, max_gap_us)
 	}
 
 	pub fn set_output_primed(&self, primed: bool) {
