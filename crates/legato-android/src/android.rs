@@ -53,7 +53,11 @@ static WAKE_PROXY: Mutex<Option<EventLoopProxy<WakeEvent>>> = Mutex::new(None);
 struct WakeEvent;
 
 enum PendingBackEvent {
-	Started(f32),
+	Started {
+		progress: f32,
+		touch_x: f32,
+		swipe_edge: i32,
+	},
 	Progressed(f32),
 	Cancelled,
 	Invoked,
@@ -600,8 +604,14 @@ pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackSta
 	_env: JNIEnv<'local>,
 	_class: JClass<'local>,
 	progress: jfloat,
+	touch_x: jfloat,
+	swipe_edge: jint,
 ) {
-	push_back_event(PendingBackEvent::Started(progress));
+	push_back_event(PendingBackEvent::Started {
+		progress,
+		touch_x,
+		swipe_edge,
+	});
 }
 
 #[unsafe(no_mangle)]
@@ -980,9 +990,26 @@ impl AndroidUi {
 		);
 		for event in events {
 			match event {
-				PendingBackEvent::Started(progress) => {
+				PendingBackEvent::Started {
+					progress,
+					touch_x,
+					swipe_edge,
+				} => {
+					let scale = (
+						self
+						. window
+						. as_ref()
+						. map(|window| window.scale_factor())
+						. unwrap_or(1.0)
+						. max(0.25)
+					) as f32;
+					let touch_x = if touch_x.is_finite() && scale > 0.0 {
+						Some(touch_x / scale)
+					} else {
+						None
+					};
 					if let Some(ui) = self.ui.as_mut() {
-						ui.back_gesture_started(progress);
+						ui.back_gesture_started(progress, touch_x, swipe_edge);
 					}
 					self.request_redraw();
 				}
@@ -999,21 +1026,25 @@ impl AndroidUi {
 					self.request_redraw();
 				}
 				PendingBackEvent::Invoked => {
-					let settling = (
-						self
-						. ui
-						. as_mut()
-						. is_some_and(|ui| ui.commit_back_gesture())
-					);
-					if settling {
-						self.request_redraw();
-					} else {
-						let _ = self.handle_back();
-					}
+					self.trigger_back();
 				}
 			}
 		}
 		self.sync_back_state();
+	}
+
+	fn trigger_back(&mut self) {
+		let animated = (
+			self
+			. ui
+			. as_mut()
+			. is_some_and(|ui| ui.commit_back_gesture() || ui.begin_back_commit())
+		);
+		if animated {
+			self.request_redraw();
+		} else {
+			let _ = self.handle_back();
+		}
 	}
 
 	fn process_platform_requests(&mut self) {
@@ -1231,7 +1262,7 @@ impl AndroidUi {
 			return;
 		}
 		if matches!(&event.logical_key, Key::Named(NamedKey::BrowserBack)) {
-			self.handle_back();
+			self.trigger_back();
 			return;
 		}
 		let key = match &event.logical_key {
@@ -1344,7 +1375,7 @@ impl ApplicationHandler<WakeEvent> for AndroidUi {
 			return;
 		}
 		if BACK_PRESSED.swap(false, Ordering::AcqRel) {
-			self.handle_back();
+			self.trigger_back();
 		}
 		self.sync_engine();
 		self.process_platform_requests();

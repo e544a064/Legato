@@ -100,7 +100,7 @@ object LegatoBridge {
 	@JvmStatic
 	external fun nativeBackPressed()
 	@JvmStatic
-	external fun nativeBackStarted(progress: Float)
+	external fun nativeBackStarted(progress: Float, touchX: Float, swipeEdge: Int)
 	@JvmStatic
 	external fun nativeBackProgressed(progress: Float)
 	@JvmStatic
@@ -179,7 +179,11 @@ object LegatoBridge {
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
 			return object : OnBackAnimationCallback {
 				override fun onBackStarted(backEvent: BackEvent) {
-					nativeBackStarted(backEvent.progress)
+					nativeBackStarted(
+						backEvent.progress,
+						backEvent.touchX,
+						backEvent.swipeEdge
+					)
 				}
 
 				override fun onBackProgressed(backEvent: BackEvent) {

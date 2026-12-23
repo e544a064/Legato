@@ -519,6 +519,7 @@ pub struct Ui {
 	touch_pending: Option<TouchPending>,
 	touch_scroll: Option<TouchScroll>,
 	touch_inertia: Option<ScrollInertia>,
+	last_touch_x: Option<f32>,
 
 	pub(crate) sidebar_scroll: f32,
 	pub(crate) sources_scroll: f32,
@@ -726,6 +727,7 @@ impl Ui {
 			touch_pending: None,
 			touch_scroll: None,
 			touch_inertia: None,
+			last_touch_x: None,
 			sidebar_scroll: 0.0,
 			sources_scroll: 0.0,
 			explorer_scroll: 0.0,
@@ -969,7 +971,16 @@ impl Ui {
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
+		if let UiInput::Touch { phase, x, .. } = &input {
+			match phase {
+				TouchPhase::Started | TouchPhase::Moved => self.last_touch_x = Some(*x),
+				TouchPhase::Ended | TouchPhase::Cancelled => self.last_touch_x = None,
+			}
+		}
 		if self.back_gesture.is_some() {
+			if let UiInput::Touch { phase: TouchPhase::Moved, x, .. } = &input {
+				self.back_gesture_touch_moved(*x);
+			}
 			return;
 		}
 		match input {
@@ -1103,7 +1114,12 @@ impl Ui {
 	}
 
 	pub fn handle_back(&mut self) -> bool {
-		match self.back_target() {
+		let target = self.back_target();
+		self.apply_back_target(target)
+	}
+
+	pub(crate) fn apply_back_target(&mut self, target: BackTarget) -> bool {
+		match target {
 			BackTarget::Exit => false,
 			BackTarget::ClearQueueConfirm => {
 				self.clear_queue_confirm = false;
@@ -1454,6 +1470,13 @@ impl Ui {
 			return;
 		}
 		if let Some(command) = mouse_navigation(button, self.view) {
+			if (
+				button == UiMouseButton::Back
+				&& matches!(self.back_target(), BackTarget::ExplorerBack { .. })
+			) {
+				self.begin_back_commit();
+				return;
+			}
 			self.pending_explorer_reveal = None;
 			self.engine.send(command);
 			return;
@@ -2017,7 +2040,7 @@ impl Ui {
 					self.submit_field(field);
 				}
 				KeyInput::Escape => {
-					self.focused = None;
+					self.begin_back_target(BackTarget::Focus);
 				}
 				KeyInput::Tab => {
 					self.cycle_focus(shift);
@@ -2028,7 +2051,7 @@ impl Ui {
 		}
 		if self.clear_queue_confirm {
 			if key == KeyInput::Escape {
-				self.clear_queue_confirm = false;
+				self.begin_back_target(BackTarget::ClearQueueConfirm);
 			}
 			return;
 		}
@@ -2041,10 +2064,9 @@ impl Ui {
 			}
 			KeyInput::Escape => {
 				if self.context_menu.is_some() {
-					self.context_menu = None;
+					self.begin_back_target(BackTarget::ContextMenu);
 				} else if self.remote_form.is_some() && self.view == MainView::Settings {
-					self.remote_form = None;
-					self.remote_form_error = None;
+					self.begin_back_target(BackTarget::RemoteForm);
 				}
 			}
 			KeyInput::Enter => {
@@ -2375,8 +2397,12 @@ impl Ui {
 				}
 			}
 			Action::Back => {
-				self.pending_explorer_reveal = None;
-				self.engine.send(Command::GoBack);
+				if matches!(self.back_target(), BackTarget::ExplorerBack { .. }) {
+					self.begin_back_commit();
+				} else {
+					self.pending_explorer_reveal = None;
+					self.engine.send(Command::GoBack);
+				}
 			}
 			Action::Forward => {
 				self.pending_explorer_reveal = None;

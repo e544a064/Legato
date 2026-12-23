@@ -6,6 +6,7 @@ use super::{MainView, Ui};
 
 const BACK_COMMIT_MS: f32 = 160.0;
 const BACK_CANCEL_MS: f32 = 180.0;
+const BACK_SWIPE_TRAVEL_FRACTION: f32 = 0.5;
 const MAX_CACHED_EXPLORER_VIEWS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,12 +41,19 @@ struct BackSettle {
 	duration_ms: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BackTouch {
+	start_x: f32,
+	direction: f32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BackGesture {
 	pub target: BackTarget,
 	pub progress: f32,
 	settle: Option<BackSettle>,
 	pub explorer_preview: Option<CachedExplorerView>,
+	touch: Option<BackTouch>,
 }
 
 impl BackGesture {
@@ -104,36 +112,117 @@ impl Ui {
 		}
 	}
 
-	pub fn back_gesture_started(&mut self, progress: f32) {
-		let target = self.back_target();
+	fn prepare_for_back_gesture(&mut self) {
 		self.touch_pending = None;
 		self.touch_scroll = None;
 		self.touch_inertia = None;
 		self.active = None;
-		if matches!(target, BackTarget::Exit) {
-			self.back_gesture = None;
-			return;
-		}
-		let explorer_preview = match &target {
+	}
+
+	fn explorer_preview_for_target(&self, target: &BackTarget) -> Option<CachedExplorerView> {
+		match target {
 			BackTarget::ExplorerBack { location } => {
 				Some(self.explorer_preview_for(location.as_ref()))
 			}
 			_ => None,
+		}
+	}
+
+	pub fn back_gesture_started(
+		&mut self,
+		progress: f32,
+		touch_x: Option<f32>,
+		swipe_edge: i32,
+	) {
+		let target = self.back_target();
+		self.prepare_for_back_gesture();
+		if matches!(target, BackTarget::Exit) {
+			self.back_gesture = None;
+			return;
+		}
+		let touch = match (touch_x, swipe_edge) {
+			(Some(start_x), 0) => Some(BackTouch {
+				start_x,
+				direction: 1.0,
+			}),
+			(Some(start_x), 1) => Some(BackTouch {
+				start_x,
+				direction: -1.0,
+			}),
+			_ => None,
 		};
+		let progress = match touch {
+			Some(touch) => (
+				self
+				. last_touch_x
+				. map_or(progress.clamp(0.0, 1.0), |x| {
+					back_touch_progress(touch.start_x, touch.direction, x, self.layout.width)
+				})
+			),
+			None => 0.0,
+		};
+		let explorer_preview = self.explorer_preview_for_target(&target);
 		self.back_gesture = Some(BackGesture {
 			target,
-			progress: progress.clamp(0.0, 1.0),
+			progress,
 			settle: None,
 			explorer_preview,
+			touch,
 		});
 	}
 
 	pub fn back_gesture_progressed(&mut self, progress: f32) {
 		if let Some(gesture) = self.back_gesture.as_mut() {
-			if !gesture.is_settling() {
+			if !gesture.is_settling() && gesture.touch.is_none() && progress < 0.999 {
 				gesture.progress = progress.clamp(0.0, 1.0);
 			}
 		}
+	}
+
+	pub(crate) fn back_gesture_touch_moved(&mut self, x: f32) {
+		let width = self.layout.width;
+		let Some(gesture) = self.back_gesture.as_mut() else {
+			return;
+		};
+		if gesture.is_settling() {
+			return;
+		}
+		let Some(touch) = gesture.touch else {
+			return;
+		};
+		gesture.progress = back_touch_progress(touch.start_x, touch.direction, x, width);
+	}
+
+	pub fn begin_back_commit(&mut self) -> bool {
+		if self.back_gesture.is_some() {
+			return self.commit_back_gesture();
+		}
+		let target = self.back_target();
+		self.begin_back_target(target)
+	}
+
+	pub(crate) fn begin_back_target(&mut self, target: BackTarget) -> bool {
+		if self.back_gesture.is_some() {
+			return self.commit_back_gesture();
+		}
+		if matches!(target, BackTarget::Exit) {
+			return false;
+		}
+		self.prepare_for_back_gesture();
+		let explorer_preview = self.explorer_preview_for_target(&target);
+		self.back_gesture = Some(BackGesture {
+			target,
+			progress: 0.0,
+			settle: Some(BackSettle {
+				from: 0.0,
+				to: 1.0,
+				started: Instant::now(),
+				duration_ms: BACK_COMMIT_MS,
+			}),
+			explorer_preview,
+			touch: None,
+		});
+		true
 	}
 
 	pub fn back_gesture_cancelled(&mut self) {
@@ -199,19 +288,23 @@ impl Ui {
 			return;
 		}
 		let commit = settle.to > 0.5;
-		let Some(gesture) = self.back_gesture.take() else {
+		let Some(BackGesture {
+			target,
+			explorer_preview,
+			..
+		}) = self.back_gesture.take() else {
 			return;
 		};
 		if !commit {
 			return;
 		}
-		if matches!(gesture.target, BackTarget::ExplorerBack { .. }) {
-			if let Some(preview) = gesture.explorer_preview {
+		if matches!(&target, BackTarget::ExplorerBack { .. }) {
+			if let Some(preview) = explorer_preview {
 				self.explorer_scroll = preview.scroll;
 				self.held_explorer_preview = Some(preview);
 			}
 		}
-		if !self.handle_back() {
+		if !self.apply_back_target(target) {
 			self.back_exit_requested = true;
 		}
 	}
@@ -356,5 +449,27 @@ impl Ui {
 			explorer,
 			scroll: 0.0,
 		}
+	}
+}
+
+fn back_touch_progress(start_x: f32, direction: f32, x: f32, width: f32) -> f32 {
+	let width = if width > 0.0 { width } else { 400.0 };
+	let travel = (width * BACK_SWIPE_TRAVEL_FRACTION).max(120.0);
+	let distance = (x - start_x) * direction;
+	(distance / travel).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::back_touch_progress;
+
+	#[test]
+	fn back_touch_progress_follows_both_edges_and_reverses() {
+		assert_eq!(back_touch_progress(0.0, 1.0, 100.0, 400.0), 0.5);
+		assert_eq!(back_touch_progress(0.0, 1.0, 250.0, 400.0), 1.0);
+		assert_eq!(back_touch_progress(0.0, 1.0, 60.0, 400.0), 0.3);
+		assert_eq!(back_touch_progress(400.0, -1.0, 300.0, 400.0), 0.5);
+		assert_eq!(back_touch_progress(400.0, -1.0, 380.0, 400.0), 0.1);
+		assert_eq!(back_touch_progress(0.0, 1.0, -20.0, 400.0), 0.0);
 	}
 }

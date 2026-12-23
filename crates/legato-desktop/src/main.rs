@@ -699,9 +699,11 @@ impl ApplicationHandler<UserEvent> for App {
 			. is_none_or(|window| window.is_visible().unwrap_or(true))
 		);
 		let continuous = visible && self.ui.as_ref().is_some_and(Ui::needs_continuous_redraw);
+		let fast = visible && self.ui.as_ref().is_some_and(Ui::back_animation_active);
 		if continuous {
+			let frame_ms = if fast { 16 } else { 33 };
 			event_loop.set_control_flow(
-				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)),
+				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(frame_ms)),
 			);
 			if let Some(window) = &self.window {
 				window.request_redraw();
