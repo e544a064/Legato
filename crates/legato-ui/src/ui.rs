@@ -10,6 +10,7 @@ use legato_engine::model::{
 	ExplorerEntryKind,
 	ExplorerLocation,
 	PlaybackStatus,
+	Settings,
 	SourceKey,
 	Track,
 };
@@ -459,29 +460,15 @@ impl ExplorerScrollMemory {
 	}
 
 	fn prune(&mut self, snapshot: &AppSnapshot) {
-		self.anchors.retain(|key, _| match key {
-			SourceKey::Local(id) => {
-				snapshot
-				. settings
-				. local_roots
-				. iter()
-				. any(|root| &root.id == id)
-			}
-			SourceKey::WebDav(id) => {
-				snapshot
-				. settings
-				. remotes
-				. iter()
-				. any(|remote| &remote.id == id)
-			}
-			SourceKey::Saf(id) => {
-				snapshot
-				. settings
-				. saf_roots
-				. iter()
-				. any(|root| &root.id == id)
-			}
-		});
+		self.anchors.retain(|key, _| source_exists(&snapshot.settings, key));
+	}
+}
+
+fn source_exists(settings: &Settings, key: &SourceKey) -> bool {
+	match key {
+		SourceKey::Local(id) => settings.local_roots.iter().any(|root| &root.id == id),
+		SourceKey::WebDav(id) => settings.remotes.iter().any(|remote| &remote.id == id),
+		SourceKey::Saf(id) => settings.saf_roots.iter().any(|root| &root.id == id),
 	}
 }
 

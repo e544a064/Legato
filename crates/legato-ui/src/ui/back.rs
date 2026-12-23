@@ -1,8 +1,8 @@
 use std::time::Instant;
 
-use legato_engine::model::{AppSnapshot, ExplorerLocation, ExplorerSnapshot, SourceKey};
+use legato_engine::model::{AppSnapshot, ExplorerLocation, ExplorerSnapshot};
 
-use super::{MainView, Ui};
+use super::{MainView, Ui, source_exists};
 
 const BACK_COMMIT_MS: f32 = 160.0;
 const BACK_CANCEL_MS: f32 = 180.0;
@@ -128,6 +128,23 @@ impl Ui {
 		}
 	}
 
+	fn start_back_gesture(
+		&mut self,
+		target: BackTarget,
+		progress: f32,
+		settle: Option<BackSettle>,
+		touch: Option<BackTouch>,
+	) {
+		let explorer_preview = self.explorer_preview_for_target(&target);
+		self.back_gesture = Some(BackGesture {
+			target,
+			progress,
+			settle,
+			explorer_preview,
+			touch,
+		});
+	}
+
 	pub fn back_gesture_started(
 		&mut self,
 		progress: f32,
@@ -161,14 +178,7 @@ impl Ui {
 			),
 			None => 0.0,
 		};
-		let explorer_preview = self.explorer_preview_for_target(&target);
-		self.back_gesture = Some(BackGesture {
-			target,
-			progress,
-			settle: None,
-			explorer_preview,
-			touch,
-		});
+		self.start_back_gesture(target, progress, None, touch);
 	}
 
 	pub fn back_gesture_progressed(&mut self, progress: f32) {
@@ -209,19 +219,13 @@ impl Ui {
 			return false;
 		}
 		self.prepare_for_back_gesture();
-		let explorer_preview = self.explorer_preview_for_target(&target);
-		self.back_gesture = Some(BackGesture {
-			target,
-			progress: 0.0,
-			settle: Some(BackSettle {
-				from: 0.0,
-				to: 1.0,
-				started: Instant::now(),
-				duration_ms: BACK_COMMIT_MS,
-			}),
-			explorer_preview,
-			touch: None,
+		let settle = Some(BackSettle {
+			from: 0.0,
+			to: 1.0,
+			started: Instant::now(),
+			duration_ms: BACK_COMMIT_MS,
 		});
+		self.start_back_gesture(target, 0.0, settle, None);
 		true
 	}
 
@@ -363,34 +367,14 @@ impl Ui {
 	}
 
 	pub(crate) fn prune_explorer_views(&mut self, snapshot: &AppSnapshot) {
-		let source_exists = |location: &ExplorerLocation| match location.source_key() {
-			SourceKey::Local(id) => {
-				snapshot
-				. settings
-				. local_roots
-				. iter()
-				. any(|root| root.id == id)
-			}
-			SourceKey::WebDav(id) => {
-				snapshot
-				. settings
-				. remotes
-				. iter()
-				. any(|remote| remote.id == id)
-			}
-			SourceKey::Saf(id) => {
-				snapshot
-				. settings
-				. saf_roots
-				. iter()
-				. any(|root| root.id == id)
-			}
+		let exists = |location: &ExplorerLocation| {
+			source_exists(&snapshot.settings, &location.source_key())
 		};
 		self
 		. explorer_view_cache
-		. retain(|cached| source_exists(&cached.location));
+		. retain(|cached| exists(&cached.location));
 		if let Some(held) = self.held_explorer_preview.as_ref() {
-			if !source_exists(&held.location) || self.view != MainView::Explorer {
+			if !exists(&held.location) || self.view != MainView::Explorer {
 				self.held_explorer_preview = None;
 			}
 		}
