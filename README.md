@@ -153,7 +153,7 @@ The engine does not depend on `wgpu` or `winit`. The UI crate does not depend on
 The CPAL output callback only reads interleaved stereo `f32` frames from a lock-free ring buffer (`ringbuf`) and applies atomic pause/volume state. An audio coordinator thread owns the producer side and the plan of upcoming tracks:
 
 1. Hard changes (play, next, previous, seek, device switch) flush the ring through a generation handshake with the callback, then load the current track at the requested start position.
-2. The current track's decoder/resampler fills the ring. The following queue item is opened ahead of time.
+2. The current track's decoder/resampler fills the ring. Leading and trailing boundary silence or encoder-padding tails lasting at least 2 ms below the silence threshold are trimmed; the following queue item is opened ahead of time.
 3. When the current track has been fully pushed, it is marked `pushed_done` with an exact output-frame end boundary, and the pre-opened next track is promoted immediately at the same produced-frame position.
 4. Track-started events are tied to absolute consumed-frame positions, so the UI switches to the next track when its first frame becomes audible, not when it was decoded.
 5. Queue edits send a new plan in the same audio session; the active track is untouched, and an uncommitted prefetched track is replaced if the upcoming item changed. Repeat-one/all are represented as a cycling plan.

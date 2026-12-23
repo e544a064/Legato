@@ -43,7 +43,7 @@ const DECODE_TARGET_FRAMES: usize = 4096;
 const SERVICE_INTERVAL: Duration = Duration::from_millis(4);
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const BOUNDARY_SILENCE_THRESHOLD: f32 = 1.0e-3;
-const BOUNDARY_SILENCE_MIN_MS: u32 = 20;
+const BOUNDARY_SILENCE_MIN_MS: u32 = 2;
 const BOUNDARY_SILENCE_MAX_HOLD_MS: u32 = 10_000;
 const WINDOWS_OUTPUT_BUFFER_MS: u32 = 60;
 const OUTPUT_LONG_GAP_US: u64 = 25_000;
@@ -2915,6 +2915,35 @@ mod tests {
 		assert_eq!(runtime.shared.gain_override_until(), runtime.produced_frames);
 		stop.store(true, Ordering::Release);
 		ack.join().unwrap();
+	}
+
+	#[test]
+	fn short_boundary_silence_padding_is_trimmed_between_tracks() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		let mut samples_a = vec![0.25_f32; 240];
+		samples_a.extend(vec![0.0005_f32; 144]);
+		let mut samples_b = vec![0.0005_f32; 144];
+		samples_b.extend(vec![-0.25_f32; 240]);
+		write_test_wav(&path_a, 48_000, &samples_a, &samples_a);
+		write_test_wav(&path_b, 48_000, &samples_b, &samples_b);
+		let plan = AudioPlan {
+			session: 13,
+			current: plan_item(1, &path_a),
+			upcoming: vec![plan_item(2, &path_b)],
+			cycle: false,
+			start_ms: 0,
+		};
+		let (output, started) = run_plan_to_end(plan, 1_000_000);
+		assert_eq!(started, vec![(1, 0), (2, 240)]);
+		assert_eq!(output.len(), 480);
+		for frame in &output[..240] {
+			assert!((frame[0] - 0.25).abs() < 0.001);
+		}
+		for frame in &output[240..] {
+			assert!((frame[0] + 0.25).abs() < 0.001);
+		}
 	}
 
 	#[test]
