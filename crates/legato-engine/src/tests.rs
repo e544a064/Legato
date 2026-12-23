@@ -346,6 +346,7 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(names, vec!["Album", "a.wav", "b.wav", "c.wav"]);
 	assert!(snapshot.explorer.can_go_back == false);
 	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+	assert!(snapshot.explorer.back_location.is_none());
 
 	let folder_location = snapshot.explorer.entries[0].location.clone().unwrap();
 	engine.send(Command::OpenLocation(folder_location));
@@ -357,6 +358,13 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(snapshot.explorer.entries[0].name, "deep.flac");
 	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
 	assert!(snapshot.explorer.can_go_back);
+	assert_eq!(
+		snapshot.explorer.back_location,
+		Some(ExplorerLocation::Local {
+			root_id: root_id.clone(),
+			relative: String::new(),
+		}),
+	);
 	engine.send(Command::GoBack);
 	let snapshot = engine.wait_for("back navigation", |snapshot| {
 		snapshot.explorer.title == "My Music"
@@ -364,6 +372,7 @@ fn local_folders_queue_transport_and_settings_flow() {
 		&& snapshot.explorer.entries.len() == 4
 	});
 	assert!(snapshot.explorer.can_go_forward);
+	assert!(snapshot.explorer.back_location.is_none());
 	let tracks: HashMap<String, Track> = snapshot
 	. explorer
 	. entries

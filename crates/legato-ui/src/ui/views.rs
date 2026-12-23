@@ -7,6 +7,8 @@ use super::{
 	Action,
 	ActiveInteraction,
 	Align,
+	BackTarget,
+	CachedExplorerView,
 	ContextMenu,
 	CursorKind,
 	Hotspot,
@@ -39,6 +41,19 @@ const CONTEXT_MENU_HEADER_HEIGHT: f32 = 36.0;
 const CONTEXT_MENU_ITEM_HEIGHT: f32 = 36.0;
 const OVERLAY_OCCLUDER_MARGIN: f32 = 7.0;
 
+#[derive(Clone, Debug)]
+struct ViewPreview {
+	view: MainView,
+	explorer: Option<CachedExplorerView>,
+}
+
+#[derive(Clone, Debug)]
+struct BackViewTransition {
+	progress: f32,
+	incoming: ViewPreview,
+	outgoing: ViewPreview,
+}
+
 impl Ui {
 	pub fn paint(
 		&mut self,
@@ -54,6 +69,7 @@ impl Ui {
 		}
 		let now = Instant::now();
 		self.advance_touch(now);
+		self.advance_back_gesture(now);
 		let snapshot = self.snapshot.clone();
 		let scale = self.scale_factor.max(0.25) as f32;
 		let width = width_px as f32 / scale;
@@ -121,17 +137,27 @@ impl Ui {
 		if !layout.mobile {
 			self.draw_sidebar(&layout, &snapshot);
 		}
-		match self.view {
-			MainView::Queue => self.draw_queue_view(&layout, &snapshot),
-			MainView::Sources => self.draw_sources_view(&layout, &snapshot),
-			MainView::Explorer => {
-				if snapshot.explorer.location.is_some() {
-					self.draw_explorer_view(&layout, &snapshot);
-				} else {
-					self.draw_welcome(&layout, &snapshot);
+		if let Some(transition) = self.back_view_transition() {
+			self.draw_back_view_transition(&layout, &snapshot, &transition);
+		} else if (
+			self.view == MainView::Explorer
+			&& self.active_held_explorer_view().is_some()
+		) {
+			let held = self.active_held_explorer_view().unwrap();
+			self.draw_held_explorer_view(&layout, &snapshot, &held);
+		} else {
+			match self.view {
+				MainView::Queue => self.draw_queue_view(&layout, &snapshot),
+				MainView::Sources => self.draw_sources_view(&layout, &snapshot),
+				MainView::Explorer => {
+					if snapshot.explorer.location.is_some() {
+						self.draw_explorer_view(&layout, &snapshot);
+					} else {
+						self.draw_welcome(&layout, &snapshot);
+					}
 				}
+				MainView::Settings => self.draw_settings_view(&layout, &snapshot),
 			}
-			MainView::Settings => self.draw_settings_view(&layout, &snapshot),
 		}
 		if layout.mobile {
 			self.draw_mobile_player(&layout, &snapshot);
@@ -150,6 +176,154 @@ impl Ui {
 		};
 		self.set_hovered_id(hovered);
 		self.painter.paint(device, queue, encoder, target);
+	}
+
+	fn back_view_transition(&self) -> Option<BackViewTransition> {
+		let gesture = self.back_gesture.as_ref()?;
+		let (incoming_view, outgoing_view) = match &gesture.target {
+			BackTarget::ExplorerBack { .. } => (MainView::Explorer, MainView::Explorer),
+			BackTarget::ExplorerToSources => (MainView::Sources, MainView::Explorer),
+			BackTarget::SourcesToQueue => (MainView::Queue, MainView::Sources),
+			BackTarget::SettingsToQueue => (MainView::Queue, MainView::Settings),
+			_ => return None,
+		};
+		let incoming = match &gesture.target {
+			BackTarget::ExplorerBack { .. } => {
+				let preview = gesture.explorer_preview.clone()?;
+				ViewPreview {
+					view: incoming_view,
+					explorer: Some(preview),
+				}
+			}
+			_ => ViewPreview {
+				view: incoming_view,
+				explorer: None,
+			},
+		};
+		Some(BackViewTransition {
+			progress: gesture.progress,
+			incoming,
+			outgoing: ViewPreview {
+				view: outgoing_view,
+				explorer: None,
+			},
+		})
+	}
+
+	fn draw_back_view_transition(
+		&mut self,
+		layout: &Layout,
+		snapshot: &Arc<AppSnapshot>,
+		transition: &BackViewTransition,
+	) {
+		let progress = transition.progress.clamp(0.0, 1.0);
+		let main = layout.main;
+		if main.w <= 20.0 || main.h <= 20.0 {
+			return;
+		}
+		let pivot = (main.x + main.w * 0.5, main.y + main.h * 0.5);
+		self.painter.push_clip(main);
+		if progress > 0.001 {
+			let offset_x = -0.08 * main.w * (1.0 - progress);
+			let scale = 0.94 + 0.06 * progress;
+			self.painter.push_layer(offset_x, 0.0, scale, pivot, progress);
+			self.draw_view_preview(layout, snapshot, &transition.incoming);
+			self.painter.pop_layer();
+		}
+		if progress < 0.999 {
+			let offset_x = 0.28 * main.w * progress;
+			let scale = 1.0 - 0.06 * progress;
+			self.painter.push_layer(offset_x, 0.0, scale, pivot, 1.0 - progress);
+			self.draw_view_preview(layout, snapshot, &transition.outgoing);
+			self.painter.pop_layer();
+		}
+		self.painter.pop_clip();
+	}
+
+	fn draw_view_preview(
+		&mut self,
+		layout: &Layout,
+		snapshot: &Arc<AppSnapshot>,
+		preview: &ViewPreview,
+	) {
+		let saved_view = self.view;
+		let saved_hotspots = std::mem::take(&mut self.hotspots);
+		let saved_scroll_areas = std::mem::take(&mut self.scroll_areas);
+		let saved_tooltips = std::mem::take(&mut self.tooltip_targets);
+		let saved_text_leading = std::mem::take(&mut self.text_field_leading);
+		let saved_next_id = self.next_hotspot_id;
+		let saved_sidebar_scroll = self.sidebar_scroll;
+		let saved_sources_scroll = self.sources_scroll;
+		let saved_queue_scroll = self.queue_scroll;
+		let saved_settings_scroll = self.settings_scroll;
+		let saved_explorer_scroll = self.explorer_scroll;
+		let saved_explorer_selected = self.explorer_selected;
+		let saved_pending_reveal = self.pending_explorer_reveal.take();
+		let saved_scroll_memory = self.explorer_scroll_memory.clone();
+		let saved_explorer_list_rect = self.explorer_list_rect;
+		let saved_queue_geometry = self.queue_geometry;
+		let saved_seek_rect = self.seek_rect;
+		let saved_volume_rect = self.volume_rect;
+
+		self.view = preview.view;
+		if let Some(cached) = &preview.explorer {
+			self.explorer_scroll = cached.scroll;
+			self.explorer_selected = None;
+		}
+		let draw_snapshot = match &preview.explorer {
+			Some(cached) => {
+				let mut copy = (**snapshot).clone();
+				copy.explorer = cached.explorer.clone();
+				Arc::new(copy)
+			}
+			None => snapshot.clone(),
+		};
+		match preview.view {
+			MainView::Queue => self.draw_queue_view(layout, &draw_snapshot),
+			MainView::Sources => self.draw_sources_view(layout, &draw_snapshot),
+			MainView::Explorer => {
+				if draw_snapshot.explorer.location.is_some() {
+					self.draw_explorer_view(layout, &draw_snapshot);
+				} else {
+					self.draw_welcome(layout, &draw_snapshot);
+				}
+			}
+			MainView::Settings => self.draw_settings_view(layout, &draw_snapshot),
+		}
+
+		self.view = saved_view;
+		self.hotspots = saved_hotspots;
+		self.scroll_areas = saved_scroll_areas;
+		self.tooltip_targets = saved_tooltips;
+		self.text_field_leading = saved_text_leading;
+		self.next_hotspot_id = saved_next_id;
+		self.sidebar_scroll = saved_sidebar_scroll;
+		self.sources_scroll = saved_sources_scroll;
+		self.queue_scroll = saved_queue_scroll;
+		self.settings_scroll = saved_settings_scroll;
+		self.explorer_scroll = saved_explorer_scroll;
+		self.explorer_selected = saved_explorer_selected;
+		self.pending_explorer_reveal = saved_pending_reveal;
+		self.explorer_scroll_memory = saved_scroll_memory;
+		self.explorer_list_rect = saved_explorer_list_rect;
+		self.queue_geometry = saved_queue_geometry;
+		self.seek_rect = saved_seek_rect;
+		self.volume_rect = saved_volume_rect;
+	}
+
+	fn draw_held_explorer_view(
+		&mut self,
+		layout: &Layout,
+		snapshot: &Arc<AppSnapshot>,
+		held: &CachedExplorerView,
+	) {
+		let mut copy = (**snapshot).clone();
+		copy.explorer = held.explorer.clone();
+		let draw_snapshot = Arc::new(copy);
+		self.explorer_scroll = held.scroll;
+		self.explorer_selected = None;
+		self.pending_explorer_reveal = None;
+		self.draw_explorer_view(layout, &draw_snapshot);
 	}
 
 	pub(super) fn topmost_hotspot_id(&self, x: f32, y: f32) -> Option<u64> {
@@ -1077,17 +1251,50 @@ impl Ui {
 
 		// Context menu
 		if let Some(menu) = self.context_menu.clone() {
+			let progress = (
+				self
+				. back_progress_matching(|target| matches!(target, BackTarget::ContextMenu))
+				. unwrap_or(0.0)
+			);
+			if progress > 0.0 {
+				self.painter.push_layer(8.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
+			}
 			self.draw_context_menu(layout, &menu);
+			if progress > 0.0 {
+				self.painter.pop_layer();
+			}
 		}
 
 		// Queue item menu
 		if let Some(menu) = self.queue_menu {
+			let progress = (
+				self
+				. back_progress_matching(|target| matches!(target, BackTarget::QueueMenu))
+				. unwrap_or(0.0)
+			);
+			if progress > 0.0 {
+				self.painter.push_layer(8.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
+			}
 			self.draw_queue_menu(layout, snapshot, &menu);
+			if progress > 0.0 {
+				self.painter.pop_layer();
+			}
 		}
 
 		// Text field menu (long press on a text box)
 		if let Some(menu) = self.text_menu {
+			let progress = (
+				self
+				. back_progress_matching(|target| matches!(target, BackTarget::TextMenu))
+				. unwrap_or(0.0)
+			);
+			if progress > 0.0 {
+				self.painter.push_layer(8.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
+			}
 			self.draw_text_menu(layout, &menu);
+			if progress > 0.0 {
+				self.painter.pop_layer();
+			}
 		}
 
 		// Tooltip

@@ -7,6 +7,7 @@ use crate::paint::{Align, Color, Rect, TextStyle};
 use crate::theme::{self, style, w400, w500, w600, w700};
 use crate::ui::{
 	Action,
+	BackTarget,
 	CursorKind,
 	Field,
 	Layout,
@@ -401,6 +402,19 @@ impl Ui {
 		);
 		y += 42.0 + 16.0;
 
+		let form_progress = (
+			self
+			. back_progress_matching(|target| matches!(target, BackTarget::RemoteForm))
+		);
+		if let Some(progress) = form_progress {
+			self.painter.push_layer(
+				14.0 * progress,
+				0.0,
+				1.0,
+				(x + width * 0.5, y),
+				1.0 - progress,
+			);
+		}
 		if self.remote_form.is_some() {
 			let form_height = self.remote_form_height(width);
 			let card = Rect::new(x, y, width, form_height);
@@ -565,6 +579,9 @@ impl Ui {
 				);
 			}
 			y += form_height + 16.0;
+		}
+		if form_progress.is_some() {
+			self.painter.pop_layer();
 		}
 
 		self.painter.text_in(
@@ -1020,10 +1037,11 @@ impl Ui {
 		let id = self.reserve_id();
 		let focused = self.focused == Some(field);
 		let hovered = self.is_hovered(id);
+		let focus_progress = if focused { self.back_focus_dismiss_progress() } else { 0.0 };
 		let bg = if focused { Color::hex(0x26262b) } else { theme::INPUT_BG };
 		self.painter.rounded_rect(rect, 10.0, bg);
 		let border = if focused {
-			theme::ACCENT
+			theme::ACCENT.mix(theme::BORDER, focus_progress)
 		} else if hovered {
 			Color::hex(0x4c4c55)
 		} else {
@@ -1122,11 +1140,14 @@ impl Ui {
 				. painter
 				. measure_text(&display[leading_byte..caret_byte], 14.0, w400())
 			);
-			self.painter.rounded_rect(
-				Rect::new(start_x, rect.y + 10.0, (end_x - start_x).max(2.0), rect.h - 20.0),
-				4.0,
-				theme::ACCENT.with_alpha(0.26),
-			);
+			let alpha = 0.26 * (1.0 - self.back_focus_dismiss_progress());
+			if alpha > 0.001 {
+				self.painter.rounded_rect(
+					Rect::new(start_x, rect.y + 10.0, (end_x - start_x).max(2.0), rect.h - 20.0),
+					4.0,
+					theme::ACCENT.with_alpha(alpha),
+				);
+			}
 		}
 		if focused && fresh_caret(self) {
 			let caret_width = (
@@ -1136,14 +1157,17 @@ impl Ui {
 			);
 			let caret_x = (text_rect.x + caret_width + 1.5).min(text_rect.right() - 1.0);
 			let center_y = rect.y + rect.h * 0.5;
-			self.painter.line(
-				caret_x,
-				center_y - 9.0,
-				caret_x,
-				center_y + 9.0,
-				1.6,
-				theme::ACCENT_BRIGHT,
-			);
+			let alpha = 1.0 - self.back_focus_dismiss_progress();
+			if alpha > 0.02 {
+				self.painter.line(
+					caret_x,
+					center_y - 9.0,
+					caret_x,
+					center_y + 9.0,
+					1.6,
+					theme::ACCENT_BRIGHT.with_alpha(alpha),
+				);
+			}
 		}
 		leading
 	}

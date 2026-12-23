@@ -175,8 +175,19 @@ struct TextDraw {
 	buffer_index: usize,
 	left: f32,
 	top: f32,
+	scale: f32,
 	bounds: TextBounds,
 	color: GlyphonColor,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Layer {
+	offset_x: f32,
+	offset_y: f32,
+	scale: f32,
+	pivot_x: f32,
+	pivot_y: f32,
+	alpha: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +291,7 @@ pub struct Painter {
 	vertices: Vec<Vertex>,
 	indices: Vec<u32>,
 	clip_stack: Vec<Rect>,
+	layer_stack: Vec<Layer>,
 	viewport_width: f32,
 	viewport_height: f32,
 	scale: f32,
@@ -444,6 +456,7 @@ impl Painter {
 			vertices: Vec::new(),
 			indices: Vec::new(),
 			clip_stack: Vec::new(),
+			layer_stack: Vec::new(),
 			viewport_width: 0.0,
 			viewport_height: 0.0,
 			scale: 1.0,
@@ -485,6 +498,7 @@ impl Painter {
 		self.text_layer = TextLayer::Base;
 		self.text_occluders.clear();
 		self.clip_stack.clear();
+		self.layer_stack.clear();
 		self.text_viewport.update(
 			queue,
 			Resolution {
@@ -510,7 +524,76 @@ impl Painter {
 		self.text_layer = if overlay { TextLayer::Overlay } else { TextLayer::Base };
 	}
 
+	pub fn push_layer(
+		&mut self,
+		offset_x: f32,
+		offset_y: f32,
+		scale: f32,
+		pivot: (f32, f32),
+		alpha: f32,
+	) {
+		self.layer_stack.push(Layer {
+			offset_x,
+			offset_y,
+			scale,
+			pivot_x: pivot.0,
+			pivot_y: pivot.1,
+			alpha: alpha.clamp(0.0, 1.0),
+		});
+	}
+
+	pub fn pop_layer(&mut self) {
+		self.layer_stack.pop();
+	}
+
+	fn transform_point(&self, x: f32, y: f32) -> (f32, f32) {
+		let mut x = x;
+		let mut y = y;
+		for layer in self.layer_stack.iter().rev() {
+			x = layer.pivot_x + (x - layer.pivot_x) * layer.scale + layer.offset_x;
+			y = layer.pivot_y + (y - layer.pivot_y) * layer.scale + layer.offset_y;
+		}
+		(x, y)
+	}
+
+	fn transform_rect(&self, rect: Rect) -> Rect {
+		if self.layer_stack.is_empty() {
+			return rect;
+		}
+		let (x1, y1) = self.transform_point(rect.x, rect.y);
+		let (x2, y2) = self.transform_point(rect.right(), rect.bottom());
+		Rect::new(
+			x1.min(x2),
+			y1.min(y2),
+			(x1 - x2).abs(),
+			(y1 - y2).abs(),
+		)
+	}
+
+	fn layer_scale(&self) -> f32 {
+		self
+		. layer_stack
+		. iter()
+		. map(|layer| layer.scale)
+		. product::<f32>()
+		. max(0.01)
+	}
+
+	fn layer_alpha(&self) -> f32 {
+		self
+		. layer_stack
+		. iter()
+		. map(|layer| layer.alpha)
+		. product::<f32>()
+		. clamp(0.0, 1.0)
+	}
+
+	fn has_layer(&self) -> bool {
+		!self.layer_stack.is_empty()
+	}
+
 	pub fn push_clip(&mut self, rect: Rect) {
+		let rect = self.transform_rect(rect);
 		let clipped = match self.clip_stack.last() {
 			Some(current) => current.intersect(&rect),
 			None => rect,
@@ -534,6 +617,9 @@ impl Painter {
 
 	fn push_vertex(&mut self, x: f32, y: f32, color: Color, clip: [f32; 4]) -> u32 {
 		let index = self.vertices.len() as u32;
+		let (x, y) = self.transform_point(x, y);
+		let mut color = color;
+		color.a = (color.a * self.layer_alpha()).clamp(0.0, 1.0);
 		self.vertices.push(Vertex {
 			pos: [x, y],
 			color: color.array(),
@@ -889,29 +975,39 @@ impl Painter {
 			Align::Right => x - width,
 		};
 		let clip = self.current_clip();
-		let scale = self.scale;
+		let has_layer = self.has_layer();
+		let layer_scale = self.layer_scale();
+		let layer_alpha = self.layer_alpha();
+		let device_scale = self.scale;
+		let glyph_scale = device_scale * layer_scale;
+		let (screen_left, screen_top) = self.transform_point(draw_left, y);
+		let physical_left = screen_left * device_scale;
+		let physical_top = screen_top * device_scale;
 		let bounds_for = |span_left: f32, span_right: f32| -> TextBounds {
 			TextBounds {
-				left: (span_left * scale).floor() as i32,
-				top: (clip.y * scale).floor() as i32,
-				right: (span_right * scale).ceil() as i32,
-				bottom: (clip.bottom() * scale).ceil() as i32,
+				left: (span_left * device_scale).floor() as i32,
+				top: (clip.y * device_scale).floor() as i32,
+				right: (span_right * device_scale).ceil() as i32,
+				bottom: (clip.bottom() * device_scale).ceil() as i32,
 			}
 		};
-		let occluders = if self.text_layer == TextLayer::Base {
+		let occluders = if self.text_layer == TextLayer::Base && !has_layer {
 			self.text_occluders.clone()
 		} else {
 			Vec::new()
 		};
 		let buffer_index = self.text_buffers.len();
-		let (r, g, b, a) = style.color.byte_channels();
+		let mut color = style.color;
+		color.a = (color.a * layer_alpha).clamp(0.0, 1.0);
+		let (r, g, b, a) = color.byte_channels();
 		let color = GlyphonColor::rgba(r, g, b, a);
 		if occluders.is_empty() {
 			self.text_buffers.push(buffer);
 			self.text_draws.push(TextDraw {
 				buffer_index,
-				left: draw_left * scale,
-				top: y * scale,
+				left: physical_left,
+				top: physical_top,
+				scale: glyph_scale,
 				bounds: bounds_for(clip.x, clip.right()),
 				color,
 			});
@@ -925,8 +1021,9 @@ impl Painter {
 			for (span_left, span_right) in spans {
 				self.text_draws.push(TextDraw {
 					buffer_index,
-					left: draw_left * scale,
-					top: y * scale,
+					left: physical_left,
+					top: physical_top,
+					scale: glyph_scale,
 					bounds: bounds_for(span_left, span_right),
 					color,
 				});
@@ -1039,7 +1136,6 @@ impl Painter {
 				text_viewport,
 				text_buffers,
 				text_draws,
-				scale,
 				..
 			} = self;
 			let areas: Vec<TextArea<'_>> = (
@@ -1049,7 +1145,7 @@ impl Painter {
 					buffer: &text_buffers[draw.buffer_index],
 					left: draw.left,
 					top: draw.top,
-					scale: *scale,
+					scale: draw.scale,
 					bounds: draw.bounds,
 					default_color: draw.color,
 					custom_glyphs: &[],

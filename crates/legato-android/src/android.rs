@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jni::objects::{GlobalRef, JClass, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use legato_engine::documents::{
 	DocumentEntry,
@@ -32,7 +32,7 @@ use legato_ui::{
 use serde_json::Value;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, TouchPhase as WinitTouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -47,6 +47,28 @@ static BACK_PRESSED: AtomicBool = AtomicBool::new(false);
 static DESTROY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static TEXT_EVENTS: Mutex<Vec<PendingTextEvent>> = Mutex::new(Vec::new());
+static BACK_EVENTS: Mutex<Vec<PendingBackEvent>> = Mutex::new(Vec::new());
+static WAKE_PROXY: Mutex<Option<EventLoopProxy<WakeEvent>>> = Mutex::new(None);
+
+struct WakeEvent;
+
+enum PendingBackEvent {
+	Started(f32),
+	Progressed(f32),
+	Cancelled,
+	Invoked,
+}
+
+fn push_back_event(event: PendingBackEvent) {
+	if let Ok(mut events) = BACK_EVENTS.lock() {
+		events.push(event);
+	}
+	if let Ok(guard) = WAKE_PROXY.lock() {
+		if let Some(proxy) = guard.as_ref() {
+			let _ = proxy.send_event(WakeEvent);
+		}
+	}
+}
 
 enum PendingTextEvent {
 	Changed {
@@ -574,6 +596,40 @@ pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackPre
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackStarted<'local>(
+	_env: JNIEnv<'local>,
+	_class: JClass<'local>,
+	progress: jfloat,
+) {
+	push_back_event(PendingBackEvent::Started(progress));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackProgressed<'local>(
+	_env: JNIEnv<'local>,
+	_class: JClass<'local>,
+	progress: jfloat,
+) {
+	push_back_event(PendingBackEvent::Progressed(progress));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackCancelled<'local>(
+	_env: JNIEnv<'local>,
+	_class: JClass<'local>,
+) {
+	push_back_event(PendingBackEvent::Cancelled);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeBackInvoked<'local>(
+	_env: JNIEnv<'local>,
+	_class: JClass<'local>,
+) {
+	push_back_event(PendingBackEvent::Invoked);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_e544a064_legato_LegatoBridge_nativeActivityDestroyed<'local>(
 	_env: JNIEnv<'local>,
 	_class: JClass<'local>,
@@ -652,6 +708,7 @@ struct AndroidUi {
 	last_text_field_text: String,
 	text_field_from_native: bool,
 	last_screen: UiScreen,
+	last_back_enabled: Option<bool>,
 }
 
 impl AndroidUi {
@@ -667,7 +724,22 @@ impl AndroidUi {
 			last_text_field_text: String::new(),
 			text_field_from_native: false,
 			last_screen: screen_from_code(LAST_SCREEN.load(Ordering::Acquire)),
+			last_back_enabled: None,
 		}
+	}
+
+	fn request_redraw(&self) {
+		if let Some(window) = &self.window {
+			window.request_redraw();
+		}
+	}
+
+	fn finish_activity(&self) {
+		let _ = with_java_env(|env| {
+			let class = bridge_class(env)?;
+			env.call_static_method(&class, "finishActivity", "()V", &[])?;
+			Ok(())
+		});
 	}
 
 	fn create_gpu(window: Arc<Window>) -> Result<Gpu, String> {
@@ -791,8 +863,10 @@ impl AndroidUi {
 		self.last_revision = revision;
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
+		self.last_back_enabled = None;
 		self.update_insets();
 		self.sync_text_field();
+		self.sync_back_state();
 		window.request_redraw();
 	}
 
@@ -806,6 +880,7 @@ impl AndroidUi {
 		self.last_text_field = "{\"active\":false}".to_string();
 		self.last_text_field_key.clear();
 		self.last_text_field_text.clear();
+		self.last_back_enabled = None;
 		self.text_field_from_native = false;
 		let _ = with_java_env(|env| {
 			let class = bridge_class(env)?;
@@ -871,11 +946,74 @@ impl AndroidUi {
 		self.process_platform_requests();
 		self.drain_text_events();
 		self.sync_text_field();
+		self.sync_back_state();
 		if request_redraw {
-			if let Some(window) = &self.window {
-				window.request_redraw();
+			self.request_redraw();
+		}
+	}
+
+	fn sync_back_state(&mut self) {
+		let enabled = self.ui.as_ref().is_some_and(Ui::has_back_action);
+		if self.last_back_enabled == Some(enabled) {
+			return;
+		}
+		self.last_back_enabled = Some(enabled);
+		let flag: jboolean = if enabled { 1 } else { 0 };
+		let _ = with_java_env(|env| {
+			let class = bridge_class(env)?;
+			env.call_static_method(
+				&class,
+				"setBackCallbackEnabled",
+				"(Z)V",
+				&[JValue::Bool(flag)],
+			)?;
+			Ok(())
+		});
+	}
+
+	fn process_back_events(&mut self) {
+		let events = (
+			BACK_EVENTS
+			. lock()
+			. map(|mut events| std::mem::take(&mut *events))
+			. unwrap_or_default()
+		);
+		for event in events {
+			match event {
+				PendingBackEvent::Started(progress) => {
+					if let Some(ui) = self.ui.as_mut() {
+						ui.back_gesture_started(progress);
+					}
+					self.request_redraw();
+				}
+				PendingBackEvent::Progressed(progress) => {
+					if let Some(ui) = self.ui.as_mut() {
+						ui.back_gesture_progressed(progress);
+					}
+					self.request_redraw();
+				}
+				PendingBackEvent::Cancelled => {
+					if let Some(ui) = self.ui.as_mut() {
+						ui.back_gesture_cancelled();
+					}
+					self.request_redraw();
+				}
+				PendingBackEvent::Invoked => {
+					let settling = (
+						self
+						. ui
+						. as_mut()
+						. is_some_and(|ui| ui.commit_back_gesture())
+					);
+					if settling {
+						self.request_redraw();
+					} else {
+						let _ = self.handle_back();
+					}
+				}
 			}
 		}
+		self.sync_back_state();
 	}
 
 	fn process_platform_requests(&mut self) {
@@ -1068,23 +1206,22 @@ impl AndroidUi {
 			gpu.config.width,
 			gpu.config.height,
 		);
+		let exit_requested = ui.take_back_exit_requested();
 		gpu.queue.submit(Some(encoder.finish()));
 		frame.present();
 		self.sync_text_field();
+		self.sync_back_state();
+		if exit_requested {
+			self.finish_activity();
+		}
 	}
 
 	fn handle_back(&mut self) -> bool {
 		let handled = self.ui.as_mut().is_some_and(Ui::handle_back);
 		if handled {
-			if let Some(window) = &self.window {
-				window.request_redraw();
-			}
+			self.request_redraw();
 		} else {
-			let _ = with_java_env(|env| {
-				let class = bridge_class(env)?;
-				env.call_static_method(&class, "finishActivity", "()V", &[])?;
-				Ok(())
-			});
+			self.finish_activity();
 		}
 		handled
 	}
@@ -1125,13 +1262,18 @@ impl AndroidUi {
 	}
 }
 
-impl ApplicationHandler for AndroidUi {
+impl ApplicationHandler<WakeEvent> for AndroidUi {
 	fn resumed(&mut self, event_loop: &ActiveEventLoop) {
 		self.resume(event_loop);
 	}
 
 	fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
 		self.suspended();
+	}
+
+	fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: WakeEvent) {
+		self.process_back_events();
+		self.request_redraw();
 	}
 
 	fn window_event(
@@ -1207,7 +1349,9 @@ impl ApplicationHandler for AndroidUi {
 		self.sync_engine();
 		self.process_platform_requests();
 		self.drain_text_events();
+		self.process_back_events();
 		self.sync_text_field();
+		self.sync_back_state();
 		self.update_insets();
 		let continuous = (
 			self
@@ -1215,12 +1359,19 @@ impl ApplicationHandler for AndroidUi {
 			. as_ref()
 			. is_some_and(Ui::needs_continuous_redraw)
 		);
+		let fast = (
+			self
+			. ui
+			. as_ref()
+			. is_some_and(Ui::back_animation_active)
+		);
 		if continuous {
 			if let Some(window) = &self.window {
 				window.request_redraw();
 			}
+			let frame_ms = if fast { 16 } else { 33 };
 			event_loop.set_control_flow(
-				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)),
+				ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(frame_ms)),
 			);
 		} else {
 			event_loop.set_control_flow(
@@ -1243,9 +1394,12 @@ pub fn android_main(app: AndroidApp) {
 	if let Ok(mut events) = TEXT_EVENTS.lock() {
 		events.clear();
 	}
+	if let Ok(mut events) = BACK_EVENTS.lock() {
+		events.clear();
+	}
 	let engine = ensure_engine(&app);
 	let event_loop = match (
-		EventLoop::builder()
+		EventLoop::<WakeEvent>::with_user_event()
 		. with_android_app(app)
 		. build()
 	) {
@@ -1255,6 +1409,9 @@ pub fn android_main(app: AndroidApp) {
 			return;
 		}
 	};
+	if let Ok(mut guard) = WAKE_PROXY.lock() {
+		*guard = Some(event_loop.create_proxy());
+	}
 	event_loop.set_control_flow(ControlFlow::Wait);
 	let mut state = AndroidUi::new(engine);
 	let _ = event_loop.run_app(&mut state);

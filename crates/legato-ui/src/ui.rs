@@ -16,7 +16,10 @@ use legato_engine::model::{
 
 use crate::paint::{Align, Painter, Rect};
 
+mod back;
 mod views;
+
+pub(crate) use back::{BackGesture, BackTarget, CachedExplorerView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiMouseButton {
@@ -532,6 +535,10 @@ pub struct Ui {
 	pub(crate) queue_geometry: Option<QueueGeometry>,
 	pub(crate) context_menu: Option<ContextMenu>,
 	pub(crate) queue_menu: Option<QueueMenu>,
+	pub(crate) back_gesture: Option<BackGesture>,
+	pub(crate) explorer_view_cache: Vec<CachedExplorerView>,
+	pub(crate) held_explorer_preview: Option<CachedExplorerView>,
+	pub(crate) back_exit_requested: bool,
 	pub(crate) clear_queue_confirm: bool,
 
 	pub(crate) seek_rect: Rect,
@@ -733,6 +740,10 @@ impl Ui {
 			queue_geometry: None,
 			context_menu: None,
 			queue_menu: None,
+			back_gesture: None,
+			explorer_view_cache: Vec::new(),
+			held_explorer_preview: None,
+			back_exit_requested: false,
 			clear_queue_confirm: false,
 			seek_rect: Rect::default(),
 			volume_rect: Rect::default(),
@@ -793,8 +804,25 @@ impl Ui {
 			let new_key = new_location.as_ref().map(ExplorerLocation::source_key);
 			if self.view == MainView::Explorer {
 				self.remember_explorer_scroll();
+				if (
+					self.snapshot.explorer.location.is_some()
+					&& !self.snapshot.explorer.loading
+					&& self.snapshot.explorer.error.is_none()
+				) {
+					let explorer = self.snapshot.explorer.clone();
+					self.cache_explorer_view(&explorer, self.explorer_scroll);
+				}
 			}
-			if previous_key.is_some() && previous_key == new_key {
+			let cached_scroll = new_location.as_ref().and_then(|location| {
+				self
+				. explorer_view_cache
+				. iter()
+				. find(|cached| &cached.location == location)
+				. map(|cached| cached.scroll)
+			});
+			if let Some(scroll) = cached_scroll {
+				self.explorer_scroll = scroll;
+			} else if previous_key.is_some() && previous_key == new_key {
 				if let Some(location) = &new_location {
 					self.explorer_scroll_memory.remember(location, 0);
 				}
@@ -810,6 +838,15 @@ impl Ui {
 			self.queue_menu = None;
 		}
 		self.explorer_scroll_memory.prune(&snapshot);
+		self.prune_explorer_views(&snapshot);
+		if let Some(held) = self.held_explorer_preview.as_ref() {
+			if (
+				snapshot.explorer.location.as_ref() == Some(&held.location)
+				&& !snapshot.explorer.loading
+			) {
+				self.held_explorer_preview = None;
+			}
+		}
 		if let Some(selected) = self.explorer_selected {
 			if selected >= snapshot.explorer.entries.len() {
 				self.explorer_selected = None;
@@ -888,6 +925,7 @@ impl Ui {
 	pub fn needs_continuous_redraw(&self) -> bool {
 		self.snapshot.playback.status == PlaybackStatus::Playing
 		|| self.focused.is_some()
+		|| self.back_gesture.is_some()
 		|| self.active.is_some()
 		|| self.touch_pending.is_some()
 		|| self.touch_inertia.is_some()
@@ -931,6 +969,9 @@ impl Ui {
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
+		if self.back_gesture.is_some() {
+			return;
+		}
 		match input {
 			UiInput::PointerMoved { x, y } => {
 				self.pointer = (x, y);
@@ -1062,61 +1103,47 @@ impl Ui {
 	}
 
 	pub fn handle_back(&mut self) -> bool {
-		if self.clear_queue_confirm {
-			self.clear_queue_confirm = false;
-			return true;
-		}
-		if self.text_menu.is_some() {
-			self.text_menu = None;
-			return true;
-		}
-		if self.context_menu.is_some() {
-			self.context_menu = None;
-			return true;
-		}
-		if self.queue_menu.is_some() {
-			self.queue_menu = None;
-			return true;
-		}
-		if self.remote_form.is_some() && self.view == MainView::Settings {
-			self.remote_form = None;
-			self.remote_form_error = None;
-			self.focused = None;
-			self.text_menu = None;
-			return true;
-		}
-		if self.focused.is_some() {
-			self.focused = None;
-			self.text_menu = None;
-			return true;
-		}
-		match self.view {
-			MainView::Queue => false,
-			MainView::Sources => {
-				self.show_queue();
+		match self.back_target() {
+			BackTarget::Exit => false,
+			BackTarget::ClearQueueConfirm => {
+				self.clear_queue_confirm = false;
 				true
 			}
-			MainView::Settings => {
-				self.show_queue();
+			BackTarget::TextMenu => {
+				self.text_menu = None;
 				true
 			}
-			MainView::Explorer => {
-				let at_source_root = match self.snapshot.explorer.location.as_ref() {
-					Some(ExplorerLocation::Local { relative, .. }) => relative.is_empty(),
-					Some(ExplorerLocation::WebDav { crumbs, .. }) => crumbs.len() <= 1,
-					Some(ExplorerLocation::Saf { segments, .. }) => segments.is_empty(),
-					None => true,
-				};
-				if (
-					!at_source_root
-					&& self.snapshot.explorer.can_go_back
-					&& !self.snapshot.explorer.loading
-				) {
-					self.pending_explorer_reveal = None;
-					self.engine.send(Command::GoBack);
-				} else {
-					self.show_sources();
-				}
+			BackTarget::ContextMenu => {
+				self.context_menu = None;
+				true
+			}
+			BackTarget::QueueMenu => {
+				self.queue_menu = None;
+				true
+			}
+			BackTarget::RemoteForm => {
+				self.remote_form = None;
+				self.remote_form_error = None;
+				self.focused = None;
+				self.text_menu = None;
+				true
+			}
+			BackTarget::Focus => {
+				self.focused = None;
+				self.text_menu = None;
+				true
+			}
+			BackTarget::ExplorerBack { .. } => {
+				self.pending_explorer_reveal = None;
+				self.engine.send(Command::GoBack);
+				true
+			}
+			BackTarget::ExplorerToSources => {
+				self.show_sources();
+				true
+			}
+			BackTarget::SourcesToQueue | BackTarget::SettingsToQueue => {
+				self.show_queue();
 				true
 			}
 		}
@@ -2124,6 +2151,7 @@ impl Ui {
 			self.explorer_selected = None;
 			self.pending_explorer_reveal = None;
 			self.explorer_scroll = 0.0;
+			self.held_explorer_preview = None;
 			self.engine.send(Command::OpenLocation(location));
 		} else if let Some(track) = entry.track {
 			self.engine.send(Command::PlayNow { track });
@@ -2136,6 +2164,7 @@ impl Ui {
 		}
 		self.view = MainView::Settings;
 		self.pending_explorer_reveal = None;
+		self.held_explorer_preview = None;
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
 		self.context_menu = None;
@@ -2150,6 +2179,7 @@ impl Ui {
 		}
 		self.view = MainView::Queue;
 		self.pending_explorer_reveal = None;
+		self.held_explorer_preview = None;
 		self.context_menu = None;
 		self.queue_menu = None;
 		self.text_menu = None;
@@ -2162,6 +2192,7 @@ impl Ui {
 		}
 		self.view = MainView::Sources;
 		self.pending_explorer_reveal = None;
+		self.held_explorer_preview = None;
 		self.context_menu = None;
 		self.queue_menu = None;
 		self.text_menu = None;
@@ -2170,6 +2201,7 @@ impl Ui {
 
 	fn show_explorer(&mut self) {
 		self.view = MainView::Explorer;
+		self.held_explorer_preview = None;
 		self.explorer_scroll = self.snapshot.explorer.location.as_ref().map_or(0.0, |location| {
 			self.explorer_scroll_memory.restore_scroll(location)
 		});

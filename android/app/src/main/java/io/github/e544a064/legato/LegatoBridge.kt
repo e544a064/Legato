@@ -24,6 +24,10 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -49,6 +53,9 @@ object LegatoBridge {
 	private var reportedSelectionEnd = -1
 	private var activeTextKey: String? = null
 	private var activeTextActivation = -1L
+	private var backCallback: OnBackInvokedCallback? = null
+	private var backCallbackRegistered = false
+	private var backCallbackEnabled = false
 	private val selectionPoll = object : Runnable {
 		override fun run() {
 			val edit = textField
@@ -93,6 +100,14 @@ object LegatoBridge {
 	@JvmStatic
 	external fun nativeBackPressed()
 	@JvmStatic
+	external fun nativeBackStarted(progress: Float)
+	@JvmStatic
+	external fun nativeBackProgressed(progress: Float)
+	@JvmStatic
+	external fun nativeBackCancelled()
+	@JvmStatic
+	external fun nativeBackInvoked()
+	@JvmStatic
 	external fun nativeActivityDestroyed()
 	@JvmStatic
 	external fun nativeSafTreePicked(uri: String)
@@ -129,8 +144,76 @@ object LegatoBridge {
 		appContext = activity.applicationContext
 	}
 
+	@JvmStatic
+	fun setBackCallbackEnabled(enabled: Boolean) {
+		mainHandler.post {
+			backCallbackEnabled = enabled
+			updateBackCallback()
+		}
+	}
+
+	private fun updateBackCallback() {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+			return
+		}
+		val activity = activityRef?.get() ?: return
+		val dispatcher = activity.onBackInvokedDispatcher
+		if (backCallbackEnabled) {
+			if (backCallback == null) {
+				backCallback = createBackCallback()
+			}
+			if (!backCallbackRegistered) {
+				dispatcher.registerOnBackInvokedCallback(
+					OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+					backCallback!!
+				)
+				backCallbackRegistered = true
+			}
+		} else if (backCallbackRegistered) {
+			backCallback?.let { dispatcher.unregisterOnBackInvokedCallback(it) }
+			backCallbackRegistered = false
+		}
+	}
+
+	private fun createBackCallback(): OnBackInvokedCallback {
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+			return object : OnBackAnimationCallback {
+				override fun onBackStarted(backEvent: BackEvent) {
+					nativeBackStarted(backEvent.progress)
+				}
+
+				override fun onBackProgressed(backEvent: BackEvent) {
+					nativeBackProgressed(backEvent.progress)
+				}
+
+				override fun onBackCancelled() {
+					nativeBackCancelled()
+				}
+
+				override fun onBackInvoked() {
+					nativeBackInvoked()
+				}
+			}
+		}
+		return object : OnBackInvokedCallback {
+			override fun onBackInvoked() {
+				nativeBackInvoked()
+			}
+		}
+	}
+
 	fun detachActivity(activity: MainActivity) {
 		if (activityRef?.get() === activity) {
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallbackRegistered) {
+				try {
+					val dispatcher = activity.onBackInvokedDispatcher
+					dispatcher.unregisterOnBackInvokedCallback(backCallback!!)
+				} catch (_: Exception) {
+				}
+			}
+			backCallbackRegistered = false
+			backCallback = null
+			backCallbackEnabled = false
 			activityRef = null
 			mainHandler.removeCallbacks(selectionPoll)
 			textField = null

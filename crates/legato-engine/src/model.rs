@@ -526,6 +526,7 @@ pub struct ExplorerSnapshot {
 	pub error: Option<String>,
 	pub can_go_back: bool,
 	pub can_go_forward: bool,
+	pub back_location: Option<ExplorerLocation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

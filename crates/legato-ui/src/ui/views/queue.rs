@@ -8,6 +8,7 @@ use crate::theme::{self, style, w400, w500, w600, w700};
 use crate::ui::{
 	Action,
 	ActiveInteraction,
+	BackTarget,
 	CursorKind,
 	Layout,
 	QueueGeometry,
@@ -405,10 +406,18 @@ impl Ui {
 			width,
 			height,
 		);
+		let progress = (
+			self
+			. back_progress_matching(|target| matches!(target, BackTarget::ClearQueueConfirm))
+			. unwrap_or(0.0)
+		);
 		self.painter.rect(
 			Rect::new(0.0, 0.0, layout.width, layout.height),
-			Color::alpha(0x000000, 0.58),
+			Color::alpha(0x000000, 0.58 * (1.0 - progress)),
 		);
+		if progress > 0.0 {
+			self.painter.push_layer(10.0 * progress, 0.0, 1.0, (0.0, 0.0), 1.0 - progress);
+		}
 		self.painter.shadow(card, 16.0);
 		self.painter.rounded_rect(card, 16.0, theme::ELEVATED);
 		self.draw_rounded_border(card, 16.0, theme::BORDER);
@@ -448,6 +457,9 @@ impl Ui {
 			None,
 			Action::ConfirmClearQueue,
 		);
+		if progress > 0.0 {
+			self.painter.pop_layer();
+		}
 	}
 }
 
