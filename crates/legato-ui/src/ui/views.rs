@@ -445,6 +445,39 @@ impl Ui {
 		cursor_y - y
 	}
 
+	fn draw_button_content(
+		&mut self,
+		rect: Rect,
+		label: &str,
+		icon: Option<Icon>,
+		text_style: TextStyle,
+		color: Color,
+		icon_width: f32,
+		icon_center: f32,
+	) {
+		let label_width = self.painter.measure_text(label, text_style.size, text_style.weight);
+		let icon_space = if icon.is_some() { icon_width } else { 0.0 };
+		let gap = if icon.is_some() { 7.0 } else { 0.0 };
+		let total = icon_space + gap + label_width;
+		let start_x = rect.x + (rect.w - total) * 0.5;
+		if let Some(icon) = icon {
+			icons::draw(
+				&mut self.painter,
+				start_x + icon_center,
+				rect.y + rect.h * 0.5,
+				icon,
+				15.0,
+				color,
+			);
+		}
+		self.painter.text_in(
+			Rect::new(start_x + icon_space + gap, rect.y, label_width + 2.0, rect.h),
+			label,
+			text_style,
+			Align::Left,
+		);
+	}
+
 	pub(super) fn draw_primary_button(
 		&mut self,
 		rect: Rect,
@@ -456,27 +489,15 @@ impl Ui {
 		let hovered = self.is_hovered(id);
 		let fill = if hovered { theme::ACCENT_BRIGHT } else { theme::ACCENT };
 		self.painter.rounded_rect(rect, 10.0, fill);
-		let text_style = style(13.5, w600(), theme::ACCENT_DARK);
-		let label_width = self.painter.measure_text(label, text_style.size, text_style.weight);
-		let icon_width = if icon.is_some() { 18.0 } else { 0.0 };
-		let gap = if icon.is_some() { 7.0 } else { 0.0 };
-		let total = icon_width + gap + label_width;
-		let start_x = rect.x + (rect.w - total) * 0.5;
-		if let Some(icon) = icon {
-			icons::draw(
-				&mut self.painter,
-				start_x + 8.0,
-				rect.y + rect.h * 0.5,
-				icon,
-				15.0,
-				theme::ACCENT_DARK,
-			);
-		}
-		self.painter.text_in(
-			Rect::new(start_x + icon_width + gap, rect.y, label_width + 2.0, rect.h),
+		let color = theme::ACCENT_DARK;
+		self.draw_button_content(
+			rect,
 			label,
-			text_style,
-			Align::Left,
+			icon,
+			style(13.5, w600(), color),
+			color,
+			18.0,
+			8.0,
 		);
 		self.push_hotspot(id, rect, action, CursorKind::PointingHand);
 		id
@@ -505,27 +526,14 @@ impl Ui {
 		self.painter.rounded_rect(rect, 10.0, bg);
 		self.draw_rounded_border(rect, 10.0, theme::BORDER);
 		let color = if action.is_some() { theme::TEXT } else { theme::TEXT_FAINT };
-		let text_style = style(13.5, w500(), color);
-		let label_width = self.painter.measure_text(label, text_style.size, text_style.weight);
-		let icon_width = if icon.is_some() { 17.0 } else { 0.0 };
-		let gap = if icon.is_some() { 7.0 } else { 0.0 };
-		let total = icon_width + gap + label_width;
-		let start_x = rect.x + (rect.w - total) * 0.5;
-		if let Some(icon) = icon {
-			icons::draw(
-				&mut self.painter,
-				start_x + icon_width * 0.5,
-				rect.y + rect.h * 0.5,
-				icon,
-				15.0,
-				color,
-			);
-		}
-		self.painter.text_in(
-			Rect::new(start_x + icon_width + gap, rect.y, label_width + 2.0, rect.h),
+		self.draw_button_content(
+			rect,
 			label,
-			text_style,
-			Align::Left,
+			icon,
+			style(13.5, w500(), color),
+			color,
+			17.0,
+			8.5,
 		);
 		if let Some(action) = action {
 			self.push_hotspot(id, rect, action, CursorKind::PointingHand);
