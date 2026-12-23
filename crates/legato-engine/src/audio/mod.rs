@@ -46,6 +46,9 @@ impl PlanItem {
 pub(crate) struct GainEvent {
 	pub frame: u64,
 	pub gain: f32,
+	/// When non-zero, interpolate from the previous gain to `gain` in dB over
+	/// this many output frames instead of stepping immediately.
+	pub ramp_frames: u64,
 }
 
 pub(crate) const NO_GAIN_OVERRIDE_FRAME: u64 = u64::MAX;

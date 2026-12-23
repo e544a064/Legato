@@ -46,6 +46,8 @@ const BOUNDARY_SILENCE_THRESHOLD: f32 = 1.0e-3;
 const BOUNDARY_SILENCE_MIN_MS: u32 = 2;
 const BOUNDARY_SILENCE_MAX_HOLD_MS: u32 = 10_000;
 const WINDOWS_OUTPUT_BUFFER_MS: u32 = 60;
+const GAIN_TRANSITION_MS: u32 = 2_000;
+const GAIN_BRIDGE_MIN_DIFF: f32 = 1.0e-4;
 const OUTPUT_LONG_GAP_US: u64 = 25_000;
 const OUTPUT_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -351,17 +353,21 @@ struct ActiveTrack {
 	plan: PlanItem,
 	stream: TrackStream,
 	instance: u64,
+	start_frame: u64,
 	pushed_done: bool,
+	bridge_out: bool,
 	end_frame: Option<u64>,
 }
 
 impl ActiveTrack {
-	fn new(plan: PlanItem, stream: TrackStream, instance: u64) -> Self {
+	fn new(plan: PlanItem, stream: TrackStream, instance: u64, start_frame: u64) -> Self {
 		Self {
 			plan,
 			stream,
 			instance,
+			start_frame,
 			pushed_done: false,
+			bridge_out: false,
 			end_frame: None,
 		}
 	}
@@ -386,10 +392,20 @@ struct OverrideRange {
 	gain: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GainRamp {
+	frame: u64,
+	end_frame: u64,
+	target_gain: f32,
+	current_gain: f64,
+	factor: f64,
+}
+
 struct OutputMixer {
 	gain_events: HeapCons<GainEvent>,
 	next_event: Option<GainEvent>,
 	current_gain: f32,
+	ramp: Option<GainRamp>,
 	applied_override_generation: u64,
 	override_range: Option<OverrideRange>,
 }
@@ -400,6 +416,7 @@ impl OutputMixer {
 			gain_events,
 			next_event: None,
 			current_gain: 1.0,
+			ramp: None,
 			applied_override_generation: 0,
 			override_range: None,
 		}
@@ -409,6 +426,7 @@ impl OutputMixer {
 		self.gain_events.clear();
 		self.next_event = None;
 		self.current_gain = 1.0;
+		self.ramp = None;
 		self.applied_override_generation = 0;
 		self.override_range = None;
 	}
@@ -441,6 +459,16 @@ impl OutputMixer {
 	}
 
 	fn gain_at(&mut self, frame_index: u64) -> f32 {
+		if let Some(ramp) = self.ramp.as_mut() {
+			if frame_index >= ramp.end_frame {
+				self.current_gain = ramp.target_gain;
+				self.ramp = None;
+			} else if frame_index > ramp.frame {
+				let delta = frame_index - ramp.frame;
+				ramp.current_gain *= ramp.factor.powf(delta as f64);
+				ramp.frame = frame_index;
+			}
+		}
 		if self.next_event.is_none() {
 			self.next_event = self.gain_events.try_pop();
 		}
@@ -451,13 +479,46 @@ impl OutputMixer {
 			if self.override_range.is_some_and(|range| event.frame > range.from) {
 				self.override_range = None;
 			}
-			self.current_gain = event.gain;
+			let from_gain = sanitize_gain(
+				self
+				. ramp
+				. map(|ramp| ramp.current_gain as f32)
+				. unwrap_or(self.current_gain),
+			);
+			let target_gain = sanitize_gain(event.gain);
+			if event.ramp_frames == 0 {
+				self.current_gain = target_gain;
+				self.ramp = None;
+			} else {
+				let ramp_end = event.frame.saturating_add(event.ramp_frames);
+				if frame_index >= ramp_end {
+					self.current_gain = target_gain;
+					self.ramp = None;
+				} else {
+					let factor = (
+						(target_gain as f64 / from_gain as f64)
+						. powf(1.0 / event.ramp_frames as f64)
+					);
+					let elapsed = frame_index.saturating_sub(event.frame);
+					let current_gain = from_gain as f64 * factor.powf(elapsed as f64);
+					self.ramp = Some(GainRamp {
+						frame: frame_index,
+						end_frame: ramp_end,
+						target_gain,
+						current_gain,
+						factor,
+					});
+				}
+			}
 			self.next_event = self.gain_events.try_pop();
 		}
 		if let Some(range) = self.override_range {
 			if frame_index >= range.from && frame_index < range.until {
 				return range.gain;
 			}
+		}
+		if let Some(ramp) = self.ramp {
+			return ramp.current_gain as f32;
 		}
 		self.current_gain
 	}
@@ -1093,7 +1154,7 @@ impl AudioRuntime {
 		let Some(prepared) = self.prepared_current.take() else {
 			return false;
 		};
-		self.activate_track(prepared.plan, prepared.stream, prepared.start_ms);
+		self.activate_track(prepared.plan, prepared.stream, prepared.start_ms, 0);
 		self.priming = false;
 		self.wait_for_next = false;
 		self.current_plan = None;
@@ -1101,7 +1162,13 @@ impl AudioRuntime {
 		true
 	}
 
-	fn activate_track(&mut self, mut plan: PlanItem, stream: TrackStream, start_ms: u64) {
+	fn activate_track(
+		&mut self,
+		mut plan: PlanItem,
+		stream: TrackStream,
+		start_ms: u64,
+		ramp_frames: u64,
+	) {
 		let start_frame = self.produced_frames;
 		let gain = sanitize_gain(plan.gain);
 		plan.gain = gain;
@@ -1113,7 +1180,7 @@ impl AudioRuntime {
 		if let Some(producer) = self.gain_producer.as_mut() {
 			if (
 				producer
-				. try_push(GainEvent { frame: start_frame, gain })
+				. try_push(GainEvent { frame: start_frame, gain, ramp_frames })
 				. is_err()
 			) {
 				log::warn!("the audio gain event queue is full");
@@ -1133,9 +1200,59 @@ impl AudioRuntime {
 			duration_ms: stream.duration_ms,
 			gain,
 		});
-		self.active = Some(ActiveTrack::new(plan, stream, instance));
+		self.active = Some(ActiveTrack::new(plan, stream, instance, start_frame));
 		self.log_diag(format!(
-			"activate track queue_id={queue_id} instance={instance} start_frame={start_frame} pending_frames={pending_frames} gain={gain:.4} start_ms={start_ms} source={source}",
+			"activate track queue_id={queue_id} instance={instance} start_frame={start_frame} pending_frames={pending_frames} gain={gain:.4} ramp_frames={ramp_frames} start_ms={start_ms} source={source}",
+		));
+	}
+
+	fn next_planned_gain(&self) -> Option<f32> {
+		if let Some(prepared) = &self.prepared_next {
+			return Some(prepared.plan.gain);
+		}
+		if let Some(job) = &self.pending_next {
+			return Some(job.plan.gain);
+		}
+		self.upcoming.front().map(|item| item.gain)
+	}
+
+	fn schedule_outgoing_gain_bridge(&mut self, active: &mut ActiveTrack, end_frame: u64) {
+		let Some(next_gain) = self.next_planned_gain() else {
+			return;
+		};
+		let outgoing = sanitize_gain(active.plan.gain);
+		let incoming = sanitize_gain(next_gain);
+		if (outgoing - incoming).abs() <= GAIN_BRIDGE_MIN_DIFF {
+			return;
+		}
+		let ramp_frames = gain_transition_frames(self.output_rate);
+		let ramp_start = (
+			end_frame
+			. saturating_sub(ramp_frames)
+			. max(active.start_frame)
+		);
+		let ramp_frames = end_frame.saturating_sub(ramp_start);
+		if ramp_frames == 0 {
+			return;
+		}
+		let midpoint = ((outgoing as f64 * incoming as f64).sqrt()) as f32;
+		active.bridge_out = true;
+		if let Some(producer) = self.gain_producer.as_mut() {
+			if (
+				producer
+				. try_push(GainEvent {
+					frame: ramp_start,
+					gain: midpoint,
+					ramp_frames,
+				})
+				. is_err()
+			) {
+				log::warn!("the audio gain event queue is full");
+			}
+		}
+		self.log_diag(format!(
+			"gain bridge out queue_id={} from={outgoing:.4} to={midpoint:.4} next={incoming:.4} frames={ramp_start}..{end_frame}",
+			active.plan.queue_id,
 		));
 	}
 
@@ -1339,6 +1456,7 @@ impl AudioRuntime {
 				}
 				if let Some((instance, end_frame)) = finished {
 					self.finish_ring_track(instance, end_frame);
+					self.schedule_outgoing_gain_bridge(&mut active, end_frame);
 				}
 				if let Some(error) = failure {
 					self.active = Some(active);
@@ -1355,7 +1473,12 @@ impl AudioRuntime {
 				}) {
 					self.upcoming.pop_front();
 				}
-				self.activate_track(prepared.plan, prepared.stream, prepared.start_ms);
+				let ramp_frames = if active.bridge_out {
+					gain_transition_frames(self.output_rate)
+				} else {
+					0
+				};
+				self.activate_track(prepared.plan, prepared.stream, prepared.start_ms, ramp_frames);
 				continue;
 			}
 			if self.has_future_audio() {
@@ -1652,7 +1775,16 @@ fn create_output_stream(
 }
 
 fn ring_capacity_for(sample_rate: u32) -> usize {
-	((sample_rate as usize * 2).max(16_384) + 1) & !1
+	// Three seconds of stereo samples: enough lookahead to schedule the
+	// two-second outgoing normalization bridge before its first frame plays.
+	((sample_rate as usize * 6).max(16_384) + 1) & !1
+}
+
+fn gain_transition_frames(sample_rate: u32) -> u64 {
+	(
+		(sample_rate as u64 * GAIN_TRANSITION_MS as u64 + 500) / 1000
+	)
+	. max(1)
 }
 
 fn build_output_stream_with_ring(
@@ -2216,7 +2348,7 @@ mod tests {
 			username: String::new(),
 			password: String::new(),
 		};
-		runtime.active = Some(ActiveTrack::new(active_plan, active_stream, 1));
+		runtime.active = Some(ActiveTrack::new(active_plan, active_stream, 1, 0));
 		let mut next_plan = plan_item(2, &path_b);
 		let next_stream = TrackStream::open(&next_plan, 48_000, 0, &runtime.documents).unwrap();
 		next_plan.source = StreamSource::WebDav {
@@ -2814,13 +2946,125 @@ mod tests {
 		let shared = SharedControl::new();
 		let ring = HeapRb::<GainEvent>::new(16);
 		let (mut producer, consumer) = ring.split();
-		producer.try_push(GainEvent { frame: 0, gain: 2.0 }).unwrap();
-		producer.try_push(GainEvent { frame: 3, gain: 0.5 }).unwrap();
-		producer.try_push(GainEvent { frame: 5, gain: 1.5 }).unwrap();
+		producer
+		. try_push(GainEvent { frame: 0, gain: 2.0, ramp_frames: 0 })
+		. unwrap();
+		producer
+		. try_push(GainEvent { frame: 3, gain: 0.5, ramp_frames: 0 })
+		. unwrap();
+		producer
+		. try_push(GainEvent { frame: 5, gain: 1.5, ramp_frames: 0 })
+		. unwrap();
 		let mut mixer = OutputMixer::new(consumer);
 		mixer.begin_block(&shared, 0);
 		let gains: Vec<f32> = (0..7).map(|frame| mixer.gain_at(frame)).collect();
 		assert_eq!(gains, vec![2.0, 2.0, 2.0, 0.5, 0.5, 1.5, 1.5]);
+	}
+
+	#[test]
+	fn output_mixer_ramps_gains_in_db_with_a_geometric_midpoint() {
+		let shared = SharedControl::new();
+		let ring = HeapRb::<GainEvent>::new(16);
+		let (mut producer, consumer) = ring.split();
+		producer
+		. try_push(GainEvent { frame: 0, gain: 1.0, ramp_frames: 0 })
+		. unwrap();
+		producer
+		. try_push(GainEvent { frame: 10, gain: 2.0, ramp_frames: 8 })
+		. unwrap();
+		producer
+		. try_push(GainEvent { frame: 18, gain: 4.0, ramp_frames: 8 })
+		. unwrap();
+		let mut mixer = OutputMixer::new(consumer);
+		mixer.begin_block(&shared, 0);
+		assert!((mixer.gain_at(0) - 1.0).abs() < 1.0e-6);
+		assert!((mixer.gain_at(9) - 1.0).abs() < 1.0e-6);
+		assert!((mixer.gain_at(10) - 1.0).abs() < 1.0e-6);
+		assert!((mixer.gain_at(14) - 2.0_f32.sqrt()).abs() < 1.0e-5);
+		assert!((mixer.gain_at(18) - 2.0).abs() < 1.0e-5);
+		assert!((mixer.gain_at(22) - 8.0_f32.sqrt()).abs() < 1.0e-5);
+		assert!((mixer.gain_at(26) - 4.0).abs() < 1.0e-5);
+		assert!((mixer.gain_at(27) - 4.0).abs() < 1.0e-6);
+	}
+
+	#[test]
+	fn runtime_bridges_normalized_gains_across_a_track_boundary() {
+		let directory = tempfile::tempdir().unwrap();
+		let path_a = directory.path().join("a.wav");
+		let path_b = directory.path().join("b.wav");
+		let frames = 192_000_usize;
+		write_test_wav(&path_a, 48_000, &vec![0.25_f32; frames], &vec![0.25_f32; frames]);
+		write_test_wav(&path_b, 48_000, &vec![0.25_f32; frames], &vec![0.25_f32; frames]);
+		let (mut runtime, _signals, mut consumer, gain_consumer) = (
+			setup_test_runtime_with_gain(288_000, 48_000)
+		);
+		let stop = Arc::new(AtomicBool::new(false));
+		let ack = ack_flushes(&runtime.shared, stop.clone());
+		let mut first = plan_item(1, &path_a);
+		first.gain = 0.5;
+		let mut second = plan_item(2, &path_b);
+		second.gain = 1.0;
+		let plan = AudioPlan {
+			session: 41,
+			current: first,
+			upcoming: vec![second],
+			cycle: false,
+			start_ms: 0,
+		};
+		runtime.handle_command(AudioCommand::Load(plan));
+		for _ in 0..500 {
+			runtime.service_playback();
+			if runtime.active.is_some() && runtime.prepared_next.is_some() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(runtime.active.is_some());
+		assert!(runtime.prepared_next.is_some());
+		let total = frames * 2;
+		let mut mixer = OutputMixer::new(gain_consumer);
+		let mut output = Vec::with_capacity(total);
+		let mut played = 0_u64;
+		for _ in 0..2_000 {
+			if output.len() >= total {
+				break;
+			}
+			runtime.service_playback();
+			mixer.begin_block(&runtime.shared, played);
+			let mut popped = 0_usize;
+			for _ in 0..480 {
+				if output.len() >= total {
+					break;
+				}
+				let mut frame = [0.0_f32; 2];
+				if consumer.pop_slice(&mut frame) < 2 {
+					break;
+				}
+				let gain = mixer.gain_at(played);
+				output.push([frame[0] * gain, frame[1] * gain]);
+				played += 1;
+				popped += 1;
+			}
+			runtime.shared.played_frames.fetch_add(popped as u64, Ordering::AcqRel);
+			if popped == 0 {
+				thread::sleep(Duration::from_millis(1));
+			}
+		}
+		stop.store(true, Ordering::Release);
+		ack.join().unwrap();
+		assert_eq!(output.len(), total);
+		let midpoint = 0.5_f32.sqrt();
+		let sample = |index: usize| output[index][0];
+		assert!((sample(0) - 0.125).abs() < 0.001);
+		assert!((sample(95_999) - 0.125).abs() < 0.001);
+		assert!((sample(96_000) - 0.125).abs() < 0.001);
+		let half_out = 0.25 * (0.5 * midpoint).sqrt();
+		assert!((sample(144_000) - half_out).abs() < 0.002);
+		assert!((sample(192_000) - 0.25 * midpoint).abs() < 0.002);
+		let half_in = 0.25 * midpoint.sqrt();
+		assert!((sample(240_000) - half_in).abs() < 0.002);
+		assert!((sample(288_000) - 0.25).abs() < 0.001);
+		assert!((sample(383_999) - 0.25).abs() < 0.001);
 	}
 
 	#[test]
@@ -2829,8 +3073,12 @@ mod tests {
 		shared.set_volume(0.8);
 		let ring = HeapRb::<GainEvent>::new(16);
 		let (mut producer, consumer) = ring.split();
-		producer.try_push(GainEvent { frame: 0, gain: 1.5 }).unwrap();
-		producer.try_push(GainEvent { frame: 10, gain: 1.0 }).unwrap();
+		producer
+		. try_push(GainEvent { frame: 0, gain: 1.5, ramp_frames: 0 })
+		. unwrap();
+		producer
+		. try_push(GainEvent { frame: 10, gain: 1.0, ramp_frames: 0 })
+		. unwrap();
 		let mut mixer = OutputMixer::new(consumer);
 		mixer.begin_block(&shared, 0);
 		assert_eq!(mixer.gain_at(0), 1.5);
