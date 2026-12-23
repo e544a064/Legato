@@ -149,20 +149,34 @@ fn bridge_class<'local>(
 	Ok(JClass::from(local))
 }
 
-fn bridge_strings(
+fn bridge_string_args<'local>(
+	env: &mut JNIEnv<'local>,
+	arguments: &[&str],
+) -> Result<Vec<JString<'local>>, jni::errors::Error> {
+	let mut strings = Vec::with_capacity(arguments.len());
+	for argument in arguments {
+		strings.push(env.new_string(*argument)?);
+	}
+	Ok(strings)
+}
+
+fn bridge_jvalues<'local, 'args>(
+	strings: &'args [JString<'local>],
+) -> Vec<JValue<'local, 'args>> {
+	strings
+	. iter()
+	. map(|string| JValue::Object(string.as_ref()))
+	. collect()
+}
+
+fn bridge_string(
 	method: &str,
 	signature: &str,
 	arguments: &[&str],
 ) -> Option<String> {
 	with_java_env(|env| {
-		let mut strings = Vec::new();
-		for argument in arguments {
-			strings.push(env.new_string(*argument)?);
-		}
-		let mut values = Vec::new();
-		for string in &strings {
-			values.push(JValue::Object(string.as_ref()));
-		}
+		let strings = bridge_string_args(env, arguments)?;
+		let values = bridge_jvalues(&strings);
 		let class = bridge_class(env)?;
 		let result = env.call_static_method(&class, method, signature, &values)?;
 		let object = result.l()?;
@@ -172,20 +186,10 @@ fn bridge_strings(
 	})
 }
 
-fn bridge_string(method: &str, signature: &str, arguments: &[&str]) -> Option<String> {
-	bridge_strings(method, signature, arguments)
-}
-
 fn bridge_bool(method: &str, signature: &str, arguments: &[&str]) -> Option<bool> {
 	with_java_env(|env| {
-		let mut strings = Vec::new();
-		for argument in arguments {
-			strings.push(env.new_string(*argument)?);
-		}
-		let mut values = Vec::new();
-		for string in &strings {
-			values.push(JValue::Object(string.as_ref()));
-		}
+		let strings = bridge_string_args(env, arguments)?;
+		let values = bridge_jvalues(&strings);
 		let class = bridge_class(env)?;
 		env
 		. call_static_method(&class, method, signature, &values)?
@@ -195,14 +199,8 @@ fn bridge_bool(method: &str, signature: &str, arguments: &[&str]) -> Option<bool
 
 fn bridge_void(method: &str, signature: &str, arguments: &[&str]) -> Option<()> {
 	with_java_env(|env| {
-		let mut strings = Vec::new();
-		for argument in arguments {
-			strings.push(env.new_string(*argument)?);
-		}
-		let mut values = Vec::new();
-		for string in &strings {
-			values.push(JValue::Object(string.as_ref()));
-		}
+		let strings = bridge_string_args(env, arguments)?;
+		let values = bridge_jvalues(&strings);
 		let class = bridge_class(env)?;
 		env.call_static_method(&class, method, signature, &values)?;
 		Ok(())
@@ -287,7 +285,7 @@ impl DocumentProvider for AndroidDocuments {
 		parent_document_id: &str,
 	) -> Result<Vec<DocumentEntry>, String> {
 		let response = (
-			bridge_strings(
+			bridge_string(
 				"listDocuments",
 				"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
 				&[tree_uri, parent_document_id],
@@ -334,7 +332,7 @@ impl DocumentProvider for AndroidDocuments {
 
 	fn root_info(&self, tree_uri: &str) -> Result<DocumentInfo, String> {
 		let response = (
-			bridge_strings(
+			bridge_string(
 				"rootInfo",
 				"(Ljava/lang/String;)Ljava/lang/String;",
 				&[tree_uri],
@@ -745,11 +743,7 @@ impl AndroidUi {
 	}
 
 	fn finish_activity(&self) {
-		let _ = with_java_env(|env| {
-			let class = bridge_class(env)?;
-			env.call_static_method(&class, "finishActivity", "()V", &[])?;
-			Ok(())
-		});
+		let _ = bridge_void("finishActivity", "()V", &[]);
 	}
 
 	fn create_gpu(window: Arc<Window>) -> Result<Gpu, String> {
@@ -892,11 +886,7 @@ impl AndroidUi {
 		self.last_text_field_text.clear();
 		self.last_back_enabled = None;
 		self.text_field_from_native = false;
-		let _ = with_java_env(|env| {
-			let class = bridge_class(env)?;
-			env.call_static_method(&class, "clearTextField", "()V", &[])?;
-			Ok(())
-		});
+		let _ = bridge_void("clearTextField", "()V", &[]);
 	}
 
 	fn update_insets(&mut self) {
@@ -1059,16 +1049,7 @@ impl AndroidUi {
 		for request in requests {
 			match request {
 				PlatformRequest::PickSafFolder => {
-					let _ = with_java_env(|env| {
-						let class = bridge_class(env)?;
-						env.call_static_method(
-							&class,
-							"requestSafFolderPicker",
-							"()V",
-							&[],
-						)?;
-						Ok(())
-					});
+					let _ = bridge_void("requestSafFolderPicker", "()V", &[]);
 				}
 				PlatformRequest::PickLocalFolder => {}
 				PlatformRequest::ReadClipboard => {
@@ -1173,11 +1154,7 @@ impl AndroidUi {
 		if active {
 			let _ = bridge_void("setTextFieldInfo", "(Ljava/lang/String;)V", &[&json]);
 		} else {
-			let _ = with_java_env(|env| {
-				let class = bridge_class(env)?;
-				env.call_static_method(&class, "clearTextField", "()V", &[])?;
-				Ok(())
-			});
+			let _ = bridge_void("clearTextField", "()V", &[]);
 		}
 	}
 
