@@ -64,10 +64,14 @@ object SecretStore {
 		val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
 		val stored = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
 			Base64.encodeToString(encrypted, Base64.NO_WRAP)
-		preferences(context).edit().putString(keyName, stored).apply()
+		if (!preferences(context).edit().putString(keyName, stored).commit()) {
+			throw IllegalStateException("could not persist credential")
+		}
 	}
 
 	fun delete(context: Context, keyName: String) {
-		preferences(context).edit().remove(keyName).apply()
+		if (!preferences(context).edit().remove(keyName).commit()) {
+			throw IllegalStateException("could not delete credential")
+		}
 	}
 }

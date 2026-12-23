@@ -346,6 +346,7 @@ struct Engine {
 	settings: Settings,
 	queue: Queue,
 	passwords: HashMap<String, String>,
+	password_errors: HashMap<String, String>,
 	cache: CacheManager,
 	cache_info: CacheInfo,
 	cache_job: Option<ActiveCacheJob>,
@@ -436,6 +437,7 @@ impl Engine {
 		}
 		cache.cleanup_partials();
 		let mut passwords = HashMap::new();
+		let mut password_errors = HashMap::new();
 		for remote in &settings.remotes {
 			match config.secret_store.get(&remote_secret_key(&remote.id)) {
 				Ok(Some(password)) => {
@@ -446,6 +448,7 @@ impl Engine {
 					startup_warning.get_or_insert(
 						format!("Could not read the stored password for {}: {error}", remote.name),
 					);
+					password_errors.insert(remote.id.clone(), error);
 				}
 			}
 		}
@@ -488,6 +491,7 @@ impl Engine {
 			settings,
 			queue,
 			passwords,
+			password_errors,
 			cache,
 			cache_info: CacheInfo::default(),
 			cache_job: None,
@@ -911,6 +915,7 @@ impl Engine {
 	}
 
 	fn load_current(&mut self, start_ms: u64, status: PlaybackStatus) {
+		self.retry_failed_remote_passwords();
 		let Some(current) = self.queue.current() else {
 			return;
 		};
@@ -931,6 +936,7 @@ impl Engine {
 	}
 
 	fn send_plan_update(&mut self) {
+		self.retry_failed_remote_passwords();
 		if self.playback.status == PlaybackStatus::Stopped {
 			return;
 		}
@@ -1045,7 +1051,53 @@ impl Engine {
 		upcoming.iter().any(|entry| entry.id == current.id)
 	}
 
+	fn retry_failed_remote_passwords(&mut self) -> bool {
+		if self.password_errors.is_empty() {
+			return false;
+		}
+		let store = self.secret_store.clone();
+		let ids: Vec<String> = self.password_errors.keys().cloned().collect();
+		let mut recovered = false;
+		for id in ids {
+			match store.get(&remote_secret_key(&id)) {
+				Ok(Some(password)) => {
+					self.passwords.insert(id.clone(), password);
+					self.password_errors.remove(&id);
+					recovered = true;
+				}
+				Ok(None) => {
+					self.password_errors.remove(&id);
+					recovered = true;
+				}
+				Err(error) => {
+					self.password_errors.insert(id, error);
+				}
+			}
+		}
+		if recovered {
+			self.cache_skipped.clear();
+		}
+		recovered
+	}
+
+	fn remote_password_error(&self, server_id: &str) -> Option<String> {
+		let error = self.password_errors.get(server_id)?;
+		let name = (
+			self
+			. settings
+			. remotes
+			. iter()
+			. find(|remote| remote.id == server_id)
+			. map(|remote| remote.name.clone())
+			. unwrap_or_else(|| server_id.to_string())
+		);
+		Some(format!(
+			"Could not read the stored password for {name}: {error}",
+		))
+	}
+
 	fn refresh_cache_prefetch(&mut self) {
+		self.retry_failed_remote_passwords();
 		let slots = self.prefetch_slots();
 		if let Some(active) = &self.cache_job {
 			if active.path.is_file() {
@@ -1090,6 +1142,9 @@ impl Engine {
 			} else {
 				Some(remaining_budget)
 			};
+			if self.password_errors.contains_key(server_id) {
+				continue;
+			}
 			let password = self.passwords.get(server_id).cloned().unwrap_or_default();
 			self.cache_job_id += 1;
 			let job_id = self.cache_job_id;
@@ -1128,6 +1183,7 @@ impl Engine {
 	}
 
 	async fn handle_command(&mut self, command: Command) {
+		self.retry_failed_remote_passwords();
 		match command {
 			Command::OpenLocation(location) => {
 				self.navigate(location, true, true);
@@ -1632,9 +1688,19 @@ impl Engine {
 				return;
 			}
 			self.passwords.insert(remote_id.clone(), password);
+			self.password_errors.remove(&remote_id);
 		} else if existing.is_some() {
-			if let Ok(Some(saved)) = self.secret_store.get(&secret_key) {
-				self.passwords.insert(remote_id.clone(), saved);
+			match self.secret_store.get(&secret_key) {
+				Ok(Some(saved)) => {
+					self.passwords.insert(remote_id.clone(), saved);
+					self.password_errors.remove(&remote_id);
+				}
+				Ok(None) => {}
+				Err(error) => {
+					self.notify(NoticeKind::Error, error);
+					self.emit();
+					return;
+				}
 			}
 		}
 
@@ -1672,6 +1738,7 @@ impl Engine {
 			return;
 		}
 		self.passwords.remove(id);
+		self.password_errors.remove(id);
 		self.forget_source(SourceKey::WebDav(id.to_string()), |location| {
 			location.webdav_server_id() == Some(id)
 		});
@@ -1720,6 +1787,11 @@ impl Engine {
 		let effective_password = if !password.is_empty() {
 			password
 		} else if let Some(id) = id.as_deref() {
+			if let Some(error) = self.remote_password_error(id) {
+				self.notify(NoticeKind::Error, error);
+				self.emit();
+				return;
+			}
 			self.passwords.get(id).cloned().unwrap_or_default()
 		} else {
 			String::new()
@@ -1933,6 +2005,13 @@ impl Engine {
 					. map(|crumb| crumb.name.clone())
 					. unwrap_or_else(|| server.name.clone())
 				);
+				if let Some(error) = self.remote_password_error(server_id) {
+					return LocationDescription {
+						title,
+						breadcrumbs,
+						prepared: Err(error),
+					};
+				}
 				let request = ListRequest::WebDav {
 					server_id: server_id.clone(),
 					url: url.clone(),

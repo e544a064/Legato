@@ -415,6 +415,12 @@ impl legato_engine::secrets::SecretStore for AndroidSecretStore {
 			Ok(Some(stored.to_string()))
 		} else if value == "0" {
 			Ok(None)
+		} else if let Some(detail) = value.strip_prefix('2') {
+			if detail.is_empty() {
+				Err("could not read the credential store".to_string())
+			} else {
+				Err(format!("could not read the credential store: {detail}"))
+			}
 		} else {
 			Err("could not read the credential store".to_string())
 		}

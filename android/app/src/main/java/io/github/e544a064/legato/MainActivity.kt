@@ -9,6 +9,7 @@ import android.os.Bundle
 
 class MainActivity : NativeActivity() {
 	override fun onCreate(savedInstanceState: Bundle?) {
+		LegatoBridge.attachContext(applicationContext)
 		super.onCreate(savedInstanceState)
 		LegatoBridge.attachActivity(this)
 		if (

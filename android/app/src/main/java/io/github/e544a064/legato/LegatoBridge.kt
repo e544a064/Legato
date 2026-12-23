@@ -145,6 +145,11 @@ object LegatoBridge {
 	}
 
 	@JvmStatic
+	fun attachContext(context: Context) {
+		appContext = context.applicationContext
+	}
+
+	@JvmStatic
 	fun setBackCallbackEnabled(enabled: Boolean) {
 		mainHandler.post {
 			backCallbackEnabled = enabled
@@ -625,12 +630,13 @@ object LegatoBridge {
 
 	@JvmStatic
 	fun secretGet(key: String): String {
-		val context = context() ?: return "0"
+		val context = context() ?: return "2context unavailable"
 		return try {
 			val value = SecretStore.get(context, key)
 			if (value == null) "0" else "1$value"
-		} catch (_: Exception) {
-			"0"
+		} catch (error: Exception) {
+			val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+			"2$detail"
 		}
 	}
 

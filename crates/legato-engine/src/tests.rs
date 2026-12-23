@@ -140,9 +140,49 @@ struct TestEngine {
 	handle: EngineHandle,
 	audio: FakeAudio,
 	signals: tokio::sync::mpsc::UnboundedSender<Signal>,
-	secrets: Arc<MemorySecretStore>,
+	secrets: Arc<dyn SecretStore>,
 	data_dir: PathBuf,
 	cache_dir: PathBuf,
+}
+
+struct FlakySecretStore {
+	inner: MemorySecretStore,
+	failures: AtomicU32,
+	gets: AtomicU32,
+}
+
+impl FlakySecretStore {
+	fn new(inner: MemorySecretStore, failures: u32) -> Self {
+		Self {
+			inner,
+			failures: AtomicU32::new(failures),
+			gets: AtomicU32::new(0),
+		}
+	}
+
+	fn gets(&self) -> u32 {
+		self.gets.load(Ordering::Acquire)
+	}
+}
+
+impl SecretStore for FlakySecretStore {
+	fn get(&self, key: &str) -> Result<Option<String>, String> {
+		self.gets.fetch_add(1, Ordering::AcqRel);
+		let remaining = self.failures.load(Ordering::Acquire);
+		if remaining > 0 {
+			self.failures.store(remaining - 1, Ordering::Release);
+			return Err("credential store context unavailable".to_string());
+		}
+		self.inner.get(key)
+	}
+
+	fn set(&self, key: &str, value: &str) -> Result<(), String> {
+		self.inner.set(key, value)
+	}
+
+	fn delete(&self, key: &str) -> Result<(), String> {
+		self.inner.delete(key)
+	}
 }
 
 impl TestEngine {
@@ -156,13 +196,30 @@ impl TestEngine {
 		Self::start_at_with_documents(data_dir, cache_dir, None)
 	}
 
+	fn start_with_secrets_at(
+		data_dir: PathBuf,
+		cache_dir: PathBuf,
+		secrets: Arc<dyn SecretStore>,
+	) -> Self {
+		Self::start_with_store_and_documents(data_dir, cache_dir, secrets, None)
+	}
+
 	fn start_at_with_documents(
 		data_dir: PathBuf,
 		cache_dir: PathBuf,
 		documents: Option<Arc<dyn DocumentProvider>>,
 	) -> Self {
+		let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+		Self::start_with_store_and_documents(data_dir, cache_dir, secrets, documents)
+	}
+
+	fn start_with_store_and_documents(
+		data_dir: PathBuf,
+		cache_dir: PathBuf,
+		secrets: Arc<dyn SecretStore>,
+		documents: Option<Arc<dyn DocumentProvider>>,
+	) -> Self {
 		let audio = FakeAudio::new();
-		let secrets = Arc::new(MemorySecretStore::new());
 		let config = EngineConfig::for_tests(data_dir.clone(), cache_dir.clone(), secrets.clone());
 		let config = match documents {
 			Some(documents) => config.with_documents(documents),
@@ -1616,6 +1673,66 @@ fn webdav_koofr_style_browse_stream_decode_cache_and_secret_storage() {
 		!snapshot.explorer.loading && snapshot.explorer.error.is_some()
 	});
 	assert!(snapshot.explorer.error.as_ref().unwrap().contains("rejected"));
+}
+
+#[test]
+fn webdav_password_retries_after_transient_secret_store_failure() {
+	let wav = wav_bytes(48_000, 480, 0.25);
+	let server = start_webdav_server(wav);
+	let temp = tempfile::tempdir().unwrap();
+	let first = TestEngine::start(&temp);
+	let data_dir = first.data_dir.clone();
+	let cache_dir = first.cache_dir.clone();
+	first.send(Command::SaveRemote {
+		id: None,
+		name: "Fallen".to_string(),
+		url: server.base_url.clone(),
+		folder: "Music".to_string(),
+		username: "user".to_string(),
+		password: "secret".to_string(),
+	});
+	let snapshot = first.wait_for("remote saved", |snapshot| snapshot.settings.remotes.len() == 1);
+	let remote_id = snapshot.settings.remotes[0].id.clone();
+	let key = remote_secret_key(&remote_id);
+	let stored = first.secrets.get(&key).unwrap().unwrap();
+	first.shutdown();
+	std::thread::sleep(Duration::from_millis(60));
+
+	let flaky = Arc::new(FlakySecretStore::new(
+		MemorySecretStore::with_entry(&key, &stored),
+		3,
+	));
+	let engine = (
+		TestEngine::start_with_secrets_at(data_dir, cache_dir, flaky.clone())
+	);
+	// First retry (the first browse command) still fails after the startup attempt.
+	engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
+		server_id: remote_id.clone(),
+		url: server.music_url.clone(),
+		crumbs: Vec::new(),
+	}));
+	let snapshot = engine.wait_for("credential error reported", |snapshot| {
+		!snapshot.explorer.loading && snapshot.explorer.error.is_some()
+	});
+	let error = snapshot.explorer.error.clone().unwrap();
+	assert!(error.contains("Could not read the stored password"), "{error}");
+	assert!(!error.contains("401"), "must not fall back to an empty password: {error}");
+
+	// The next attempt reloads the password without restarting the app.
+	engine.send(Command::OpenLocation(ExplorerLocation::WebDav {
+		server_id: remote_id.clone(),
+		url: server.music_url.clone(),
+		crumbs: Vec::new(),
+	}));
+	let snapshot = engine.wait_for("webdav listing after credential retry", |snapshot| {
+		!snapshot.explorer.loading
+		&& snapshot.explorer.error.is_none()
+		&& snapshot.explorer.entries.len() == 1
+	});
+	assert_eq!(snapshot.explorer.title, "Fallen");
+	assert_eq!(snapshot.explorer.entries[0].name, "Track One.wav");
+	assert_eq!(flaky.gets(), 4);
+	engine.shutdown();
 }
 
 #[test]

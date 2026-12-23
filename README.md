@@ -29,7 +29,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
   - Audio: choose the output device from the system's available devices and toggle **Normalize track loudness**.
   - Storage: cache usage, cache limit (256 MB to 4 GB), and cache folder.
 - **Persistence.** Settings, queue, current selection, shuffle/repeat modes, volume and active output device are stored in the platform data directory. Restoring the app does not start playback automatically.
-- **Credentials.** WebDAV passwords are stored only in the operating system credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux, Android Keystore), never in `settings.json` or in UI snapshots.
+- **Credentials.** WebDAV passwords are stored only in the operating system credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux, Android Keystore), never in `settings.json` or in UI snapshots. On Android the application context is set before native startup; credential-read failures are distinguished from missing passwords, retried when WebDAV is used, and credential changes are committed synchronously.
 
 ### Deliberately not in v0.1
 
