@@ -371,37 +371,8 @@ impl Ui {
 	// WebDAV connections
 	// ------------------------------------------------------------------
 
-	fn draw_connections_tab(&mut self, snapshot: &Arc<AppSnapshot>, origin: (f32, f32, f32)) {
-		let (x, mut y, width) = origin;
-		let description = "Connect a WebDAV server to stream music without downloading it first. Played tracks are cached locally for faster replay. Add a folder to expose only that part of the server. Koofr works with the preset below and an app password.";
-		let description_h = self.draw_wrapped(
-			x,
-			y,
-			width,
-			description,
-			style(13.5, w400(), theme::TEXT_SECONDARY),
-			Align::Left,
-		);
-		y += description_h + 14.0;
-
-		let new_label = "New connection";
-		let koofr_label = "Set up Koofr";
-		let new_w = self.painter.measure_text(new_label, 13.5, w600()) + 56.0;
-		let koofr_w = self.painter.measure_text(koofr_label, 13.5, w500()) + 56.0;
-		self.draw_primary_button(
-			Rect::new(x, y, new_w, 42.0),
-			new_label,
-			Some(Icon::Plus),
-			Action::NewRemote,
-		);
-		self.draw_secondary_button(
-			Rect::new(x + new_w + 10.0, y, koofr_w, 42.0),
-			koofr_label,
-			Some(Icon::Cloud),
-			Some(Action::KoofrPreset),
-		);
-		y += 42.0 + 16.0;
-
+	fn draw_remote_form_card(&mut self, x: f32, y: f32, width: f32) -> f32 {
+		let mut y = y;
 		let form_progress = (
 			self
 			. back_progress_matching(|target| matches!(target, BackTarget::RemoteForm))
@@ -583,6 +554,41 @@ impl Ui {
 		if form_progress.is_some() {
 			self.painter.pop_layer();
 		}
+		y
+	}
+
+	fn draw_connections_tab(&mut self, snapshot: &Arc<AppSnapshot>, origin: (f32, f32, f32)) {
+		let (x, mut y, width) = origin;
+		let description = "Connect a WebDAV server to stream music without downloading it first. Played tracks are cached locally for faster replay. Add a folder to expose only that part of the server. Koofr works with the preset below and an app password.";
+		let description_h = self.draw_wrapped(
+			x,
+			y,
+			width,
+			description,
+			style(13.5, w400(), theme::TEXT_SECONDARY),
+			Align::Left,
+		);
+		y += description_h + 14.0;
+
+		let new_label = "New connection";
+		let koofr_label = "Set up Koofr";
+		let new_w = self.painter.measure_text(new_label, 13.5, w600()) + 56.0;
+		let koofr_w = self.painter.measure_text(koofr_label, 13.5, w500()) + 56.0;
+		self.draw_primary_button(
+			Rect::new(x, y, new_w, 42.0),
+			new_label,
+			Some(Icon::Plus),
+			Action::NewRemote,
+		);
+		self.draw_secondary_button(
+			Rect::new(x + new_w + 10.0, y, koofr_w, 42.0),
+			koofr_label,
+			Some(Icon::Cloud),
+			Some(Action::KoofrPreset),
+		);
+		y += 42.0 + 16.0;
+
+		y = self.draw_remote_form_card(x, y, width);
 
 		self.painter.text_in(
 			Rect::new(x, y, width, 24.0),
