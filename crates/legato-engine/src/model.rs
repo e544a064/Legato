@@ -527,6 +527,8 @@ pub struct ExplorerSnapshot {
 	pub can_go_back: bool,
 	pub can_go_forward: bool,
 	pub back_location: Option<ExplorerLocation>,
+	/// Increments whenever a new explorer load starts or the explorer resets.
+	pub sequence: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

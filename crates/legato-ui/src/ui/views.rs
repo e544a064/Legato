@@ -3,6 +3,14 @@ use std::time::Instant;
 
 use legato_engine::model::{AppSnapshot, ExplorerLocation, Notice, NoticeKind};
 
+use super::forward::{
+	BACKWARD_DIRECTION,
+	PreviewState,
+	loading_indicator_fade,
+	loading_indicator_offset,
+	transition_layer_offsets,
+	transition_scales,
+};
 use super::{
 	Action,
 	ActiveInteraction,
@@ -42,16 +50,11 @@ const CONTEXT_MENU_ITEM_HEIGHT: f32 = 36.0;
 const OVERLAY_OCCLUDER_MARGIN: f32 = 7.0;
 
 #[derive(Clone, Debug)]
-struct ViewPreview {
-	view: MainView,
-	explorer: Option<CachedExplorerView>,
-}
-
-#[derive(Clone, Debug)]
-struct BackViewTransition {
+struct ViewTransition {
 	progress: f32,
-	incoming: ViewPreview,
-	outgoing: ViewPreview,
+	direction: f32,
+	incoming: PreviewState,
+	outgoing: PreviewState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +80,7 @@ impl Ui {
 		let now = Instant::now();
 		self.advance_touch(now);
 		self.advance_back_gesture(now);
+		self.advance_forward_transition(now);
 		let snapshot = self.snapshot.clone();
 		let scale = self.scale_factor.max(0.25) as f32;
 		let width = width_px as f32 / scale;
@@ -144,8 +148,15 @@ impl Ui {
 		if !layout.mobile {
 			self.draw_sidebar(&layout, &snapshot);
 		}
-		if let Some(transition) = self.back_view_transition() {
-			self.draw_back_view_transition(&layout, &snapshot, &transition);
+		if let Some(transition) = self.view_transition() {
+			self.draw_view_transition(&layout, &transition);
+		} else if let Some(preview) = (
+			self
+			. forward_pending
+			. as_ref()
+			. map(|pending| pending.outgoing.clone())
+		) {
+			self.draw_view_preview(&layout, &preview);
 		} else if (
 			self.view == MainView::Explorer
 			&& self.active_held_explorer_view().is_some()
@@ -166,6 +177,7 @@ impl Ui {
 				MainView::Settings => self.draw_settings_view(&layout, &snapshot),
 			}
 		}
+		self.draw_forward_loading_indicator(&layout, now);
 		if layout.mobile {
 			self.draw_mobile_player(&layout, &snapshot);
 			self.draw_mobile_nav(&layout);
@@ -185,8 +197,22 @@ impl Ui {
 		self.painter.paint(device, queue, encoder, target);
 	}
 
-	fn back_view_transition(&self) -> Option<BackViewTransition> {
+	fn view_transition(&self) -> Option<ViewTransition> {
+		if let Some(transition) = self.back_view_transition() {
+			return Some(transition);
+		}
+		let animation = self.forward_animation.as_ref()?;
+		Some(ViewTransition {
+			progress: animation.progress,
+			direction: animation.direction,
+			incoming: animation.incoming.clone(),
+			outgoing: animation.outgoing.clone(),
+		})
+	}
+
+	fn back_view_transition(&self) -> Option<ViewTransition> {
 		let gesture = self.back_gesture.as_ref()?;
+		let progress = gesture.progress;
 		let (incoming_view, outgoing_view) = match &gesture.target {
 			BackTarget::ExplorerBack { .. } => (MainView::Explorer, MainView::Explorer),
 			BackTarget::ExplorerToSources => (MainView::Sources, MainView::Explorer),
@@ -194,65 +220,85 @@ impl Ui {
 			BackTarget::SettingsToQueue => (MainView::Queue, MainView::Settings),
 			_ => return None,
 		};
+		let outgoing = self.capture_preview(outgoing_view);
 		let incoming = match &gesture.target {
 			BackTarget::ExplorerBack { .. } => {
-				let preview = gesture.explorer_preview.clone()?;
-				ViewPreview {
-					view: incoming_view,
-					explorer: Some(preview),
-				}
+				let preview = gesture.explorer_preview.as_ref()?;
+				self.preview_with_cached_explorer(preview)
 			}
-			_ => ViewPreview {
-				view: incoming_view,
-				explorer: None,
-			},
+			_ => self.capture_preview(incoming_view),
 		};
-		Some(BackViewTransition {
-			progress: gesture.progress,
+		Some(ViewTransition {
+			progress,
+			direction: BACKWARD_DIRECTION,
 			incoming,
-			outgoing: ViewPreview {
-				view: outgoing_view,
-				explorer: None,
-			},
+			outgoing,
 		})
 	}
 
-	fn draw_back_view_transition(
-		&mut self,
-		layout: &Layout,
-		snapshot: &Arc<AppSnapshot>,
-		transition: &BackViewTransition,
-	) {
+	fn draw_view_transition(&mut self, layout: &Layout, transition: &ViewTransition) {
 		let progress = transition.progress.clamp(0.0, 1.0);
 		let main = layout.main;
 		if main.w <= 20.0 || main.h <= 20.0 {
 			return;
 		}
 		let pivot = (main.x + main.w * 0.5, main.y + main.h * 0.5);
+		let (outgoing_offset, incoming_offset) = (
+			transition_layer_offsets(progress, transition.direction, main.w)
+		);
+		let (outgoing_scale, incoming_scale) = transition_scales(progress);
 		self.painter.push_clip(main);
 		if progress > 0.001 {
-			let offset_x = -0.08 * main.w * (1.0 - progress);
-			let scale = 0.94 + 0.06 * progress;
-			self.painter.push_layer(offset_x, 0.0, scale, pivot, progress);
-			self.draw_view_preview(layout, snapshot, &transition.incoming);
+			self.painter.push_layer(
+				incoming_offset,
+				0.0,
+				incoming_scale,
+				pivot,
+				progress,
+			);
+			self.draw_view_preview(layout, &transition.incoming);
 			self.painter.pop_layer();
 		}
 		if progress < 0.999 {
-			let offset_x = 0.28 * main.w * progress;
-			let scale = 1.0 - 0.06 * progress;
-			self.painter.push_layer(offset_x, 0.0, scale, pivot, 1.0 - progress);
-			self.draw_view_preview(layout, snapshot, &transition.outgoing);
+			self.painter.push_layer(
+				outgoing_offset,
+				0.0,
+				outgoing_scale,
+				pivot,
+				1.0 - progress,
+			);
+			self.draw_view_preview(layout, &transition.outgoing);
 			self.painter.pop_layer();
 		}
 		self.painter.pop_clip();
 	}
 
-	fn draw_view_preview(
-		&mut self,
-		layout: &Layout,
-		snapshot: &Arc<AppSnapshot>,
-		preview: &ViewPreview,
-	) {
+	fn draw_forward_loading_indicator(&mut self, layout: &Layout, now: Instant) {
+		let Some(pending) = self.forward_pending.as_ref() else {
+			return;
+		};
+		let elapsed_ms = now.saturating_duration_since(pending.started).as_secs_f32() * 1000.0;
+		let fade = loading_indicator_fade(elapsed_ms);
+		if fade <= 0.001 {
+			return;
+		}
+		let main = layout.main;
+		if main.w <= 40.0 {
+			return;
+		}
+		let track = Rect::new(main.x + 16.0, main.y + 8.0, (main.w - 32.0).max(10.0), 2.0);
+		self.painter.rounded_rect(track, 1.0, Color::alpha(0xffffff, 0.06 * fade));
+		let segment_width = (track.w * 0.28).max(24.0).min(track.w);
+		let offset = loading_indicator_offset(elapsed_ms, track.w, segment_width);
+		let segment = Rect::new(track.x + offset, track.y, segment_width, track.h);
+		self.painter.rounded_rect(
+			segment,
+			1.0,
+			theme::ACCENT_BRIGHT.with_alpha(0.9 * fade),
+		);
+	}
+
+	fn draw_view_preview(&mut self, layout: &Layout, preview: &PreviewState) {
 		let saved_view = self.view;
 		let saved_hotspots = std::mem::take(&mut self.hotspots);
 		let saved_scroll_areas = std::mem::take(&mut self.scroll_areas);
@@ -273,18 +319,13 @@ impl Ui {
 		let saved_volume_rect = self.volume_rect;
 
 		self.view = preview.view;
-		if let Some(cached) = &preview.explorer {
-			self.explorer_scroll = cached.scroll;
-			self.explorer_selected = None;
-		}
-		let draw_snapshot = match &preview.explorer {
-			Some(cached) => {
-				let mut copy = (**snapshot).clone();
-				copy.explorer = cached.explorer.clone();
-				Arc::new(copy)
-			}
-			None => snapshot.clone(),
-		};
+		self.sidebar_scroll = preview.sidebar_scroll;
+		self.sources_scroll = preview.sources_scroll;
+		self.explorer_scroll = preview.explorer_scroll;
+		self.queue_scroll = preview.queue_scroll;
+		self.settings_scroll = preview.settings_scroll;
+		self.explorer_selected = preview.explorer_selected;
+		let draw_snapshot = preview.snapshot.clone();
 		match preview.view {
 			MainView::Queue => self.draw_queue_view(layout, &draw_snapshot),
 			MainView::Sources => self.draw_sources_view(layout, &draw_snapshot),

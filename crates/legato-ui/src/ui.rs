@@ -18,6 +18,7 @@ use legato_engine::model::{
 use crate::paint::{Align, Painter, Rect};
 
 mod back;
+mod forward;
 mod views;
 
 pub(crate) use back::{BackGesture, BackTarget, CachedExplorerView};
@@ -524,6 +525,8 @@ pub struct Ui {
 	pub(crate) context_menu: Option<ContextMenu>,
 	pub(crate) queue_menu: Option<QueueMenu>,
 	pub(crate) back_gesture: Option<BackGesture>,
+	pub(crate) forward_pending: Option<forward::PendingForward>,
+	pub(crate) forward_animation: Option<forward::ForwardAnimation>,
 	pub(crate) explorer_view_cache: Vec<CachedExplorerView>,
 	pub(crate) held_explorer_preview: Option<CachedExplorerView>,
 	pub(crate) back_exit_requested: bool,
@@ -730,6 +733,8 @@ impl Ui {
 			context_menu: None,
 			queue_menu: None,
 			back_gesture: None,
+			forward_pending: None,
+			forward_animation: None,
 			explorer_view_cache: Vec::new(),
 			held_explorer_preview: None,
 			back_exit_requested: false,
@@ -872,6 +877,7 @@ impl Ui {
 		if self.clear_queue_confirm && clear_queue_prompt(&self.snapshot).is_none() {
 			self.clear_queue_confirm = false;
 		}
+		self.update_forward_navigation();
 	}
 
 	fn remember_explorer_scroll(&mut self) {
@@ -915,6 +921,8 @@ impl Ui {
 		self.snapshot.playback.status == PlaybackStatus::Playing
 		|| self.focused.is_some()
 		|| self.back_gesture.is_some()
+		|| self.forward_pending.is_some()
+		|| self.forward_animation.is_some()
 		|| self.active.is_some()
 		|| self.touch_pending.is_some()
 		|| self.touch_inertia.is_some()
@@ -968,6 +976,9 @@ impl Ui {
 			if let UiInput::Touch { phase: TouchPhase::Moved, x, .. } = &input {
 				self.back_gesture_touch_moved(*x);
 			}
+			return;
+		}
+		if self.forward_transition_active() {
 			return;
 		}
 		match input {
@@ -1101,6 +1112,9 @@ impl Ui {
 	}
 
 	pub fn handle_back(&mut self) -> bool {
+		if self.forward_transition_active() {
+			return true;
+		}
 		let target = self.back_target();
 		self.apply_back_target(target)
 	}
@@ -1462,6 +1476,17 @@ impl Ui {
 				&& matches!(self.back_target(), BackTarget::ExplorerBack { .. })
 			) {
 				self.begin_back_commit();
+				return;
+			}
+			if button == UiMouseButton::Forward {
+				if self.snapshot.explorer.can_go_forward {
+					self.begin_forward_navigation(
+						Some(command),
+						MainView::Explorer,
+						None,
+						forward::FORWARD_DIRECTION,
+					);
+				}
 				return;
 			}
 			self.pending_explorer_reveal = None;
@@ -2169,10 +2194,13 @@ impl Ui {
 			return;
 		};
 		if let Some(location) = entry.location {
-			self.switch_main_view(MainView::Explorer);
-			self.explorer_selected = None;
-			self.explorer_scroll = 0.0;
-			self.engine.send(Command::OpenLocation(location));
+			let direction = self.forward_direction_for_target(&location);
+			self.begin_forward_navigation(
+				Some(Command::OpenLocation(location)),
+				MainView::Explorer,
+				None,
+				direction,
+			);
 		} else if let Some(track) = entry.track {
 			self.engine.send(Command::PlayNow { track });
 		}
@@ -2190,13 +2218,6 @@ impl Ui {
 
 	fn show_sources(&mut self) {
 		self.switch_main_view(MainView::Sources);
-	}
-
-	fn show_explorer(&mut self) {
-		self.switch_main_view(MainView::Explorer);
-		self.explorer_scroll = self.snapshot.explorer.location.as_ref().map_or(0.0, |location| {
-			self.explorer_scroll_memory.restore_scroll(location)
-		});
 	}
 
 	fn record_track_confirmation(&mut self, track_id: &str, action: TrackMenuAction) {
@@ -2292,12 +2313,15 @@ impl Ui {
 			Action::ShowQueue => self.show_queue(),
 			Action::ShowSources => self.show_sources(),
 			Action::OpenSafRoot { root_id } => {
-				self.show_explorer();
-				self.explorer_selected = None;
-				self.engine.send(Command::OpenSource(ExplorerLocation::Saf {
-					root_id,
-					segments: Vec::new(),
-				}));
+				self.begin_forward_navigation(
+					Some(Command::OpenSource(ExplorerLocation::Saf {
+						root_id,
+						segments: Vec::new(),
+					})),
+					MainView::Explorer,
+					None,
+					forward::FORWARD_DIRECTION,
+				);
 			}
 			Action::PickSafFolder => {
 				self.platform_requests.push(PlatformRequest::PickSafFolder);
@@ -2309,12 +2333,15 @@ impl Ui {
 				self.engine.send(Command::RemoveSafRoot { id });
 			}
 			Action::OpenLocalRoot { root_id } => {
-				self.show_explorer();
-				self.explorer_selected = None;
-				self.engine.send(Command::OpenSource(ExplorerLocation::Local {
-					root_id,
-					relative: String::new(),
-				}));
+				self.begin_forward_navigation(
+					Some(Command::OpenSource(ExplorerLocation::Local {
+						root_id,
+						relative: String::new(),
+					})),
+					MainView::Explorer,
+					None,
+					forward::FORWARD_DIRECTION,
+				);
 			}
 			Action::OpenRemote { server_id } => {
 				let Some(remote) = (
@@ -2328,17 +2355,20 @@ impl Ui {
 				) else {
 					return;
 				};
-				self.show_explorer();
-				self.explorer_selected = None;
 				let root_url = remote.root_url().unwrap_or_else(|_| remote.url.clone());
-				self.engine.send(Command::OpenSource(ExplorerLocation::WebDav {
-					url: root_url.clone(),
-					crumbs: vec![legato_engine::model::Crumb {
-						name: remote.name.clone(),
-						url: root_url,
-					}],
-					server_id,
-				}));
+				self.begin_forward_navigation(
+					Some(Command::OpenSource(ExplorerLocation::WebDav {
+						url: root_url.clone(),
+						crumbs: vec![legato_engine::model::Crumb {
+							name: remote.name.clone(),
+							url: root_url,
+						}],
+						server_id,
+					})),
+					MainView::Explorer,
+					None,
+					forward::FORWARD_DIRECTION,
+				);
 			}
 			Action::ShowSettings { tab } => self.open_settings(tab),
 			Action::SidebarAddLocal => {
@@ -2368,18 +2398,27 @@ impl Ui {
 				}
 			}
 			Action::Forward => {
-				self.pending_explorer_reveal = None;
-				self.engine.send(Command::GoForward);
+				if self.view == MainView::Explorer && self.snapshot.explorer.can_go_forward {
+					self.begin_forward_navigation(
+						Some(Command::GoForward),
+						MainView::Explorer,
+						None,
+						forward::FORWARD_DIRECTION,
+					);
+				}
 			}
 			Action::Refresh => {
 				self.pending_explorer_reveal = None;
 				self.engine.send(Command::RefreshExplorer);
 			}
 			Action::OpenFolder(location) => {
-				self.switch_main_view(MainView::Explorer);
-				self.explorer_selected = None;
-				self.explorer_scroll = 0.0;
-				self.engine.send(Command::OpenLocation(location));
+				let direction = self.forward_direction_for_target(&location);
+				self.begin_forward_navigation(
+					Some(Command::OpenLocation(location)),
+					MainView::Explorer,
+					None,
+					direction,
+				);
 			}
 			Action::SelectExplorer(index) => {
 				self.explorer_selected = Some(index);
@@ -2491,16 +2530,20 @@ impl Ui {
 					&& !self.snapshot.explorer.loading
 					&& self.snapshot.explorer.error.is_none()
 				);
-				self.show_explorer();
-				self.explorer_selected = None;
-				self.pending_explorer_reveal = Some(PendingExplorerReveal {
-					location: location.clone(),
-					track_id: track.id,
-				});
-				if !already_loaded {
-					self.explorer_scroll = 0.0;
-					self.engine.send(Command::OpenLocation(location));
-				}
+				let command = if already_loaded {
+					None
+				} else {
+					Some(Command::OpenLocation(location.clone()))
+				};
+				self.begin_forward_navigation(
+					command,
+					MainView::Explorer,
+					Some(PendingExplorerReveal {
+						location,
+						track_id: track.id,
+					}),
+					forward::FORWARD_DIRECTION,
+				);
 			}
 			Action::ShowQueueMenu(queue_id) => {
 				if self.snapshot.queue.items.iter().any(|entry| entry.id == queue_id) {

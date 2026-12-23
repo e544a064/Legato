@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use legato_engine::model::{AppSnapshot, ExplorerLocation, ExplorerSnapshot};
 
-use super::{MainView, Ui, source_exists};
+use super::{MainView, Ui, forward, source_exists};
 
 const BACK_COMMIT_MS: f32 = 160.0;
 const BACK_CANCEL_MS: f32 = 180.0;
@@ -151,6 +151,9 @@ impl Ui {
 		touch_x: Option<f32>,
 		swipe_edge: i32,
 	) {
+		if self.forward_transition_active() {
+			return;
+		}
 		let target = self.back_target();
 		self.prepare_for_back_gesture();
 		if matches!(target, BackTarget::Exit) {
@@ -204,6 +207,9 @@ impl Ui {
 	}
 
 	pub fn begin_back_commit(&mut self) -> bool {
+		if self.forward_transition_active() {
+			return true;
+		}
 		if self.back_gesture.is_some() {
 			return self.commit_back_gesture();
 		}
@@ -212,6 +218,9 @@ impl Ui {
 	}
 
 	pub(crate) fn begin_back_target(&mut self, target: BackTarget) -> bool {
+		if self.forward_transition_active() {
+			return true;
+		}
 		if self.back_gesture.is_some() {
 			return self.commit_back_gesture();
 		}
@@ -319,6 +328,10 @@ impl Ui {
 
 	pub fn back_animation_active(&self) -> bool {
 		self.back_gesture.is_some()
+		|| self.forward_animation.is_some()
+		|| self.forward_pending.as_ref().is_some_and(|pending| {
+			pending.started.elapsed().as_secs_f32() * 1000.0 >= forward::FORWARD_LOADING_DELAY_MS
+		})
 	}
 
 	pub(crate) fn back_progress_matching(

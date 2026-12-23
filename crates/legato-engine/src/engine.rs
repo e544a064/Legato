@@ -599,6 +599,7 @@ impl Engine {
 				can_go_back: !self.back_stack.is_empty(),
 				can_go_forward: !self.forward_stack.is_empty(),
 				back_location: self.back_stack.last().cloned(),
+				sequence: self.explorer_seq,
 			},
 			settings: self.settings.clone(),
 			audio_devices: self.audio_devices.clone(),
