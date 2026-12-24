@@ -1320,9 +1320,7 @@ impl Ui {
 		self.pointer = (x, y);
 		self.pointer_inside = false;
 		self.set_hovered_id(None);
-		self.touch_inertia = None;
-		self.touch_scroll = None;
-		self.touch_scrollbar = None;
+		self.clear_touch_gestures();
 		self.cancel_autoscroll();
 		self.clear_overscroll();
 		let hotspot = self.topmost_hotspot(x, y).cloned();
@@ -1540,11 +1538,15 @@ impl Ui {
 		}
 	}
 
-	fn touch_cancelled(&mut self) {
+	fn clear_touch_gestures(&mut self) {
 		self.touch_pending = None;
 		self.touch_scroll = None;
 		self.touch_scrollbar = None;
 		self.touch_inertia = None;
+	}
+
+	fn touch_cancelled(&mut self) {
+		self.clear_touch_gestures();
 		self.active = None;
 		self.clear_overscroll();
 		self.pointer_inside = false;
@@ -2028,9 +2030,7 @@ impl Ui {
 			thumb_height * 0.5
 		};
 		self.clear_overscroll();
-		self.touch_pending = None;
-		self.touch_scroll = None;
-		self.touch_inertia = None;
+		self.clear_touch_gestures();
 		self.active = Some(ActiveInteraction::ScrollbarDrag {
 			target,
 			track_y: scrollbar.track.y,
@@ -2077,10 +2077,7 @@ impl Ui {
 			return;
 		}
 		self.clear_overscroll();
-		self.touch_pending = None;
-		self.touch_scroll = None;
-		self.touch_scrollbar = None;
-		self.touch_inertia = None;
+		self.clear_touch_gestures();
 		self.active = None;
 		self.text_menu = None;
 		self.queue_menu = None;
