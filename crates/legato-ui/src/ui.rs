@@ -2579,6 +2579,21 @@ impl Ui {
 		self.switch_main_view(MainView::Sources);
 	}
 
+	fn navigate_main_tab(&mut self, view: MainView, settings_tab: Option<SettingsTab>) {
+		if self.begin_tab_slide(view, settings_tab) {
+			return;
+		}
+		match view {
+			MainView::Queue => self.show_queue(),
+			MainView::Sources => self.show_sources(),
+			MainView::Settings => {
+				let tab = settings_tab.unwrap_or(self.settings_tab);
+				self.open_settings(tab);
+			}
+			MainView::Explorer => {}
+		}
+	}
+
 	fn record_track_confirmation(&mut self, track_id: &str, action: TrackMenuAction) {
 		self
 		. queue_feedback
@@ -2669,8 +2684,8 @@ impl Ui {
 
 	fn perform_action(&mut self, action: Action) {
 		match action {
-			Action::ShowQueue => self.show_queue(),
-			Action::ShowSources => self.show_sources(),
+			Action::ShowQueue => self.navigate_main_tab(MainView::Queue, None),
+			Action::ShowSources => self.navigate_main_tab(MainView::Sources, None),
 			Action::OpenSafRoot { root_id } => {
 				self.begin_forward_navigation(
 					Some(Command::OpenSource(ExplorerLocation::Saf {
@@ -2729,7 +2744,9 @@ impl Ui {
 					forward::FORWARD_DIRECTION,
 				);
 			}
-			Action::ShowSettings { tab } => self.open_settings(tab),
+			Action::ShowSettings { tab } => {
+				self.navigate_main_tab(MainView::Settings, Some(tab));
+			}
 			Action::SidebarAddLocal => {
 				self.open_settings(SettingsTab::Folders);
 				self.activate_text_field(Field::AddFolder);

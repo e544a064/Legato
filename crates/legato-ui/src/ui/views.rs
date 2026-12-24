@@ -6,8 +6,10 @@ use legato_engine::model::{AppSnapshot, ExplorerLocation, Notice, NoticeKind};
 use super::forward::{
 	BACKWARD_DIRECTION,
 	PreviewState,
+	TransitionStyle,
 	loading_indicator_fade,
 	loading_indicator_offset,
+	tab_slide_offsets,
 	transition_layer_offsets,
 	transition_scales,
 };
@@ -56,6 +58,7 @@ struct ViewTransition {
 	direction: f32,
 	incoming: PreviewState,
 	outgoing: PreviewState,
+	style: TransitionStyle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +212,7 @@ impl Ui {
 			direction: animation.direction,
 			incoming: animation.incoming.clone(),
 			outgoing: animation.outgoing.clone(),
+			style: animation.style,
 		})
 	}
 
@@ -230,11 +234,23 @@ impl Ui {
 			}
 			_ => self.capture_preview(incoming_view),
 		};
+		let style = if (
+			self.layout_mode == UiLayout::Mobile
+			&& matches!(
+				gesture.target,
+				BackTarget::SourcesToQueue | BackTarget::SettingsToQueue
+			)
+		) {
+			TransitionStyle::TabSlide
+		} else {
+			TransitionStyle::Depth
+		};
 		Some(ViewTransition {
 			progress,
 			direction: BACKWARD_DIRECTION,
 			incoming,
 			outgoing,
+			style,
 		})
 	}
 
@@ -245,10 +261,35 @@ impl Ui {
 			return;
 		}
 		let pivot = (main.x + main.w * 0.5, main.y + main.h * 0.5);
-		let (outgoing_offset, incoming_offset) = (
-			transition_layer_offsets(progress, transition.direction, main.w)
-		);
-		let (outgoing_scale, incoming_scale) = transition_scales(progress);
+		let (
+			outgoing_offset,
+			incoming_offset,
+			outgoing_scale,
+			incoming_scale,
+			outgoing_alpha,
+			incoming_alpha,
+		) = match transition.style {
+			TransitionStyle::Depth => {
+				let (outgoing_offset, incoming_offset) = (
+					transition_layer_offsets(progress, transition.direction, main.w)
+				);
+				let (outgoing_scale, incoming_scale) = transition_scales(progress);
+				(
+					outgoing_offset,
+					incoming_offset,
+					outgoing_scale,
+					incoming_scale,
+					1.0 - progress,
+					progress,
+				)
+			}
+			TransitionStyle::TabSlide => {
+				let (outgoing_offset, incoming_offset) = (
+					tab_slide_offsets(progress, transition.direction, main.w)
+				);
+				(outgoing_offset, incoming_offset, 1.0, 1.0, 1.0, 1.0)
+			}
+		};
 		self.painter.push_clip(main);
 		if progress > 0.001 {
 			self.painter.push_layer(
@@ -256,7 +297,7 @@ impl Ui {
 				0.0,
 				incoming_scale,
 				pivot,
-				progress,
+				incoming_alpha,
 			);
 			self.draw_view_preview(layout, &transition.incoming);
 			self.painter.pop_layer();
@@ -267,7 +308,7 @@ impl Ui {
 				0.0,
 				outgoing_scale,
 				pivot,
-				1.0 - progress,
+				outgoing_alpha,
 			);
 			self.draw_view_preview(layout, &transition.outgoing);
 			self.painter.pop_layer();
@@ -311,6 +352,7 @@ impl Ui {
 		let saved_sources_scroll = self.sources_scroll;
 		let saved_queue_scroll = self.queue_scroll;
 		let saved_settings_scroll = self.settings_scroll;
+		let saved_settings_tab = self.settings_tab;
 		let saved_explorer_scroll = self.explorer_scroll;
 		let saved_explorer_selected = self.explorer_selected;
 		let saved_pending_reveal = self.pending_explorer_reveal.take();
@@ -328,6 +370,7 @@ impl Ui {
 		self.explorer_scroll = preview.explorer_scroll;
 		self.queue_scroll = preview.queue_scroll;
 		self.settings_scroll = preview.settings_scroll;
+		self.settings_tab = preview.settings_tab;
 		self.explorer_selected = preview.explorer_selected;
 		let draw_snapshot = preview.snapshot.clone();
 		match preview.view {
@@ -353,6 +396,7 @@ impl Ui {
 		self.sources_scroll = saved_sources_scroll;
 		self.queue_scroll = saved_queue_scroll;
 		self.settings_scroll = saved_settings_scroll;
+		self.settings_tab = saved_settings_tab;
 		self.explorer_scroll = saved_explorer_scroll;
 		self.explorer_selected = saved_explorer_selected;
 		self.pending_explorer_reveal = saved_pending_reveal;

@@ -9,7 +9,9 @@ use super::{
 	CachedExplorerView,
 	MainView,
 	PendingExplorerReveal,
+	SettingsTab,
 	Ui,
+	UiLayout,
 	reveal_scroll_for_index,
 	reveal_track_index,
 	views,
@@ -22,6 +24,12 @@ pub(crate) const FORWARD_LOADING_FADE_MS: f32 = 120.0;
 pub(crate) const FORWARD_LOADING_SWEEP_MS: f32 = 900.0;
 const FORWARD_ANIMATION_MS: f32 = 160.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransitionStyle {
+	Depth,
+	TabSlide,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreviewState {
 	pub view: MainView,
@@ -31,6 +39,7 @@ pub(crate) struct PreviewState {
 	pub explorer_scroll: f32,
 	pub queue_scroll: f32,
 	pub settings_scroll: f32,
+	pub settings_tab: SettingsTab,
 	pub explorer_selected: Option<usize>,
 }
 
@@ -52,6 +61,7 @@ pub(crate) struct ForwardAnimation {
 	pub started: Instant,
 	pub outgoing: PreviewState,
 	pub incoming: PreviewState,
+	pub style: TransitionStyle,
 }
 
 pub(crate) fn transition_layer_offsets(
@@ -65,9 +75,40 @@ pub(crate) fn transition_layer_offsets(
 	(outgoing, incoming)
 }
 
+pub(crate) fn tab_slide_offsets(
+	progress: f32,
+	direction: f32,
+	main_width: f32,
+) -> (f32, f32) {
+	let progress = progress.clamp(0.0, 1.0);
+	let outgoing = direction * main_width * progress;
+	let incoming = -direction * main_width * (1.0 - progress);
+	(outgoing, incoming)
+}
+
 pub(crate) fn transition_scales(progress: f32) -> (f32, f32) {
 	let progress = progress.clamp(0.0, 1.0);
 	(1.0 - 0.06 * progress, 0.94 + 0.06 * progress)
+}
+
+fn main_tab_index(view: MainView) -> u8 {
+	match view {
+		MainView::Queue => 0,
+		MainView::Sources | MainView::Explorer => 2,
+		MainView::Settings => 3,
+	}
+}
+
+fn tab_slide_direction(from: MainView, to: MainView) -> Option<f32> {
+	let from = main_tab_index(from);
+	let to = main_tab_index(to);
+	if from == to {
+		None
+	} else if to > from {
+		Some(FORWARD_DIRECTION)
+	} else {
+		Some(BACKWARD_DIRECTION)
+	}
 }
 
 pub(crate) fn loading_indicator_fade(elapsed_ms: f32) -> f32 {
@@ -125,6 +166,7 @@ impl Ui {
 			explorer_scroll: self.explorer_scroll,
 			queue_scroll: self.queue_scroll,
 			settings_scroll: self.settings_scroll,
+			settings_tab: self.settings_tab,
 			explorer_selected: self.explorer_selected,
 		}
 	}
@@ -155,6 +197,51 @@ impl Ui {
 
 	pub(crate) fn forward_transition_active(&self) -> bool {
 		self.forward_pending.is_some() || self.forward_animation.is_some()
+	}
+
+	pub(crate) fn begin_tab_slide(
+		&mut self,
+		target_view: MainView,
+		settings_tab: Option<SettingsTab>,
+	) -> bool {
+		if self.layout_mode != UiLayout::Mobile {
+			return false;
+		}
+		let Some(direction) = tab_slide_direction(self.view, target_view) else {
+			return false;
+		};
+		if self.back_gesture.is_some() || self.forward_transition_active() {
+			return true;
+		}
+		let outgoing = self.capture_preview(self.view);
+		let mut incoming = self.capture_preview(target_view);
+		if let Some(tab) = settings_tab {
+			incoming.settings_tab = tab;
+			if target_view == MainView::Settings {
+				incoming.settings_scroll = 0.0;
+			}
+		}
+		self.context_menu = None;
+		self.queue_menu = None;
+		self.text_menu = None;
+		self.focused = None;
+		self.pending_explorer_reveal = None;
+		self.held_explorer_preview = None;
+		self.last_click = None;
+		self.touch_pending = None;
+		self.touch_scroll = None;
+		self.touch_inertia = None;
+		self.active = None;
+		self.clear_overscroll();
+		self.forward_animation = Some(ForwardAnimation {
+			progress: 0.0,
+			direction,
+			started: Instant::now(),
+			outgoing,
+			incoming,
+			style: TransitionStyle::TabSlide,
+		});
+		true
 	}
 
 	pub(crate) fn begin_forward_navigation(
@@ -196,6 +283,7 @@ impl Ui {
 				started: Instant::now(),
 				outgoing,
 				incoming,
+				style: TransitionStyle::Depth,
 			});
 			return true;
 		};
@@ -245,6 +333,7 @@ impl Ui {
 			started: Instant::now(),
 			outgoing: pending.outgoing,
 			incoming,
+			style: TransitionStyle::Depth,
 		});
 	}
 
@@ -269,6 +358,7 @@ impl Ui {
 		self.explorer_scroll = animation.incoming.explorer_scroll;
 		self.queue_scroll = animation.incoming.queue_scroll;
 		self.settings_scroll = animation.incoming.settings_scroll;
+		self.settings_tab = animation.incoming.settings_tab;
 		self.explorer_selected = animation.incoming.explorer_selected;
 		self.pending_explorer_reveal = None;
 		self.held_explorer_preview = None;
@@ -327,9 +417,12 @@ mod tests {
 		loading_indicator_fade,
 		loading_indicator_offset,
 		next_forward_target_sequence,
+		tab_slide_direction,
+		tab_slide_offsets,
 		transition_layer_offsets,
 		transition_scales,
 	};
+	use crate::ui::MainView;
 	use legato_engine::model::{Crumb, ExplorerLocation, SafSegment};
 
 	#[test]
@@ -393,6 +486,65 @@ mod tests {
 		let (out_scale, in_scale) = transition_scales(1.0);
 		assert!((out_scale - 0.94).abs() < 0.001);
 		assert_eq!(in_scale, 1.0);
+	}
+
+	#[test]
+	fn tab_slide_direction_follows_bottom_bar_order() {
+		assert_eq!(
+			tab_slide_direction(MainView::Queue, MainView::Sources),
+			Some(FORWARD_DIRECTION),
+		);
+		assert_eq!(
+			tab_slide_direction(MainView::Queue, MainView::Settings),
+			Some(FORWARD_DIRECTION),
+		);
+		assert_eq!(
+			tab_slide_direction(MainView::Sources, MainView::Settings),
+			Some(FORWARD_DIRECTION),
+		);
+		assert_eq!(
+			tab_slide_direction(MainView::Settings, MainView::Sources),
+			Some(BACKWARD_DIRECTION),
+		);
+		assert_eq!(
+			tab_slide_direction(MainView::Settings, MainView::Queue),
+			Some(BACKWARD_DIRECTION),
+		);
+		assert_eq!(
+			tab_slide_direction(MainView::Explorer, MainView::Queue),
+			Some(BACKWARD_DIRECTION),
+		);
+		assert_eq!(tab_slide_direction(MainView::Explorer, MainView::Sources), None);
+		assert_eq!(tab_slide_direction(MainView::Queue, MainView::Queue), None);
+	}
+
+	#[test]
+	fn tab_slide_moves_full_pages_without_parallax() {
+		let width = 400.0;
+		assert_eq!(
+			tab_slide_offsets(0.0, FORWARD_DIRECTION, width),
+			(0.0, width),
+		);
+		assert_eq!(
+			tab_slide_offsets(0.5, FORWARD_DIRECTION, width),
+			(-200.0, 200.0),
+		);
+		assert_eq!(
+			tab_slide_offsets(1.0, FORWARD_DIRECTION, width),
+			(-width, 0.0),
+		);
+		let (outgoing, incoming) = tab_slide_offsets(0.25, FORWARD_DIRECTION, width);
+		assert!((outgoing + 100.0).abs() < 0.001);
+		assert!((incoming - 300.0).abs() < 0.001);
+		assert!((incoming - outgoing - width).abs() < 0.001);
+		assert_eq!(
+			tab_slide_offsets(0.5, BACKWARD_DIRECTION, width),
+			(200.0, -200.0),
+		);
+		assert_eq!(
+			tab_slide_offsets(1.0, BACKWARD_DIRECTION, width),
+			(width, 0.0),
+		);
 	}
 
 	#[test]
