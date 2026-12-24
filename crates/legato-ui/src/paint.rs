@@ -1256,7 +1256,7 @@ impl Painter {
 				..
 			} = self;
 			for layer in [TextLayer::Base, TextLayer::Overlay] {
-				let areas: Vec<TextArea<'_>> = (
+				let areas = (
 					text_draws
 					. iter()
 					. filter(|draw| draw.layer == layer)
@@ -1269,7 +1269,6 @@ impl Painter {
 						default_color: draw.color,
 						custom_glyphs: &[],
 					})
-					. collect()
 				);
 				if let Err(error) = text_renderers[layer.index()].prepare(
 					device,
