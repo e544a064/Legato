@@ -68,16 +68,18 @@ impl Ui {
 		};
 		if self.settings_tabs_viewport != tab_viewport {
 			self.settings_tabs_revealed = None;
+			self.settings_tabs_animation = None;
 		}
 		self.settings_tabs_viewport = tab_viewport;
 		self.settings_tabs_max_scroll = max_scroll;
 		self.settings_tabs_scroll = self.settings_tabs_scroll.clamp(0.0, max_scroll);
 		if tabs_scrollable {
 			if self.settings_tabs_revealed != Some(self.settings_tab) {
+				let mut target = self.settings_tabs_scroll;
 				let mut tab_offset = 0.0;
 				for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
 					if tab == self.settings_tab {
-						self.settings_tabs_scroll = settings_tabs_reveal_scroll(
+						target = settings_tabs_reveal_scroll(
 							self.settings_tabs_scroll,
 							max_scroll,
 							available_width,
@@ -88,10 +90,12 @@ impl Ui {
 					}
 					tab_offset += tab_widths[index] + SETTINGS_TAB_GAP;
 				}
+				self.animate_settings_tabs_scroll_to(target);
 				self.settings_tabs_revealed = Some(self.settings_tab);
 			}
 		} else {
 			self.settings_tabs_scroll = 0.0;
+			self.settings_tabs_animation = None;
 			self.settings_tabs_revealed = Some(self.settings_tab);
 		}
 		let mut tab_x = settings_tabs_start_x(

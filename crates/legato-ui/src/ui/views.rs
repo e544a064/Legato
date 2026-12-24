@@ -103,6 +103,7 @@ impl Ui {
 		self.advance_explorer_index(now);
 		self.advance_back_gesture(now);
 		self.advance_forward_transition(now);
+		self.advance_settings_tabs_scroll(now);
 		let snapshot = self.snapshot.clone();
 		let scale = self.scale_factor.max(0.25) as f32;
 		let width = width_px as f32 / scale;
@@ -464,6 +465,7 @@ impl Ui {
 		let saved_settings_tabs_revealed = self.settings_tabs_revealed;
 		let saved_settings_tabs_viewport = self.settings_tabs_viewport;
 		let saved_settings_tabs_max_scroll = self.settings_tabs_max_scroll;
+		let saved_settings_tabs_animation = self.settings_tabs_animation;
 		let saved_settings_tab = self.settings_tab;
 		let saved_explorer_scroll = self.explorer_scroll;
 		let saved_explorer_selected = self.explorer_selected;
@@ -513,6 +515,7 @@ impl Ui {
 		self.settings_tabs_revealed = saved_settings_tabs_revealed;
 		self.settings_tabs_viewport = saved_settings_tabs_viewport;
 		self.settings_tabs_max_scroll = saved_settings_tabs_max_scroll;
+		self.settings_tabs_animation = saved_settings_tabs_animation;
 		self.settings_tab = saved_settings_tab;
 		self.explorer_scroll = saved_explorer_scroll;
 		self.explorer_selected = saved_explorer_selected;
@@ -1979,7 +1982,7 @@ fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
 	points
 }
 
-fn ease_out_cubic(progress: f32) -> f32 {
+pub(super) fn ease_out_cubic(progress: f32) -> f32 {
 	let remaining = 1.0 - progress.clamp(0.0, 1.0);
 	1.0 - remaining * remaining * remaining
 }

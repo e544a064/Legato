@@ -461,6 +461,13 @@ struct TouchTabsScroll {
 	start_scroll: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SettingsTabsScrollAnimation {
+	from: f32,
+	to: f32,
+	started: Instant,
+}
+
 #[derive(Clone, Debug)]
 struct TouchScrollbarPending {
 	target: ScrollTarget,
@@ -597,6 +604,7 @@ pub struct Ui {
 	pub(crate) settings_tabs_revealed: Option<SettingsTab>,
 	pub(crate) settings_tabs_viewport: Rect,
 	pub(crate) settings_tabs_max_scroll: f32,
+	settings_tabs_animation: Option<SettingsTabsScrollAnimation>,
 	overscroll: OverscrollState,
 
 	pub(crate) explorer_location: Option<ExplorerLocation>,
@@ -664,6 +672,7 @@ const TOOLTIP_SETTLE_GRACE: Duration = Duration::from_millis(80);
 const TOUCH_LONG_PRESS: Duration = Duration::from_millis(550);
 const TOUCH_MOVE_THRESHOLD: f32 = 8.0;
 const TOUCH_INERTIA_MIN_VELOCITY: f32 = 45.0;
+const SETTINGS_TABS_SCROLL_MS: f32 = 180.0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingExplorerReveal {
@@ -847,6 +856,7 @@ impl Ui {
 			settings_tabs_revealed: None,
 			settings_tabs_viewport: Rect::default(),
 			settings_tabs_max_scroll: 0.0,
+			settings_tabs_animation: None,
 			overscroll: OverscrollState::default(),
 			explorer_location,
 			explorer_selected: None,
@@ -1078,6 +1088,7 @@ impl Ui {
 		|| self.scrollbar_animating
 		|| self.scrollbar_index_animating()
 		|| self.autoscroll.is_some()
+		|| self.settings_tabs_animation.is_some()
 		|| self.queue_feedback.is_active(Instant::now())
 		|| self.tooltip_waiting(Instant::now())
 	}
@@ -1088,6 +1099,7 @@ impl Ui {
 		|| self.scrollbar_animating
 		|| self.scrollbar_index_animating()
 		|| self.autoscroll.is_some()
+		|| self.settings_tabs_animation.is_some()
 	}
 
 	fn scrollbar_index_animating(&self) -> bool {
@@ -1433,6 +1445,7 @@ impl Ui {
 		}
 		let horizontal = (x - start.0).abs() > (y - start.1).abs();
 		if horizontal && self.settings_tabs_draggable_at(start.0, start.1) {
+			self.settings_tabs_animation = None;
 			self.touch_tabs = Some(TouchTabsScroll {
 				start_x: start.0,
 				start_scroll: self.settings_tabs_scroll,
@@ -2047,6 +2060,37 @@ impl Ui {
 		}
 	}
 
+	fn animate_settings_tabs_scroll_to(&mut self, target: f32) {
+		let target = target.clamp(0.0, self.settings_tabs_max_scroll);
+		if (target - self.settings_tabs_scroll).abs() <= 0.5 {
+			self.settings_tabs_scroll = target;
+			self.settings_tabs_animation = None;
+			return;
+		}
+		self.settings_tabs_animation = Some(SettingsTabsScrollAnimation {
+			from: self.settings_tabs_scroll,
+			to: target,
+			started: Instant::now(),
+		});
+	}
+
+	fn advance_settings_tabs_scroll(&mut self, now: Instant) {
+		let Some(animation) = self.settings_tabs_animation else {
+			return;
+		};
+		let elapsed_ms = (
+			now.saturating_duration_since(animation.started).as_secs_f32() * 1000.0
+		);
+		let progress = (elapsed_ms / SETTINGS_TABS_SCROLL_MS).clamp(0.0, 1.0);
+		self.settings_tabs_scroll = (
+			settings_tabs_animation_scroll(animation.from, animation.to, progress)
+		);
+		if progress >= 1.0 {
+			self.settings_tabs_scroll = animation.to;
+			self.settings_tabs_animation = None;
+		}
+	}
+
 	fn advance_explorer_index(&mut self, now: Instant) {
 		let active = (
 			self.autoscroll.is_some_and(|autoscroll| autoscroll.target == ScrollTarget::Explorer)
@@ -2418,6 +2462,7 @@ impl Ui {
 			if delta == 0.0 {
 				return;
 			}
+			self.settings_tabs_animation = None;
 			self.settings_tabs_scroll = (
 				self.settings_tabs_scroll + delta
 			).clamp(0.0, self.settings_tabs_max_scroll);
@@ -3022,6 +3067,7 @@ impl Ui {
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
 		self.settings_tabs_revealed = None;
+		self.settings_tabs_animation = None;
 	}
 
 	fn show_queue(&mut self) {
@@ -3214,6 +3260,7 @@ impl Ui {
 				if self.settings_tab != tab {
 					self.settings_tab = tab;
 					self.settings_tabs_revealed = None;
+					self.settings_tabs_animation = None;
 					self.focused = None;
 					self.settings_scroll = 0.0;
 					self.remote_form_error = None;
@@ -3639,6 +3686,10 @@ fn settings_tabs_reveal_scroll(
 		next = (tab_right - viewport_width + margin).min(max_scroll);
 	}
 	next.clamp(0.0, max_scroll)
+}
+
+fn settings_tabs_animation_scroll(from: f32, to: f32, progress: f32) -> f32 {
+	from + (to - from) * views::ease_out_cubic(progress)
 }
 
 fn page_scroll_target(view: MainView) -> Option<ScrollTarget> {
@@ -4736,5 +4787,17 @@ mod tests {
 		let reversed = settings_tabs_reveal_scroll(80.0, 100.0, 320.0, 20.0, 90.0);
 		assert!((reversed - 12.0).abs() < 0.001);
 		assert_eq!(settings_tabs_reveal_scroll(40.0, 0.0, 320.0, 0.0, 100.0), 0.0);
+	}
+
+	#[test]
+	fn settings_tabs_scroll_reveal_eases_out() {
+		assert_eq!(settings_tabs_animation_scroll(10.0, 60.0, 0.0), 10.0);
+		assert_eq!(settings_tabs_animation_scroll(10.0, 60.0, 1.0), 60.0);
+		let midpoint = settings_tabs_animation_scroll(10.0, 60.0, 0.5);
+		assert!((midpoint - 53.75).abs() < 0.001);
+		let early = settings_tabs_animation_scroll(10.0, 60.0, 0.25);
+		let late = settings_tabs_animation_scroll(10.0, 60.0, 0.75);
+		assert!(early > 10.0 + (60.0 - 10.0) * 0.25);
+		assert!(late - midpoint < midpoint - early);
 	}
 }
