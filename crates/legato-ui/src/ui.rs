@@ -120,6 +120,8 @@ pub enum KeyInput {
 	Right,
 	Home,
 	End,
+	PageUp,
+	PageDown,
 	Character(String),
 }
 
@@ -2067,7 +2069,12 @@ impl Ui {
 			}
 			return;
 		}
-		if repeat && !matches!(key, KeyInput::Down | KeyInput::Up) {
+		if repeat
+			&& !matches!(
+				key,
+				KeyInput::Down | KeyInput::Up | KeyInput::PageUp | KeyInput::PageDown
+			)
+		{
 			return;
 		}
 		match key {
@@ -2108,12 +2115,37 @@ impl Ui {
 					self.ensure_explorer_visible(next);
 				}
 			}
+			KeyInput::PageUp | KeyInput::PageDown => {
+				self.scroll_page(key == KeyInput::PageDown);
+			}
 			KeyInput::Backspace if self.view == MainView::Explorer && !ctrl => {
 				self.pending_explorer_reveal = None;
 				self.engine.send(Command::GoBack);
 			}
 			_ => {}
 		}
+	}
+
+	fn scroll_page(&mut self, down: bool) {
+		if self.context_menu.is_some() || self.queue_menu.is_some() {
+			return;
+		}
+		let Some(target) = page_scroll_target(self.view) else {
+			return;
+		};
+		let Some((page, max_scroll)) = (
+			self
+			. scroll_areas
+			. iter()
+			. rev()
+			. find(|area| area.target == target)
+			. map(|area| (area.rect.h, area.max_scroll))
+		) else {
+			return;
+		};
+		let current = self.scroll_position(target);
+		let next = page_scroll_position(current, page, max_scroll, down);
+		self.set_scroll_position(target, next, max_scroll);
 	}
 
 	fn ensure_explorer_visible(&mut self, index: usize) {
@@ -2759,6 +2791,19 @@ fn reveal_scroll_for_index(index: usize, viewport_height: f32, max_scroll: f32) 
 	desired.clamp(0.0, max_scroll.max(0.0))
 }
 
+fn page_scroll_target(view: MainView) -> Option<ScrollTarget> {
+	match view {
+		MainView::Explorer => Some(ScrollTarget::Explorer),
+		MainView::Queue => Some(ScrollTarget::Queue),
+		MainView::Sources | MainView::Settings => None,
+	}
+}
+
+fn page_scroll_position(current: f32, page: f32, max_scroll: f32, down: bool) -> f32 {
+	let delta = if down { page.max(0.0) } else { -page.max(0.0) };
+	(current + delta).clamp(0.0, max_scroll.max(0.0))
+}
+
 fn mouse_navigation(button: UiMouseButton, view: MainView) -> Option<Command> {
 	if view != MainView::Explorer {
 		return None;
@@ -3182,6 +3227,23 @@ mod tests {
 		assert!(memory.restore_scroll(&keep_remote) > 0.0);
 		assert_eq!(memory.restore_scroll(&removed_local), 0.0);
 		assert_eq!(memory.restore_scroll(&removed_remote), 0.0);
+	}
+
+	#[test]
+	fn page_scrolling_targets_only_explorer_and_queue() {
+		assert_eq!(page_scroll_target(MainView::Explorer), Some(ScrollTarget::Explorer));
+		assert_eq!(page_scroll_target(MainView::Queue), Some(ScrollTarget::Queue));
+		assert_eq!(page_scroll_target(MainView::Sources), None);
+		assert_eq!(page_scroll_target(MainView::Settings), None);
+	}
+
+	#[test]
+	fn page_scrolling_moves_one_viewport_and_clamps() {
+		assert_eq!(page_scroll_position(0.0, 520.0, 900.0, true), 520.0);
+		assert_eq!(page_scroll_position(520.0, 520.0, 900.0, true), 900.0);
+		assert_eq!(page_scroll_position(900.0, 520.0, 900.0, false), 380.0);
+		assert_eq!(page_scroll_position(380.0, 520.0, 900.0, false), 0.0);
+		assert_eq!(page_scroll_position(0.0, 520.0, 0.0, true), 0.0);
 	}
 
 	#[test]

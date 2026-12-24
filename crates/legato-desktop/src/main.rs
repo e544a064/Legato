@@ -545,6 +545,8 @@ impl App {
 			Key::Named(NamedKey::ArrowRight) => Some(KeyInput::Right),
 			Key::Named(NamedKey::Home) => Some(KeyInput::Home),
 			Key::Named(NamedKey::End) => Some(KeyInput::End),
+			Key::Named(NamedKey::PageUp) => Some(KeyInput::PageUp),
+			Key::Named(NamedKey::PageDown) => Some(KeyInput::PageDown),
 			Key::Character(text) if text == " " => Some(KeyInput::Space),
 			Key::Character(text) => Some(KeyInput::Character(text.to_string())),
 			_ => None,
