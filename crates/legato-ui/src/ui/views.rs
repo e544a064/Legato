@@ -605,92 +605,118 @@ impl Ui {
 			&& explorer_entries.is_some()
 		);
 		if show_explorer_index {
-			let entries = explorer_entries.unwrap();
-			let progress = self.scrollbar_index_progress.clamp(0.0, 1.0);
-			let active = self.scrollbar_index_active;
-			let rail_width = explorer_rail_width(thumb_width, progress, active).max(1.0);
-			let rail = Rect::new(
-				center_x - rail_width * 0.5,
-				track.y,
-				rail_width,
-				track.h,
+			self.draw_explorer_index(
+				track,
+				center_x,
+				thumb_width,
+				thumb_height,
+				thumb_offset,
+				travel,
+				scroll,
+				max_scroll,
+				explorer_entries.unwrap(),
+				dragging,
 			);
-			let rail_fade = (progress / 0.35).clamp(0.0, 1.0);
-			self.painter.rounded_rect(
-				rail,
-				rail_width * 0.5,
-				theme::ELEVATED.with_alpha(rail_fade),
-			);
-			let grab_offset = match &self.active {
-				Some(ActiveInteraction::ScrollbarDrag { grab_offset, .. }) => *grab_offset,
-				_ => thumb_height * 0.5,
-			};
-			let sections = explorer_letter_sections(entries);
-			let active_section = (
-				explorer_active_section(&sections, scroll, entries.len())
-			);
-			let markers = (
-				explorer_letter_markers(&sections, track, travel, grab_offset, max_scroll)
-			);
-			let letter_fade = ((progress - 0.10) / 0.35).clamp(0.0, 1.0);
-			let mut active_marker_y = None;
-			for (section_index, label, y) in &markers {
-				let active = active_section == Some(*section_index);
-				if active {
-					active_marker_y = Some(*y);
-					self.painter.circle(
-						center_x,
-						*y,
-						7.0,
-						theme::ACCENT.with_alpha(0.26 * letter_fade),
-					);
-				}
-				self.painter.text_in(
-					Rect::new(center_x - 8.0, *y - 7.0, 16.0, 14.0),
-					&label.to_string(),
-					style(
-						9.0,
-						if active { w700() } else { w500() },
-						if active {
-							theme::ACCENT_BRIGHT.with_alpha(letter_fade)
-						} else {
-							theme::TEXT_SECONDARY.with_alpha(letter_fade)
-						},
-					),
-					Align::Center,
+		}
+	}
+
+	fn draw_explorer_index(
+		&mut self,
+		track: Rect,
+		center_x: f32,
+		thumb_width: f32,
+		thumb_height: f32,
+		thumb_offset: f32,
+		travel: f32,
+		scroll: f32,
+		max_scroll: f32,
+		entries: &[ExplorerEntry],
+		dragging: bool,
+	) {
+		let progress = self.scrollbar_index_progress.clamp(0.0, 1.0);
+		let active = self.scrollbar_index_active;
+		let rail_width = explorer_rail_width(thumb_width, progress, active).max(1.0);
+		let rail = Rect::new(
+			center_x - rail_width * 0.5,
+			track.y,
+			rail_width,
+			track.h,
+		);
+		let rail_fade = (progress / 0.35).clamp(0.0, 1.0);
+		self.painter.rounded_rect(
+			rail,
+			rail_width * 0.5,
+			theme::ELEVATED.with_alpha(rail_fade),
+		);
+		let grab_offset = match &self.active {
+			Some(ActiveInteraction::ScrollbarDrag { grab_offset, .. }) => *grab_offset,
+			_ => thumb_height * 0.5,
+		};
+		let sections = explorer_letter_sections(entries);
+		let active_section = (
+			explorer_active_section(&sections, scroll, entries.len())
+		);
+		let markers = (
+			explorer_letter_markers(&sections, track, travel, grab_offset, max_scroll)
+		);
+		let letter_fade = ((progress - 0.10) / 0.35).clamp(0.0, 1.0);
+		let mut active_marker_y = None;
+		for (section_index, label, y) in &markers {
+			let active = active_section == Some(*section_index);
+			if active {
+				active_marker_y = Some(*y);
+				self.painter.circle(
+					center_x,
+					*y,
+					7.0,
+					theme::ACCENT.with_alpha(0.26 * letter_fade),
 				);
 			}
-			if let Some(active_index) = active_section {
-				if let Some(section) = sections.get(active_index) {
-					let bubble_target_y = if dragging {
-						self.pointer.1
+			self.painter.text_in(
+				Rect::new(center_x - 8.0, *y - 7.0, 16.0, 14.0),
+				&label.to_string(),
+				style(
+					9.0,
+					if active { w700() } else { w500() },
+					if active {
+						theme::ACCENT_BRIGHT.with_alpha(letter_fade)
 					} else {
-						active_marker_y.unwrap_or(track.y + thumb_offset + thumb_height * 0.5)
-					};
-					let bubble_y = bubble_target_y.clamp(
-						track.y + EXPLORER_BUBBLE_RADIUS,
-						track.bottom() - EXPLORER_BUBBLE_RADIUS,
-					);
-					let bubble = explorer_bubble_rect(center_x, bubble_y, progress, active);
-					if bubble.w > 0.5 && bubble.h > 0.5 {
-						let bubble_radius = (bubble.w.min(bubble.h) * 0.5).max(0.5);
-						self.painter.rounded_rect(bubble, bubble_radius, theme::ACCENT);
-						let diameter = EXPLORER_BUBBLE_RADIUS * 2.0;
-						let width_scale = bubble.w / diameter;
-						let letter_reveal = ((width_scale - 0.55) / 0.35).clamp(0.0, 1.0);
-						if letter_reveal > 0.001 {
-							let text_size = 18.0 * (0.65 + 0.35 * width_scale.max(0.0));
-							self.painter.text_in(
-								bubble,
-								&section.label.to_string(),
-								style(
-									text_size,
-									w700(),
-									theme::ACCENT_DARK.with_alpha(letter_reveal),
-								),
-								Align::Center,
-							);
-						}
+						theme::TEXT_SECONDARY.with_alpha(letter_fade)
+					},
+				),
+				Align::Center,
+			);
+		}
+		if let Some(active_index) = active_section {
+			if let Some(section) = sections.get(active_index) {
+				let bubble_target_y = if dragging {
+					self.pointer.1
+				} else {
+					active_marker_y.unwrap_or(track.y + thumb_offset + thumb_height * 0.5)
+				};
+				let bubble_y = bubble_target_y.clamp(
+					track.y + EXPLORER_BUBBLE_RADIUS,
+					track.bottom() - EXPLORER_BUBBLE_RADIUS,
+				);
+				let bubble = explorer_bubble_rect(center_x, bubble_y, progress, active);
+				if bubble.w > 0.5 && bubble.h > 0.5 {
+					let bubble_radius = (bubble.w.min(bubble.h) * 0.5).max(0.5);
+					self.painter.rounded_rect(bubble, bubble_radius, theme::ACCENT);
+					let diameter = EXPLORER_BUBBLE_RADIUS * 2.0;
+					let width_scale = bubble.w / diameter;
+					let letter_reveal = ((width_scale - 0.55) / 0.35).clamp(0.0, 1.0);
+					if letter_reveal > 0.001 {
+						let text_size = 18.0 * (0.65 + 0.35 * width_scale.max(0.0));
+						self.painter.text_in(
+							bubble,
+							&section.label.to_string(),
+							style(
+								text_size,
+								w700(),
+								theme::ACCENT_DARK.with_alpha(letter_reveal),
+							),
+							Align::Center,
+						);
 					}
 				}
 			}
