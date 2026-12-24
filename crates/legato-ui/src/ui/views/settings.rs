@@ -16,9 +16,19 @@ use crate::ui::{
 	TextFieldInfo,
 	Ui,
 };
-use super::super::byte_to_utf16;
+use super::super::{
+	byte_to_utf16,
+	settings_tabs_max_scroll,
+	settings_tabs_reveal_scroll,
+	settings_tabs_start_x,
+};
 
 use super::fresh_caret;
+
+const SETTINGS_TAB_GAP: f32 = 6.0;
+const SETTINGS_TAB_SIDE_MARGIN: f32 = 16.0;
+const SETTINGS_TAB_HEIGHT: f32 = 34.0;
+const SETTINGS_TAB_VIEWPORT_PADDING: f32 = 4.0;
 
 impl Ui {
 	pub(super) fn draw_settings_view(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
@@ -34,14 +44,80 @@ impl Ui {
 		);
 
 		// Tabs
-		let mut tab_x = area.x + 24.0;
 		let tab_y = area.y + 68.0;
-		for tab in SettingsTab::ALL {
-			let label = tab.label();
-			let width = self.painter.measure_text(label, 13.5, w500()) + 30.0;
-			let rect = Rect::new(tab_x, tab_y, width, 34.0);
-			let selected = self.settings_tab == tab;
+		let mut tab_widths = [0.0_f32; SettingsTab::ALL.len()];
+		let mut tabs_width = 0.0;
+		for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
+			let width = self.painter.measure_text(tab.label(), 13.5, w500()) + 30.0;
+			tab_widths[index] = width;
+			tabs_width += width;
+		}
+		tabs_width += SETTINGS_TAB_GAP * (SettingsTab::ALL.len() - 1) as f32;
+		let available_width = (area.w - SETTINGS_TAB_SIDE_MARGIN * 2.0).max(0.0);
+		let tab_viewport = Rect::new(
+			area.x + SETTINGS_TAB_SIDE_MARGIN,
+			tab_y - SETTINGS_TAB_VIEWPORT_PADDING,
+			available_width,
+			SETTINGS_TAB_HEIGHT + SETTINGS_TAB_VIEWPORT_PADDING * 2.0,
+		);
+		let tabs_scrollable = layout.mobile && tabs_width > available_width + 0.5;
+		let max_scroll = if tabs_scrollable {
+			settings_tabs_max_scroll(tabs_width, available_width)
+		} else {
+			0.0
+		};
+		if self.settings_tabs_viewport != tab_viewport {
+			self.settings_tabs_revealed = None;
+		}
+		self.settings_tabs_viewport = tab_viewport;
+		self.settings_tabs_max_scroll = max_scroll;
+		self.settings_tabs_scroll = self.settings_tabs_scroll.clamp(0.0, max_scroll);
+		if tabs_scrollable {
+			if self.settings_tabs_revealed != Some(self.settings_tab) {
+				let mut tab_offset = 0.0;
+				for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
+					if tab == self.settings_tab {
+						self.settings_tabs_scroll = settings_tabs_reveal_scroll(
+							self.settings_tabs_scroll,
+							max_scroll,
+							available_width,
+							tab_offset,
+							tab_offset + tab_widths[index],
+						);
+						break;
+					}
+					tab_offset += tab_widths[index] + SETTINGS_TAB_GAP;
+				}
+				self.settings_tabs_revealed = Some(self.settings_tab);
+			}
+		} else {
+			self.settings_tabs_scroll = 0.0;
+			self.settings_tabs_revealed = Some(self.settings_tab);
+		}
+		let mut tab_x = settings_tabs_start_x(
+			area,
+			tabs_width,
+			self.settings_tabs_scroll,
+			tabs_scrollable,
+			layout.mobile,
+			SETTINGS_TAB_SIDE_MARGIN,
+		);
+		if tabs_scrollable {
+			self.painter.push_clip(tab_viewport);
+		}
+		for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
+			let width = tab_widths[index];
+			let rect = Rect::new(tab_x, tab_y, width, SETTINGS_TAB_HEIGHT);
 			let id = self.reserve_id();
+			let visible = !tabs_scrollable || (
+				rect.right() > tab_viewport.x + 0.5
+				&& rect.x < tab_viewport.right() - 0.5
+			);
+			if !visible {
+				tab_x += width + SETTINGS_TAB_GAP;
+				continue;
+			}
+			let selected = self.settings_tab == tab;
 			let hovered = self.is_hovered(id);
 			if selected {
 				self.painter.rounded_rect(rect, 10.0, theme::ACCENT_SOFT);
@@ -62,12 +138,15 @@ impl Ui {
 			};
 			self.painter.text_in(
 				rect,
-				label,
+				tab.label(),
 				style(13.5, if selected { w600() } else { w500() }, color),
 				Align::Center,
 			);
 			self.push_hotspot(id, rect, Action::SettingsTab(tab), CursorKind::PointingHand);
-			tab_x += width + 6.0;
+			tab_x += width + SETTINGS_TAB_GAP;
+		}
+		if tabs_scrollable {
+			self.painter.pop_clip();
 		}
 
 		let content_area = Rect::new(

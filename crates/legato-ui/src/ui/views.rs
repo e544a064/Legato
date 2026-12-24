@@ -460,6 +460,10 @@ impl Ui {
 		let saved_sources_scroll = self.sources_scroll;
 		let saved_queue_scroll = self.queue_scroll;
 		let saved_settings_scroll = self.settings_scroll;
+		let saved_settings_tabs_scroll = self.settings_tabs_scroll;
+		let saved_settings_tabs_revealed = self.settings_tabs_revealed;
+		let saved_settings_tabs_viewport = self.settings_tabs_viewport;
+		let saved_settings_tabs_max_scroll = self.settings_tabs_max_scroll;
 		let saved_settings_tab = self.settings_tab;
 		let saved_explorer_scroll = self.explorer_scroll;
 		let saved_explorer_selected = self.explorer_selected;
@@ -505,6 +509,10 @@ impl Ui {
 		self.sources_scroll = saved_sources_scroll;
 		self.queue_scroll = saved_queue_scroll;
 		self.settings_scroll = saved_settings_scroll;
+		self.settings_tabs_scroll = saved_settings_tabs_scroll;
+		self.settings_tabs_revealed = saved_settings_tabs_revealed;
+		self.settings_tabs_viewport = saved_settings_tabs_viewport;
+		self.settings_tabs_max_scroll = saved_settings_tabs_max_scroll;
 		self.settings_tab = saved_settings_tab;
 		self.explorer_scroll = saved_explorer_scroll;
 		self.explorer_selected = saved_explorer_selected;

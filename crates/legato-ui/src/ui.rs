@@ -455,6 +455,12 @@ struct ScrollInertia {
 	last_time: Instant,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TouchTabsScroll {
+	start_x: f32,
+	start_scroll: f32,
+}
+
 #[derive(Clone, Debug)]
 struct TouchScrollbarPending {
 	target: ScrollTarget,
@@ -575,6 +581,7 @@ pub struct Ui {
 	pub(crate) text_menu: Option<TextFieldMenu>,
 	touch_pending: Option<TouchPending>,
 	touch_scroll: Option<TouchScroll>,
+	touch_tabs: Option<TouchTabsScroll>,
 	touch_scrollbar: Option<TouchScrollbarPending>,
 	touch_inertia: Option<ScrollInertia>,
 	autoscroll: Option<AutoScrollState>,
@@ -586,6 +593,10 @@ pub struct Ui {
 	pub(crate) explorer_scroll_memory: ExplorerScrollMemory,
 	pub(crate) queue_scroll: f32,
 	pub(crate) settings_scroll: f32,
+	pub(crate) settings_tabs_scroll: f32,
+	pub(crate) settings_tabs_revealed: Option<SettingsTab>,
+	pub(crate) settings_tabs_viewport: Rect,
+	pub(crate) settings_tabs_max_scroll: f32,
 	overscroll: OverscrollState,
 
 	pub(crate) explorer_location: Option<ExplorerLocation>,
@@ -821,6 +832,7 @@ impl Ui {
 			text_menu: None,
 			touch_pending: None,
 			touch_scroll: None,
+			touch_tabs: None,
 			touch_scrollbar: None,
 			touch_inertia: None,
 			autoscroll: None,
@@ -831,6 +843,10 @@ impl Ui {
 			explorer_scroll_memory: ExplorerScrollMemory::default(),
 			queue_scroll: 0.0,
 			settings_scroll: 0.0,
+			settings_tabs_scroll: 0.0,
+			settings_tabs_revealed: None,
+			settings_tabs_viewport: Rect::default(),
+			settings_tabs_max_scroll: 0.0,
 			overscroll: OverscrollState::default(),
 			explorer_location,
 			explorer_selected: None,
@@ -1376,6 +1392,10 @@ impl Ui {
 			self.update_pointer_interactions(x, y);
 			return;
 		}
+		if self.touch_tabs.is_some() {
+			self.update_touch_tabs(x);
+			return;
+		}
 		if self.touch_scrollbar.is_some() {
 			let (start, target) = {
 				let pending = self.touch_scrollbar.as_ref().unwrap();
@@ -1410,6 +1430,15 @@ impl Ui {
 		if let Some(pending) = self.touch_pending.as_mut() {
 			pending.moved = true;
 			pending.long_press_fired = false;
+		}
+		let horizontal = (x - start.0).abs() > (y - start.1).abs();
+		if horizontal && self.settings_tabs_draggable_at(start.0, start.1) {
+			self.touch_tabs = Some(TouchTabsScroll {
+				start_x: start.0,
+				start_scroll: self.settings_tabs_scroll,
+			});
+			self.update_touch_tabs(x);
+			return;
 		}
 		let Some(area) = self.scroll_area_at(start.0, start.1) else {
 			return;
@@ -1487,12 +1516,33 @@ impl Ui {
 		self.set_scroll_position(target, next, max_scroll);
 	}
 
+	fn settings_tabs_draggable_at(&self, x: f32, y: f32) -> bool {
+		self.view == MainView::Settings
+		&& self.layout.mobile
+		&& self.settings_tabs_max_scroll > 0.5
+		&& self.settings_tabs_viewport.contains(x, y)
+	}
+
+	fn update_touch_tabs(&mut self, x: f32) {
+		let Some(drag) = self.touch_tabs else {
+			return;
+		};
+		let max_scroll = self.settings_tabs_max_scroll;
+		self.settings_tabs_scroll = (
+			drag.start_scroll + (drag.start_x - x)
+		).clamp(0.0, max_scroll);
+	}
+
 	fn touch_ended(&mut self, x: f32, y: f32) {
 		self.pointer = (x, y);
 		self.pointer_inside = false;
 		self.set_hovered_id(None);
 		if self.active.is_some() {
 			self.update_pointer_up(x, y, UiMouseButton::Left);
+			return;
+		}
+		if self.touch_tabs.take().is_some() {
+			self.touch_pending = None;
 			return;
 		}
 		if let Some(pending) = self.touch_scrollbar.take() {
@@ -1557,6 +1607,7 @@ impl Ui {
 	fn clear_touch_gestures(&mut self) {
 		self.touch_pending = None;
 		self.touch_scroll = None;
+		self.touch_tabs = None;
 		self.touch_scrollbar = None;
 		self.touch_inertia = None;
 	}
@@ -2362,6 +2413,16 @@ impl Ui {
 	}
 
 	fn handle_wheel(&mut self, x: f32, y: f32, delta_y: f32) {
+		if self.settings_tabs_draggable_at(x, y) {
+			let delta = -delta_y * 54.0;
+			if delta == 0.0 {
+				return;
+			}
+			self.settings_tabs_scroll = (
+				self.settings_tabs_scroll + delta
+			).clamp(0.0, self.settings_tabs_max_scroll);
+			return;
+		}
 		let Some(area) = self.scroll_area_at(x, y) else {
 			return;
 		};
@@ -2960,6 +3021,7 @@ impl Ui {
 		self.switch_main_view(MainView::Settings);
 		self.settings_tab = tab;
 		self.settings_scroll = 0.0;
+		self.settings_tabs_revealed = None;
 	}
 
 	fn show_queue(&mut self) {
@@ -3151,6 +3213,7 @@ impl Ui {
 			Action::SettingsTab(tab) => {
 				if self.settings_tab != tab {
 					self.settings_tab = tab;
+					self.settings_tabs_revealed = None;
 					self.focused = None;
 					self.settings_scroll = 0.0;
 					self.remote_form_error = None;
@@ -3535,6 +3598,47 @@ fn reveal_scroll_for_index(index: usize, viewport_height: f32, max_scroll: f32) 
 
 fn toggled_keep_awake(supported: bool, enabled: bool) -> bool {
 	supported && !enabled
+}
+
+fn settings_tabs_max_scroll(total_width: f32, available_width: f32) -> f32 {
+	(total_width - available_width).max(0.0)
+}
+
+fn settings_tabs_start_x(
+	area: Rect,
+	total_width: f32,
+	scroll: f32,
+	scrollable: bool,
+	mobile: bool,
+	side_margin: f32,
+) -> f32 {
+	if !mobile {
+		area.x + side_margin
+	} else if scrollable {
+		area.x + side_margin - scroll
+	} else {
+		area.x + (area.w - total_width).max(0.0) * 0.5
+	}
+}
+
+fn settings_tabs_reveal_scroll(
+	scroll: f32,
+	max_scroll: f32,
+	viewport_width: f32,
+	tab_left: f32,
+	tab_right: f32,
+) -> f32 {
+	if max_scroll <= 0.0 || viewport_width <= 0.0 {
+		return 0.0;
+	}
+	let margin = 8.0_f32.min(viewport_width * 0.1);
+	let mut next = scroll.clamp(0.0, max_scroll);
+	if tab_left < next + margin {
+		next = (tab_left - margin).max(0.0);
+	} else if tab_right > next + viewport_width - margin {
+		next = (tab_right - viewport_width + margin).min(max_scroll);
+	}
+	next.clamp(0.0, max_scroll)
 }
 
 fn page_scroll_target(view: MainView) -> Option<ScrollTarget> {
@@ -4596,5 +4700,41 @@ mod tests {
 		assert!(!toggled_keep_awake(false, true));
 		assert!(toggled_keep_awake(true, false));
 		assert!(!toggled_keep_awake(true, true));
+	}
+
+	#[test]
+	fn settings_tabs_center_and_clamp_when_scrollable() {
+		let area = Rect::new(10.0, 0.0, 360.0, 800.0);
+		assert_eq!(
+			settings_tabs_start_x(area, 312.0, 0.0, false, true, 24.0),
+			34.0,
+		);
+		assert_eq!(
+			settings_tabs_start_x(area, 300.0, 0.0, false, true, 24.0),
+			40.0,
+		);
+		assert_eq!(
+			settings_tabs_start_x(area, 400.0, 30.0, true, true, 24.0),
+			4.0,
+		);
+		assert_eq!(
+			settings_tabs_start_x(area, 400.0, 0.0, false, false, 24.0),
+			34.0,
+		);
+		assert_eq!(settings_tabs_max_scroll(300.0, 312.0), 0.0);
+		assert_eq!(settings_tabs_max_scroll(400.0, 312.0), 88.0);
+	}
+
+	#[test]
+	fn settings_tabs_scroll_selected_tab_into_view() {
+		let kept = settings_tabs_reveal_scroll(0.0, 100.0, 320.0, 0.0, 90.0);
+		assert_eq!(kept, 0.0);
+		let revealed = settings_tabs_reveal_scroll(0.0, 100.0, 320.0, 280.0, 370.0);
+		assert!((revealed - 58.0).abs() < 0.001);
+		let clamped = settings_tabs_reveal_scroll(0.0, 100.0, 320.0, 360.0, 440.0);
+		assert!((clamped - 100.0).abs() < 0.001);
+		let reversed = settings_tabs_reveal_scroll(80.0, 100.0, 320.0, 20.0, 90.0);
+		assert!((reversed - 12.0).abs() < 0.001);
+		assert_eq!(settings_tabs_reveal_scroll(40.0, 0.0, 320.0, 0.0, 100.0), 0.0);
 	}
 }
