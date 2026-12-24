@@ -582,8 +582,13 @@ impl Ui {
 					if *active == target
 			)
 		);
+		let autoscroll_active = (
+			self.autoscroll.is_some_and(|autoscroll| autoscroll.target == target)
+		);
 		let show_explorer_index = (
-			target == ScrollTarget::Explorer && dragging && explorer_entries.is_some()
+			target == ScrollTarget::Explorer
+			&& (dragging || autoscroll_active)
+			&& explorer_entries.is_some()
 		);
 		if show_explorer_index {
 			let entries = explorer_entries.unwrap();
@@ -601,18 +606,20 @@ impl Ui {
 			let markers = (
 				explorer_letter_markers(&sections, track, travel, grab_offset, max_scroll)
 			);
-			for (section_index, label, y) in markers {
-				let active = active_section == Some(section_index);
+			let mut active_marker_y = None;
+			for (section_index, label, y) in &markers {
+				let active = active_section == Some(*section_index);
 				if active {
+					active_marker_y = Some(*y);
 					self.painter.circle(
 						center_x,
-						y,
+						*y,
 						7.0,
 						theme::ACCENT.with_alpha(0.26),
 					);
 				}
 				self.painter.text_in(
-					Rect::new(center_x - 8.0, y - 7.0, 16.0, 14.0),
+					Rect::new(center_x - 8.0, *y - 7.0, 16.0, 14.0),
 					&label.to_string(),
 					style(
 						9.0,
@@ -624,9 +631,12 @@ impl Ui {
 			}
 			if let Some(active_index) = active_section {
 				if let Some(section) = sections.get(active_index) {
-					let bubble_y = (
-						self.pointer.1.clamp(track.y + 19.0, track.bottom() - 19.0)
-					);
+					let bubble_target_y = if dragging {
+						self.pointer.1
+					} else {
+						active_marker_y.unwrap_or(track.y + thumb_offset + thumb_height * 0.5)
+					};
+					let bubble_y = bubble_target_y.clamp(track.y + 19.0, track.bottom() - 19.0);
 					let bubble_x = center_x - 34.0;
 					self.painter.circle(bubble_x, bubble_y, 19.0, theme::ACCENT);
 					self.painter.text_in(

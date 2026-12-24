@@ -1939,7 +1939,8 @@ impl Ui {
 		};
 		self.scrollbar_animating = false;
 		let pending_touch = self.touch_scrollbar.as_ref().map(|pending| pending.target);
-		if let Some(target) = dragging.or(pending_touch).or(hovered) {
+		let autoscroll = self.autoscroll.map(|autoscroll| autoscroll.target);
+		if let Some(target) = dragging.or(pending_touch).or(autoscroll).or(hovered) {
 			if self.scrollbar_growth_target != Some(target) {
 				self.scrollbar_growth_target = Some(target);
 				self.scrollbar_growth = 0.0;
