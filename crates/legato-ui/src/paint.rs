@@ -1070,41 +1070,47 @@ impl Painter {
 				bottom: (clip.bottom() * device_scale).ceil() as i32,
 			}
 		};
-		let occluders = if self.text_layer == TextLayer::Base && !has_layer {
-			self.text_occluders.clone()
+		let spans = if (
+			self.text_layer == TextLayer::Base
+			&& !has_layer
+			&& !self.text_occluders.is_empty()
+		) {
+			let line = Rect::new(draw_left - 2.0, y - 2.0, width + 4.0, style.size * 1.35 + 4.0);
+			let spans = visible_text_spans(clip, line, &self.text_occluders);
+			if spans.is_empty() {
+				return width;
+			}
+			Some(spans)
 		} else {
-			Vec::new()
+			None
 		};
 		let buffer_index = self.text_buffers.len();
 		let mut color = style.color;
 		color.a = (color.a * layer_alpha).clamp(0.0, 1.0);
 		let (r, g, b, a) = color.byte_channels();
 		let color = GlyphonColor::rgba(r, g, b, a);
-		if occluders.is_empty() {
-			self.text_buffers.push(buffer);
-			self.text_draws.push(TextDraw {
-				buffer_index,
-				left: physical_left,
-				top: physical_top,
-				scale: glyph_scale,
-				bounds: bounds_for(clip.x, clip.right()),
-				color,
-				layer: self.text_layer,
-			});
-		} else {
-			let line = Rect::new(draw_left - 2.0, y - 2.0, width + 4.0, style.size * 1.35 + 4.0);
-			let spans = visible_text_spans(clip, line, &occluders);
-			if spans.is_empty() {
-				return width;
+		self.text_buffers.push(buffer);
+		match spans {
+			Some(spans) => {
+				for (span_left, span_right) in spans {
+					self.text_draws.push(TextDraw {
+						buffer_index,
+						left: physical_left,
+						top: physical_top,
+						scale: glyph_scale,
+						bounds: bounds_for(span_left, span_right),
+						color,
+						layer: self.text_layer,
+					});
+				}
 			}
-			self.text_buffers.push(buffer);
-			for (span_left, span_right) in spans {
+			None => {
 				self.text_draws.push(TextDraw {
 					buffer_index,
 					left: physical_left,
 					top: physical_top,
 					scale: glyph_scale,
-					bounds: bounds_for(span_left, span_right),
+					bounds: bounds_for(clip.x, clip.right()),
 					color,
 					layer: self.text_layer,
 				});
