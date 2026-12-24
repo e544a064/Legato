@@ -60,6 +60,26 @@ impl BackGesture {
 	pub(crate) fn is_settling(&self) -> bool {
 		self.settle.is_some()
 	}
+
+	fn apply_framework_progress(&mut self, progress: f32) -> bool {
+		if self.is_settling() || progress >= 0.999 {
+			return false;
+		}
+		self.progress = progress.clamp(0.0, 1.0);
+		self.touch = None;
+		true
+	}
+
+	fn apply_touch_progress(&mut self, x: f32, width: f32) -> bool {
+		if self.is_settling() {
+			return false;
+		}
+		let Some(touch) = self.touch else {
+			return false;
+		};
+		self.progress = back_touch_progress(touch.start_x, touch.direction, x, width);
+		true
+	}
 }
 
 impl Ui {
@@ -113,9 +133,7 @@ impl Ui {
 	}
 
 	fn prepare_for_back_gesture(&mut self) {
-		self.touch_pending = None;
-		self.touch_scroll = None;
-		self.touch_inertia = None;
+		self.clear_touch_gestures();
 		self.active = None;
 		self.cancel_autoscroll();
 		self.clear_overscroll();
@@ -173,39 +191,21 @@ impl Ui {
 			}),
 			_ => None,
 		};
-		let progress = match touch {
-			Some(touch) => (
-				self
-				. last_touch_x
-				. map_or(progress.clamp(0.0, 1.0), |x| {
-					back_touch_progress(touch.start_x, touch.direction, x, self.layout.width)
-				})
-			),
-			None => 0.0,
-		};
+		let progress = progress.clamp(0.0, 1.0);
 		self.start_back_gesture(target, progress, None, touch);
 	}
 
 	pub fn back_gesture_progressed(&mut self, progress: f32) {
 		if let Some(gesture) = self.back_gesture.as_mut() {
-			if !gesture.is_settling() && gesture.touch.is_none() && progress < 0.999 {
-				gesture.progress = progress.clamp(0.0, 1.0);
-			}
+			gesture.apply_framework_progress(progress);
 		}
 	}
 
 	pub(crate) fn back_gesture_touch_moved(&mut self, x: f32) {
 		let width = self.layout.width;
-		let Some(gesture) = self.back_gesture.as_mut() else {
-			return;
-		};
-		if gesture.is_settling() {
-			return;
+		if let Some(gesture) = self.back_gesture.as_mut() {
+			gesture.apply_touch_progress(x, width);
 		}
-		let Some(touch) = gesture.touch else {
-			return;
-		};
-		gesture.progress = back_touch_progress(touch.start_x, touch.direction, x, width);
 	}
 
 	pub fn begin_back_commit(&mut self) -> bool {
@@ -460,7 +460,16 @@ fn back_touch_progress(start_x: f32, direction: f32, x: f32, width: f32) -> f32 
 
 #[cfg(test)]
 mod tests {
-	use super::back_touch_progress;
+	use std::time::Instant;
+
+	use super::{
+		BACK_COMMIT_MS,
+		BackGesture,
+		BackSettle,
+		BackTarget,
+		BackTouch,
+		back_touch_progress,
+	};
 
 	#[test]
 	fn back_touch_progress_follows_both_edges_and_reverses() {
@@ -470,5 +479,50 @@ mod tests {
 		assert_eq!(back_touch_progress(400.0, -1.0, 300.0, 400.0), 0.5);
 		assert_eq!(back_touch_progress(400.0, -1.0, 380.0, 400.0), 0.1);
 		assert_eq!(back_touch_progress(0.0, 1.0, -20.0, 400.0), 0.0);
+	}
+
+	#[test]
+	fn framework_progress_updates_touch_tracked_gesture() {
+		let mut gesture = BackGesture {
+			target: BackTarget::SettingsToQueue,
+			progress: 0.0,
+			settle: None,
+			explorer_preview: None,
+			touch: Some(BackTouch {
+				start_x: 0.0,
+				direction: 1.0,
+			}),
+		};
+		assert!(gesture.apply_touch_progress(100.0, 400.0));
+		assert!((gesture.progress - 0.5).abs() < 0.001);
+		assert!(gesture.apply_framework_progress(0.37));
+		assert!((gesture.progress - 0.37).abs() < 0.001);
+		assert!(!gesture.apply_touch_progress(200.0, 400.0));
+		assert!((gesture.progress - 0.37).abs() < 0.001);
+		assert!(!gesture.apply_framework_progress(1.0));
+		assert!((gesture.progress - 0.37).abs() < 0.001);
+	}
+
+	#[test]
+	fn settling_back_gesture_ignores_progress() {
+		let settle = BackSettle {
+			from: 0.2,
+			to: 1.0,
+			started: Instant::now(),
+			duration_ms: BACK_COMMIT_MS,
+		};
+		let mut gesture = BackGesture {
+			target: BackTarget::SourcesToQueue,
+			progress: 0.2,
+			settle: Some(settle),
+			explorer_preview: None,
+			touch: Some(BackTouch {
+				start_x: 0.0,
+				direction: 1.0,
+			}),
+		};
+		assert!(!gesture.apply_framework_progress(0.6));
+		assert!(!gesture.apply_touch_progress(150.0, 400.0));
+		assert_eq!(gesture.progress, 0.2);
 	}
 }

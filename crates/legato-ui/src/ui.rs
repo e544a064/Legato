@@ -592,7 +592,6 @@ pub struct Ui {
 	touch_scrollbar: Option<TouchScrollbarPending>,
 	touch_inertia: Option<ScrollInertia>,
 	autoscroll: Option<AutoScrollState>,
-	last_touch_x: Option<f32>,
 
 	pub(crate) sidebar_scroll: f32,
 	pub(crate) sources_scroll: f32,
@@ -845,7 +844,6 @@ impl Ui {
 			touch_scrollbar: None,
 			touch_inertia: None,
 			autoscroll: None,
-			last_touch_x: None,
 			sidebar_scroll: 0.0,
 			sources_scroll: 0.0,
 			explorer_scroll: 0.0,
@@ -1143,12 +1141,6 @@ impl Ui {
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
-		if let UiInput::Touch { phase, x, .. } = &input {
-			match phase {
-				TouchPhase::Started | TouchPhase::Moved => self.last_touch_x = Some(*x),
-				TouchPhase::Ended | TouchPhase::Cancelled => self.last_touch_x = None,
-			}
-		}
 		if self.back_gesture.is_some() {
 			if let UiInput::Touch { phase: TouchPhase::Moved, x, .. } = &input {
 				self.back_gesture_touch_moved(*x);
