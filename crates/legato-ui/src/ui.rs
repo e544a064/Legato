@@ -1139,7 +1139,6 @@ impl Ui {
 			UiInput::PointerLeft => {
 				self.pointer_inside = false;
 				self.set_hovered_id(None);
-				self.cancel_autoscroll();
 			}
 			UiInput::Touch { phase, x, y } => {
 				self.handle_touch(phase, x, y);
