@@ -17,7 +17,7 @@ use crate::ui::{
 	clear_queue_prompt,
 };
 
-use super::QUEUE_ROW_HEIGHT;
+use super::{KEEP_AWAKE_HEADER_RESERVE, QUEUE_ROW_HEIGHT};
 
 const QUEUE_ROW_STRETCH: f32 = 6.5;
 
@@ -67,8 +67,18 @@ impl Ui {
 		} else {
 			None
 		};
+		let header_reserve = if self.keep_awake_supported && layout.mobile {
+			KEEP_AWAKE_HEADER_RESERVE
+		} else {
+			0.0
+		};
 		self.draw_secondary_button(
-			Rect::new(area.right() - 24.0 - clear_width, area.y + 30.0, clear_width, 36.0),
+			Rect::new(
+				area.right() - 24.0 - header_reserve - clear_width,
+				area.y + 30.0,
+				clear_width,
+				36.0,
+			),
 			clear_label,
 			Some(Icon::Trash),
 			clear_action,

@@ -723,6 +723,7 @@ struct AndroidUi {
 	text_field_from_native: bool,
 	last_screen: UiScreen,
 	last_back_enabled: Option<bool>,
+	last_keep_awake: Option<bool>,
 }
 
 impl AndroidUi {
@@ -739,6 +740,7 @@ impl AndroidUi {
 			text_field_from_native: false,
 			last_screen: screen_from_code(LAST_SCREEN.load(Ordering::Acquire)),
 			last_back_enabled: None,
+			last_keep_awake: None,
 		}
 	}
 
@@ -870,13 +872,18 @@ impl AndroidUi {
 			ui.set_snapshot(snapshot);
 			self.ui = Some(ui);
 		}
+		if let Some(ui) = self.ui.as_mut() {
+			ui.set_keep_awake_supported(true);
+		}
 		self.last_revision = revision;
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
 		self.last_back_enabled = None;
+		self.last_keep_awake = None;
 		self.update_insets();
 		self.sync_text_field();
 		self.sync_back_state();
+		self.sync_keep_awake();
 		window.request_redraw();
 	}
 
@@ -891,6 +898,7 @@ impl AndroidUi {
 		self.last_text_field_key.clear();
 		self.last_text_field_text.clear();
 		self.last_back_enabled = None;
+		self.last_keep_awake = None;
 		self.text_field_from_native = false;
 		let _ = bridge_void("clearTextField", "()V", &[]);
 	}
@@ -953,6 +961,7 @@ impl AndroidUi {
 		self.drain_text_events();
 		self.sync_text_field();
 		self.sync_back_state();
+		self.sync_keep_awake();
 		if request_redraw {
 			self.request_redraw();
 		}
@@ -970,6 +979,28 @@ impl AndroidUi {
 			env.call_static_method(
 				&class,
 				"setBackCallbackEnabled",
+				"(Z)V",
+				&[JValue::Bool(flag)],
+			)?;
+			Ok(())
+		});
+	}
+
+	fn sync_keep_awake(&mut self) {
+		let Some(ui) = self.ui.as_ref() else {
+			return;
+		};
+		let enabled = ui.keep_awake_enabled();
+		if self.last_keep_awake == Some(enabled) {
+			return;
+		}
+		self.last_keep_awake = Some(enabled);
+		let flag: jboolean = if enabled { 1 } else { 0 };
+		let _ = with_java_env(|env| {
+			let class = bridge_class(env)?;
+			env.call_static_method(
+				&class,
+				"setKeepScreenOn",
 				"(Z)V",
 				&[JValue::Bool(flag)],
 			)?;
@@ -1225,6 +1256,7 @@ impl AndroidUi {
 		frame.present();
 		self.sync_text_field();
 		self.sync_back_state();
+		self.sync_keep_awake();
 		if exit_requested {
 			self.finish_activity();
 		}
@@ -1366,6 +1398,7 @@ impl ApplicationHandler<WakeEvent> for AndroidUi {
 		self.process_back_events();
 		self.sync_text_field();
 		self.sync_back_state();
+		self.sync_keep_awake();
 		self.update_insets();
 		let continuous = (
 			self

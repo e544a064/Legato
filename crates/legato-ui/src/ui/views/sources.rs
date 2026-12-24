@@ -14,6 +14,8 @@ use crate::ui::{
 	Ui,
 };
 
+use super::KEEP_AWAKE_HEADER_RESERVE;
+
 const SOURCE_ROW_HEIGHT: f32 = 62.0;
 
 enum SourceRow {
@@ -44,14 +46,19 @@ impl Ui {
 		if area.w <= 20.0 || area.h <= 20.0 {
 			return;
 		}
+		let header_reserve = if self.keep_awake_supported && layout.mobile {
+			KEEP_AWAKE_HEADER_RESERVE
+		} else {
+			0.0
+		};
 		self.painter.text_in(
-			Rect::new(area.x + 22.0, area.y + 18.0, area.w - 44.0, 34.0),
+			Rect::new(area.x + 22.0, area.y + 18.0, area.w - 44.0 - header_reserve, 34.0),
 			"Sources",
 			style(24.0, w700(), theme::TEXT),
 			Align::Left,
 		);
 		self.painter.text_in(
-			Rect::new(area.x + 23.0, area.y + 52.0, area.w - 46.0, 18.0),
+			Rect::new(area.x + 23.0, area.y + 52.0, area.w - 46.0 - header_reserve, 18.0),
 			"Local folders and WebDAV connections",
 			style(12.0, w400(), theme::TEXT_MUTED),
 			Align::Left,

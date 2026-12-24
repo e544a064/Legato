@@ -8,7 +8,7 @@ use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
 use crate::ui::{Action, CursorKind, Layout, ScrollTarget, TrackMenuAction, Ui};
 
-use super::EXPLORER_ROW_HEIGHT;
+use super::{EXPLORER_ROW_HEIGHT, KEEP_AWAKE_HEADER_RESERVE};
 
 const EXPLORER_ROW_STRETCH: f32 = 5.0;
 
@@ -54,7 +54,12 @@ impl Ui {
 		// Breadcrumbs fill the remaining space on the navigation row.
 		let crumbs = snapshot.explorer.breadcrumbs.clone();
 		let mut crumb_x = nav_x + 8.0;
-		let crumbs_max_x = area.right() - 22.0;
+		let header_reserve = if self.keep_awake_supported && layout.mobile {
+			KEEP_AWAKE_HEADER_RESERVE
+		} else {
+			0.0
+		};
+		let crumbs_max_x = area.right() - 22.0 - header_reserve;
 		for (index, crumb) in crumbs.iter().enumerate() {
 			let is_last = index + 1 == crumbs.len();
 			let text_style = style(

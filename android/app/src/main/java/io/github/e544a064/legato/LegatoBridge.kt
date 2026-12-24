@@ -20,6 +20,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.view.inputmethod.EditorInfo
@@ -287,6 +288,18 @@ object LegatoBridge {
 	fun finishActivity() {
 		mainHandler.post {
 			activityRef?.get()?.moveTaskToBack(true)
+		}
+	}
+
+	@JvmStatic
+	fun setKeepScreenOn(enabled: Boolean) {
+		mainHandler.post {
+			val window = activityRef?.get()?.window ?: return@post
+			if (enabled) {
+				window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+			} else {
+				window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+			}
 		}
 	}
 

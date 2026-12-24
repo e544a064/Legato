@@ -57,6 +57,10 @@ mod sources;
 
 pub const EXPLORER_ROW_HEIGHT: f32 = 46.0;
 pub const QUEUE_ROW_HEIGHT: f32 = 58.0;
+const KEEP_AWAKE_BUTTON_SIZE: f32 = 36.0;
+const KEEP_AWAKE_BUTTON_RIGHT_MARGIN: f32 = 24.0;
+const KEEP_AWAKE_BUTTON_GAP: f32 = 10.0;
+pub(super) const KEEP_AWAKE_HEADER_RESERVE: f32 = KEEP_AWAKE_BUTTON_SIZE + KEEP_AWAKE_BUTTON_GAP;
 const CONTEXT_MENU_WIDTH: f32 = 210.0;
 const CONTEXT_MENU_HEADER_HEIGHT: f32 = 36.0;
 const CONTEXT_MENU_ITEM_HEIGHT: f32 = 36.0;
@@ -200,6 +204,9 @@ impl Ui {
 		self.painter.set_foreground_layer(true);
 		self.painter.push_clip(layout.main);
 		self.draw_autoscroll_marker(&layout);
+		if mobile {
+			self.draw_keep_awake_toggle(&layout);
+		}
 		self.painter.pop_clip();
 		self.painter.set_foreground_layer(false);
 		if layout.mobile {
@@ -219,6 +226,43 @@ impl Ui {
 		};
 		self.set_hovered_id(hovered);
 		self.painter.paint(device, queue, encoder, target);
+	}
+
+	fn draw_keep_awake_toggle(&mut self, layout: &Layout) {
+		if !self.keep_awake_supported || !layout.mobile {
+			return;
+		}
+		let rect = keep_awake_button_rect(layout);
+		let id = self.reserve_id();
+		let hovered = self.is_hovered(id);
+		let active = self.keep_awake;
+		let fill = if active {
+			if hovered { theme::ACCENT_BRIGHT } else { theme::ACCENT }
+		} else if hovered {
+			theme::HOVER_STRONG
+		} else {
+			theme::ELEVATED
+		};
+		self.painter.rounded_rect(rect, 11.0, fill);
+		if !active {
+			self.draw_rounded_border(rect, 11.0, theme::BORDER);
+		}
+		let color = if active {
+			theme::ACCENT_DARK
+		} else if hovered {
+			theme::TEXT
+		} else {
+			theme::TEXT_SECONDARY
+		};
+		icons::draw(
+			&mut self.painter,
+			rect.x + rect.w * 0.5,
+			rect.y + rect.h * 0.5,
+			Icon::Coffee,
+			18.0,
+			color,
+		);
+		self.push_hotspot(id, rect, Action::ToggleKeepAwake, CursorKind::PointingHand);
 	}
 
 	fn draw_autoscroll_marker(&mut self, layout: &Layout) {
@@ -1939,6 +1983,15 @@ fn badge_bump_curve(progress: f32) -> f32 {
 	} else {
 		1.0 - ease_out_cubic((progress - rise) / (1.0 - rise))
 	}
+}
+
+fn keep_awake_button_rect(layout: &Layout) -> Rect {
+	Rect::new(
+		layout.main.right() - KEEP_AWAKE_BUTTON_RIGHT_MARGIN - KEEP_AWAKE_BUTTON_SIZE,
+		layout.main.y + 22.0,
+		KEEP_AWAKE_BUTTON_SIZE,
+		KEEP_AWAKE_BUTTON_SIZE,
+	)
 }
 
 pub(super) fn tooltip_rect(anchor: Rect, text_width: f32, layout: &Layout) -> Rect {

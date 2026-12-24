@@ -335,6 +335,7 @@ pub(crate) enum Action {
 	DismissQueueMenu,
 	QueueDragStart(u64),
 	Scrollbar(ScrollTarget),
+	ToggleKeepAwake,
 	ClearQueue,
 	ConfirmClearQueue,
 	DismissClearQueue,
@@ -565,6 +566,8 @@ pub struct Ui {
 	pub(crate) layout_mode: UiLayout,
 	pub(crate) insets: UiInsets,
 	pub(crate) platform_requests: Vec<PlatformRequest>,
+	pub(crate) keep_awake_supported: bool,
+	pub(crate) keep_awake: bool,
 	pub(crate) text_fields: Vec<TextFieldInfo>,
 	pub(crate) text_selections: HashMap<Field, TextSelection>,
 	pub(crate) text_field_leading: HashMap<Field, usize>,
@@ -809,6 +812,8 @@ impl Ui {
 			layout_mode: UiLayout::Desktop,
 			insets: UiInsets::default(),
 			platform_requests: Vec::new(),
+			keep_awake_supported: false,
+			keep_awake: false,
 			text_fields: Vec::new(),
 			text_selections: HashMap::new(),
 			text_field_leading: HashMap::new(),
@@ -876,6 +881,17 @@ impl Ui {
 
 	pub fn take_platform_requests(&mut self) -> Vec<PlatformRequest> {
 		std::mem::take(&mut self.platform_requests)
+	}
+
+	pub fn set_keep_awake_supported(&mut self, supported: bool) {
+		self.keep_awake_supported = supported;
+		if !supported {
+			self.keep_awake = false;
+		}
+	}
+
+	pub fn keep_awake_enabled(&self) -> bool {
+		self.keep_awake_supported && self.keep_awake
 	}
 
 	pub fn scale_factor(&self) -> f64 {
@@ -3314,6 +3330,12 @@ impl Ui {
 			}
 			Action::QueueDragStart(_) => {}
 			Action::Scrollbar(_) => {}
+			Action::ToggleKeepAwake => {
+				self.keep_awake = toggled_keep_awake(
+					self.keep_awake_supported,
+					self.keep_awake,
+				);
+			}
 			Action::ClearQueue => {
 				if clear_queue_prompt(&self.snapshot).is_some() {
 					self.clear_queue_confirm = true;
@@ -3509,6 +3531,10 @@ fn reveal_scroll_for_index(index: usize, viewport_height: f32, max_scroll: f32) 
 	let row_center = (index as f32 + 0.5) * views::EXPLORER_ROW_HEIGHT;
 	let desired = row_center - viewport_height * 0.5;
 	desired.clamp(0.0, max_scroll.max(0.0))
+}
+
+fn toggled_keep_awake(supported: bool, enabled: bool) -> bool {
+	supported && !enabled
 }
 
 fn page_scroll_target(view: MainView) -> Option<ScrollTarget> {
@@ -4562,5 +4588,13 @@ mod tests {
 		assert_eq!(sanitize_single_line_text("C:\\My Music\\café 🎵"), "C:\\My Music\\café 🎵");
 		assert_eq!(sanitize_single_line_text("\"C:\\Music\" "), "\"C:\\Music\" ");
 		assert_eq!(sanitize_single_line_text("p@ss word!"), "p@ss word!");
+	}
+
+	#[test]
+	fn keep_awake_toggle_requires_support() {
+		assert!(!toggled_keep_awake(false, false));
+		assert!(!toggled_keep_awake(false, true));
+		assert!(toggled_keep_awake(true, false));
+		assert!(!toggled_keep_awake(true, true));
 	}
 }

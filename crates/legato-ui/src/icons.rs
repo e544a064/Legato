@@ -41,6 +41,7 @@ pub enum Icon {
 	Disk,
 	Speaker,
 	Info,
+	Coffee,
 }
 
 const C_CLEF_BODY: [(f32, f32); 76] = [
@@ -482,6 +483,63 @@ pub fn draw(painter: &mut Painter, cx: f32, cy: f32, icon: Icon, s: f32, color: 
 			painter.polyline(&ring, w, color, true);
 			painter.circle(cx, cy - 0.16 * s, 0.05 * s, color);
 			painter.line(cx, cy - 0.03 * s, cx, cy + 0.20 * s, w, color);
+		}
+		Icon::Coffee => {
+			painter.polyline(
+				&[
+					at(-0.32, -0.18),
+					at(0.22, -0.18),
+					at(0.18, 0.12),
+					at(0.10, 0.24),
+					at(-0.20, 0.24),
+					at(-0.28, 0.12),
+				],
+				w,
+				color,
+				true,
+			);
+			painter.polyline(
+				&[
+					at(0.22, -0.08),
+					at(0.38, -0.06),
+					at(0.42, 0.06),
+					at(0.34, 0.16),
+					at(0.19, 0.14),
+				],
+				w,
+				color,
+				false,
+			);
+			painter.line(
+				cx - 0.36 * s,
+				cy + 0.36 * s,
+				cx + 0.32 * s,
+				cy + 0.36 * s,
+				w,
+				color,
+			);
+			painter.polyline(
+				&[
+					at(-0.14, -0.27),
+					at(-0.07, -0.32),
+					at(-0.14, -0.37),
+					at(-0.07, -0.42),
+				],
+				w * 0.85,
+				color,
+				false,
+			);
+			painter.polyline(
+				&[
+					at(0.04, -0.27),
+					at(0.11, -0.32),
+					at(0.04, -0.37),
+					at(0.11, -0.42),
+				],
+				w * 0.85,
+				color,
+				false,
+			);
 		}
 	}
 }
