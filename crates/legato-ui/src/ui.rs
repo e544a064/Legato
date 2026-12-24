@@ -556,6 +556,9 @@ pub struct Ui {
 	scrollbar_growth_target: Option<ScrollTarget>,
 	scrollbar_last_time: Instant,
 	scrollbar_animating: bool,
+	scrollbar_index_progress: f32,
+	scrollbar_index_active: bool,
+	scrollbar_index_last_time: Instant,
 	pub(crate) next_hotspot_id: u64,
 	pub(crate) active: Option<ActiveInteraction>,
 	pub(crate) last_click: Option<(Instant, (f32, f32), ClickTarget)>,
@@ -633,6 +636,13 @@ const SCROLLBAR_TOUCH_HOT_ZONE_PADDING_Y: f32 = 8.0;
 const AUTOSCROLL_DEAD_ZONE: f32 = 8.0;
 const AUTOSCROLL_GAIN: f32 = 12.0;
 const AUTOSCROLL_MAX_SPEED: f32 = 2800.0;
+const EXPLORER_INDEX_OPEN_SECS: f32 = 0.26;
+const EXPLORER_INDEX_CLOSE_SECS: f32 = 0.16;
+const EXPLORER_INDEX_OVERSHOOT: f32 = 1.6;
+const EXPLORER_RAIL_WIDTH: f32 = 16.0;
+const EXPLORER_BUBBLE_RADIUS: f32 = 19.0;
+const EXPLORER_BUBBLE_GAP: f32 = 7.0;
+const EXPLORER_BUBBLE_FLAT_SCALE: f32 = 0.22;
 const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
@@ -790,6 +800,9 @@ impl Ui {
 			scrollbar_growth_target: None,
 			scrollbar_last_time: Instant::now(),
 			scrollbar_animating: false,
+			scrollbar_index_progress: 0.0,
+			scrollbar_index_active: false,
+			scrollbar_index_last_time: Instant::now(),
 			next_hotspot_id: 1,
 			active: None,
 			last_click: None,
@@ -1031,6 +1044,7 @@ impl Ui {
 		|| self.touch_inertia.is_some()
 		|| self.overscroll.target.is_some()
 		|| self.scrollbar_animating
+		|| self.scrollbar_index_animating()
 		|| self.autoscroll.is_some()
 		|| self.queue_feedback.is_active(Instant::now())
 		|| self.tooltip_waiting(Instant::now())
@@ -1040,7 +1054,13 @@ impl Ui {
 		self.back_animation_active()
 		|| self.overscroll.target.is_some()
 		|| self.scrollbar_animating
+		|| self.scrollbar_index_animating()
 		|| self.autoscroll.is_some()
+	}
+
+	fn scrollbar_index_animating(&self) -> bool {
+		(self.scrollbar_index_active && self.scrollbar_index_progress < 1.0)
+		|| (!self.scrollbar_index_active && self.scrollbar_index_progress > 0.0)
 	}
 
 	pub(crate) fn set_hovered_id(&mut self, hovered_id: Option<u64>) {
@@ -1956,6 +1976,38 @@ impl Ui {
 			} else {
 				self.scrollbar_animating = true;
 			}
+		}
+	}
+
+	fn advance_explorer_index(&mut self, now: Instant) {
+		let active = (
+			self.autoscroll.is_some_and(|autoscroll| autoscroll.target == ScrollTarget::Explorer)
+			|| matches!(
+				&self.active,
+				Some(ActiveInteraction::ScrollbarDrag { target, .. })
+					if *target == ScrollTarget::Explorer
+			)
+		);
+		if active && !self.scrollbar_index_active {
+			self.scrollbar_index_active = true;
+			self.scrollbar_index_last_time = now;
+			return;
+		}
+		let dt = (
+			now.duration_since(self.scrollbar_index_last_time)
+			. as_secs_f32()
+			. clamp(0.0, 0.05)
+		);
+		self.scrollbar_index_last_time = now;
+		if active {
+			self.scrollbar_index_progress = (
+				self.scrollbar_index_progress + dt / EXPLORER_INDEX_OPEN_SECS
+			).min(1.0);
+		} else {
+			self.scrollbar_index_active = false;
+			self.scrollbar_index_progress = (
+				self.scrollbar_index_progress - dt / EXPLORER_INDEX_CLOSE_SECS
+			).max(0.0);
 		}
 	}
 
@@ -3626,6 +3678,64 @@ fn autoscroll_scroll_position(
 	(current + velocity * dt.max(0.0)).clamp(0.0, max_scroll)
 }
 
+fn ease_out_back(progress: f32, overshoot: f32) -> f32 {
+	let progress = progress.clamp(0.0, 1.0);
+	let shifted = progress - 1.0;
+	let factor = overshoot + 1.0;
+	1.0 + factor * shifted.powi(3) + overshoot * shifted.powi(2)
+}
+
+fn explorer_index_reveal(progress: f32, active: bool) -> f32 {
+	let progress = progress.clamp(0.0, 1.0);
+	if active {
+		ease_out_back(progress, EXPLORER_INDEX_OVERSHOOT)
+	} else {
+		progress * progress * (3.0 - 2.0 * progress)
+	}
+}
+
+fn explorer_bubble_rect(
+	center_x: f32,
+	center_y: f32,
+	progress: f32,
+	active: bool,
+) -> Rect {
+	let diameter = EXPLORER_BUBBLE_RADIUS * 2.0;
+	let progress = progress.clamp(0.0, 1.0);
+	let (width_scale, height_scale) = if active {
+		let width_scale = ease_out_back(progress, EXPLORER_INDEX_OVERSHOOT);
+		let eased_height = 1.0 - (1.0 - progress).powi(3);
+		let height_scale = (
+			EXPLORER_BUBBLE_FLAT_SCALE
+			+ (1.0 - EXPLORER_BUBBLE_FLAT_SCALE) * eased_height
+		);
+		(width_scale, height_scale)
+	} else {
+		let eased = progress * progress * (3.0 - 2.0 * progress);
+		let height_scale = (
+			EXPLORER_BUBBLE_FLAT_SCALE
+			+ (1.0 - EXPLORER_BUBBLE_FLAT_SCALE) * eased
+		);
+		(eased, height_scale)
+	};
+	let width = (diameter * width_scale).max(0.0);
+	let height = diameter * height_scale.max(0.0);
+	let rail_left = center_x - EXPLORER_RAIL_WIDTH * 0.5;
+	let right_edge = rail_left - EXPLORER_BUBBLE_GAP;
+	Rect::new(
+		right_edge - width,
+		center_y - height * 0.5,
+		width,
+		height,
+	)
+}
+
+fn explorer_rail_width(thumb_width: f32, progress: f32, active: bool) -> f32 {
+	let start = thumb_width.clamp(4.0, EXPLORER_RAIL_WIDTH);
+	let reveal = explorer_index_reveal(progress, active).max(0.0);
+	start + (EXPLORER_RAIL_WIDTH - start) * reveal
+}
+
 fn explorer_section_label(name: &str) -> char {
 	let first = name.trim_start().chars().next();
 	match first {
@@ -4264,6 +4374,80 @@ mod tests {
 		);
 		assert_eq!(autoscroll_velocity(1000.0, 100.0), AUTOSCROLL_MAX_SPEED);
 		assert_eq!(autoscroll_velocity(-1000.0, 100.0), -AUTOSCROLL_MAX_SPEED);
+	}
+
+	#[test]
+	fn explorer_index_reveal_eases_out_with_slight_overshoot() {
+		assert!(explorer_index_reveal(0.0, true).abs() < 0.0001);
+		assert!((explorer_index_reveal(1.0, true) - 1.0).abs() < 0.001);
+		let mut peak = 0.0_f32;
+		for index in 0..=1000 {
+			let progress = index as f32 / 1000.0;
+			peak = peak.max(explorer_index_reveal(progress, true));
+		}
+		assert!(peak > 1.03);
+		assert!(peak < 1.15);
+		assert_eq!(explorer_index_reveal(0.0, false), 0.0);
+		assert_eq!(explorer_index_reveal(1.0, false), 1.0);
+		assert!((explorer_index_reveal(0.5, false) - 0.5).abs() < 0.001);
+		let mut previous = 0.0_f32;
+		for index in 1..=100 {
+			let progress = index as f32 / 100.0;
+			let reveal = explorer_index_reveal(progress, false);
+			assert!(reveal >= previous && reveal <= 1.0);
+			previous = reveal;
+		}
+	}
+
+	#[test]
+	fn explorer_bubble_starts_flat_and_stretches_into_circle() {
+		let center_x = 100.0;
+		let center_y = 100.0;
+		let diameter = EXPLORER_BUBBLE_RADIUS * 2.0;
+		let fixed_right = center_x - EXPLORER_RAIL_WIDTH * 0.5 - EXPLORER_BUBBLE_GAP;
+		let start = explorer_bubble_rect(center_x, center_y, 0.0, true);
+		assert!(start.w.abs() < 0.001);
+		assert!((start.h - diameter * EXPLORER_BUBBLE_FLAT_SCALE).abs() < 0.001);
+		assert!((start.x + start.w - fixed_right).abs() < 0.001);
+		let resting = explorer_bubble_rect(center_x, center_y, 1.0, true);
+		assert!((resting.w - diameter).abs() < 0.001);
+		assert!((resting.h - diameter).abs() < 0.001);
+		assert!((resting.y + resting.h * 0.5 - center_y).abs() < 0.001);
+		assert!((resting.x + resting.w - fixed_right).abs() < 0.001);
+		let mut peak_width = 0.0_f32;
+		for step in 0..=1000 {
+			let progress = step as f32 / 1000.0;
+			let rect = explorer_bubble_rect(center_x, center_y, progress, true);
+			peak_width = peak_width.max(rect.w);
+			assert!((rect.x + rect.w - fixed_right).abs() < 0.001);
+			assert!((rect.y + rect.h * 0.5 - center_y).abs() < 0.001);
+		}
+		assert!(peak_width > diameter * 1.03);
+		assert!(peak_width < diameter * 1.15);
+		let mid = explorer_bubble_rect(center_x, center_y, 0.5, true);
+		assert!(mid.w > mid.h);
+		let closing = explorer_bubble_rect(center_x, center_y, 0.0, false);
+		assert!(closing.w.abs() < 0.001);
+		assert!((closing.x + closing.w - fixed_right).abs() < 0.001);
+	}
+
+	#[test]
+	fn explorer_rail_width_stretches_with_overshoot() {
+		let start = explorer_rail_width(10.0, 0.0, true);
+		assert!((start - 10.0).abs() < 0.001);
+		let resting = explorer_rail_width(10.0, 1.0, true);
+		assert!((resting - EXPLORER_RAIL_WIDTH).abs() < 0.001);
+		let mut peak = 0.0_f32;
+		for step in 0..=1000 {
+			let progress = step as f32 / 1000.0;
+			peak = peak.max(explorer_rail_width(10.0, progress, true));
+		}
+		assert!(peak > EXPLORER_RAIL_WIDTH * 1.01);
+		assert!(peak < EXPLORER_RAIL_WIDTH * 1.10);
+		let closing = explorer_rail_width(10.0, 0.0, false);
+		assert!((closing - 10.0).abs() < 0.001);
+		let clamped = explorer_rail_width(4.0, 1.0, true);
+		assert!((clamped - EXPLORER_RAIL_WIDTH).abs() < 0.001);
 	}
 
 	#[test]

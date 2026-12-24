@@ -36,10 +36,13 @@ use super::{
 	UiLayout,
 	autoscroll_velocity,
 	explorer_active_section,
+	explorer_bubble_rect,
 	explorer_letter_markers,
 	explorer_letter_sections,
+	explorer_rail_width,
 	scrollbar_hit_rect,
 	scrollbar_thumb_metrics,
+	EXPLORER_BUBBLE_RADIUS,
 };
 use crate::icons::{self, Icon};
 use crate::paint::{Color, TextStyle};
@@ -93,6 +96,7 @@ impl Ui {
 		self.advance_autoscroll(now);
 		self.advance_overscroll(now);
 		self.advance_scrollbar_growth(now);
+		self.advance_explorer_index(now);
 		self.advance_back_gesture(now);
 		self.advance_forward_transition(now);
 		let snapshot = self.snapshot.clone();
@@ -582,19 +586,37 @@ impl Ui {
 					if *active == target
 			)
 		);
-		let autoscroll_active = (
-			self.autoscroll.is_some_and(|autoscroll| autoscroll.target == target)
+		if growth > 0.01 {
+			let rail = Rect::new(center_x - 5.0, track.y - 2.0, 10.0, track.h + 4.0);
+			self.painter.rounded_rect(rail, 5.0, Color::alpha(0xffffff, 0.045 * growth));
+		}
+		self.painter.rounded_rect(
+			thumb,
+			thumb.w * 0.5,
+			Color::alpha(0xffffff, 0.16 + 0.16 * growth),
 		);
 		let show_explorer_index = (
 			target == ScrollTarget::Explorer
-			&& (dragging || autoscroll_active)
+			&& self.scrollbar_index_progress > 0.001
 			&& explorer_entries.is_some()
 		);
 		if show_explorer_index {
 			let entries = explorer_entries.unwrap();
-			let rail_width = 16.0;
-			let rail = Rect::new(center_x - rail_width * 0.5, track.y, rail_width, track.h);
-			self.painter.rounded_rect(rail, rail_width * 0.5, theme::ELEVATED);
+			let progress = self.scrollbar_index_progress.clamp(0.0, 1.0);
+			let active = self.scrollbar_index_active;
+			let rail_width = explorer_rail_width(thumb_width, progress, active).max(1.0);
+			let rail = Rect::new(
+				center_x - rail_width * 0.5,
+				track.y,
+				rail_width,
+				track.h,
+			);
+			let rail_fade = (progress / 0.35).clamp(0.0, 1.0);
+			self.painter.rounded_rect(
+				rail,
+				rail_width * 0.5,
+				theme::ELEVATED.with_alpha(rail_fade),
+			);
 			let grab_offset = match &self.active {
 				Some(ActiveInteraction::ScrollbarDrag { grab_offset, .. }) => *grab_offset,
 				_ => thumb_height * 0.5,
@@ -606,6 +628,7 @@ impl Ui {
 			let markers = (
 				explorer_letter_markers(&sections, track, travel, grab_offset, max_scroll)
 			);
+			let letter_fade = ((progress - 0.10) / 0.35).clamp(0.0, 1.0);
 			let mut active_marker_y = None;
 			for (section_index, label, y) in &markers {
 				let active = active_section == Some(*section_index);
@@ -615,7 +638,7 @@ impl Ui {
 						center_x,
 						*y,
 						7.0,
-						theme::ACCENT.with_alpha(0.26),
+						theme::ACCENT.with_alpha(0.26 * letter_fade),
 					);
 				}
 				self.painter.text_in(
@@ -624,7 +647,11 @@ impl Ui {
 					style(
 						9.0,
 						if active { w700() } else { w500() },
-						if active { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY },
+						if active {
+							theme::ACCENT_BRIGHT.with_alpha(letter_fade)
+						} else {
+							theme::TEXT_SECONDARY.with_alpha(letter_fade)
+						},
 					),
 					Align::Center,
 				);
@@ -636,27 +663,33 @@ impl Ui {
 					} else {
 						active_marker_y.unwrap_or(track.y + thumb_offset + thumb_height * 0.5)
 					};
-					let bubble_y = bubble_target_y.clamp(track.y + 19.0, track.bottom() - 19.0);
-					let bubble_x = center_x - 34.0;
-					self.painter.circle(bubble_x, bubble_y, 19.0, theme::ACCENT);
-					self.painter.text_in(
-						Rect::new(bubble_x - 19.0, bubble_y - 19.0, 38.0, 38.0),
-						&section.label.to_string(),
-						style(18.0, w700(), theme::ACCENT_DARK),
-						Align::Center,
+					let bubble_y = bubble_target_y.clamp(
+						track.y + EXPLORER_BUBBLE_RADIUS,
+						track.bottom() - EXPLORER_BUBBLE_RADIUS,
 					);
+					let bubble = explorer_bubble_rect(center_x, bubble_y, progress, active);
+					if bubble.w > 0.5 && bubble.h > 0.5 {
+						let bubble_radius = (bubble.w.min(bubble.h) * 0.5).max(0.5);
+						self.painter.rounded_rect(bubble, bubble_radius, theme::ACCENT);
+						let diameter = EXPLORER_BUBBLE_RADIUS * 2.0;
+						let width_scale = bubble.w / diameter;
+						let letter_reveal = ((width_scale - 0.55) / 0.35).clamp(0.0, 1.0);
+						if letter_reveal > 0.001 {
+							let text_size = 18.0 * (0.65 + 0.35 * width_scale.max(0.0));
+							self.painter.text_in(
+								bubble,
+								&section.label.to_string(),
+								style(
+									text_size,
+									w700(),
+									theme::ACCENT_DARK.with_alpha(letter_reveal),
+								),
+								Align::Center,
+							);
+						}
+					}
 				}
 			}
-		} else {
-			if growth > 0.01 {
-				let rail = Rect::new(center_x - 5.0, track.y - 2.0, 10.0, track.h + 4.0);
-				self.painter.rounded_rect(rail, 5.0, Color::alpha(0xffffff, 0.045 * growth));
-			}
-			self.painter.rounded_rect(
-				thumb,
-				thumb.w * 0.5,
-				Color::alpha(0xffffff, 0.16 + 0.16 * growth),
-			);
 		}
 	}
 
