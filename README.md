@@ -122,7 +122,7 @@ cd android
 ./gradlew.bat :app:assembleDebug
 ```
 
-The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The shell uses `io.github.e544a064.legato`, targets API 35 with a minimum of API 26, and packages `arm64-v8a` and `x86_64` native libraries. Release builds read `LEGATO_VERSION` and `LEGATO_VERSION_CODE` when set, and use the `LEGATO_KEYSTORE_*` / `LEGATO_KEY_*` environment variables for signing when all four are configured. On desktop, `LEGATO_MOBILE_PREVIEW=1` launches the same mobile presentation in a phone-sized window for layout work without an emulator.
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. The release shell uses `io.github.e544a064.legato`; debug builds use `io.github.e544a064.legato.debug` with the label `Legato Debug` and an inverted launcher icon, so debug and release can be installed side by side with separate settings, queues, credentials and folder permissions. The shell targets API 35 with a minimum of API 26 and packages `arm64-v8a` and `x86_64` native libraries. Release builds read `LEGATO_VERSION` and `LEGATO_VERSION_CODE` when set, and use the `LEGATO_KEYSTORE_*` / `LEGATO_KEY_*` environment variables for signing when all four are configured. On desktop, `LEGATO_MOBILE_PREVIEW=1` launches the same mobile presentation in a phone-sized window for layout work without an emulator.
 
 ## Storage locations
 
