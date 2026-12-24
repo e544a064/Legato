@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use legato_engine::model::{AppSnapshot, ExplorerLocation, Notice, NoticeKind};
+use legato_engine::model::{AppSnapshot, ExplorerEntry, ExplorerLocation, Notice, NoticeKind};
 
 use super::forward::{
 	BACKWARD_DIRECTION,
@@ -29,10 +29,16 @@ use super::{
 	QueueMenu,
 	ScrollArea,
 	ScrollTarget,
+	ScrollbarGeometry,
 	TextFieldMenu,
 	TooltipTarget,
 	Ui,
 	UiLayout,
+	explorer_active_section,
+	explorer_letter_markers,
+	explorer_letter_sections,
+	scrollbar_hit_rect,
+	scrollbar_thumb_metrics,
 };
 use crate::icons::{self, Icon};
 use crate::paint::{Color, TextStyle};
@@ -84,6 +90,7 @@ impl Ui {
 		let now = Instant::now();
 		self.advance_touch(now);
 		self.advance_overscroll(now);
+		self.advance_scrollbar_growth(now);
 		self.advance_back_gesture(now);
 		self.advance_forward_transition(now);
 		let snapshot = self.snapshot.clone();
@@ -138,6 +145,7 @@ impl Ui {
 		self.layout = layout;
 		self.hotspots.clear();
 		self.scroll_areas.clear();
+		self.scrollbars.clear();
 		self.next_hotspot_id = 1;
 		self.seek_rect = Rect::default();
 		self.volume_rect = Rect::default();
@@ -345,6 +353,7 @@ impl Ui {
 		let saved_view = self.view;
 		let saved_hotspots = std::mem::take(&mut self.hotspots);
 		let saved_scroll_areas = std::mem::take(&mut self.scroll_areas);
+		let saved_scrollbars = std::mem::take(&mut self.scrollbars);
 		let saved_tooltips = std::mem::take(&mut self.tooltip_targets);
 		let saved_text_leading = std::mem::take(&mut self.text_field_leading);
 		let saved_next_id = self.next_hotspot_id;
@@ -389,6 +398,7 @@ impl Ui {
 		self.view = saved_view;
 		self.hotspots = saved_hotspots;
 		self.scroll_areas = saved_scroll_areas;
+		self.scrollbars = saved_scrollbars;
 		self.tooltip_targets = saved_tooltips;
 		self.text_field_leading = saved_text_leading;
 		self.next_hotspot_id = saved_next_id;
@@ -474,24 +484,123 @@ impl Ui {
 
 	pub(super) fn draw_scrollbar(
 		&mut self,
+		target: ScrollTarget,
 		track: Rect,
 		viewport_height: f32,
 		scroll: f32,
 		max_scroll: f32,
+		explorer_entries: Option<&[ExplorerEntry]>,
 	) {
 		if max_scroll <= 0.5 || viewport_height <= 1.0 || track.h <= 1.0 {
 			return;
 		}
-		let content_height = viewport_height + max_scroll;
-		let thumb_height = (track.h * (viewport_height / content_height)).clamp(28.0, track.h);
-		let travel = (track.h - thumb_height).max(0.0);
-		let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-		let y = track.y + travel * ratio;
-		self.painter.rounded_rect(
-			Rect::new(track.x, y, track.w, thumb_height),
-			track.w * 0.5,
-			Color::alpha(0xffffff, 0.16),
+		let (thumb_height, thumb_offset, travel) = (
+			scrollbar_thumb_metrics(track.h, viewport_height, scroll, max_scroll)
 		);
+		let center_x = track.x + track.w * 0.5;
+		let interactive = matches!(target, ScrollTarget::Explorer | ScrollTarget::Queue);
+		let growth = if interactive && self.scrollbar_growth_target == Some(target) {
+			self.scrollbar_growth.clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
+		let thumb_width = track.w + 6.0 * growth;
+		let thumb = Rect::new(
+			center_x - thumb_width * 0.5,
+			track.y + thumb_offset,
+			thumb_width,
+			thumb_height,
+		);
+		if interactive {
+			self.scrollbars.push(ScrollbarGeometry {
+				target,
+				track,
+				thumb,
+				max_scroll,
+			});
+			if self.layout_mode == UiLayout::Desktop && !self.layout.mobile {
+				let id = self.reserve_id();
+				self.push_hotspot(
+					id,
+					scrollbar_hit_rect(track),
+					Action::Scrollbar(target),
+					CursorKind::PointingHand,
+				);
+			}
+		}
+		let dragging = (
+			matches!(
+				&self.active,
+				Some(ActiveInteraction::ScrollbarDrag { target: active, .. })
+					if *active == target
+			)
+		);
+		let show_explorer_index = (
+			target == ScrollTarget::Explorer && dragging && explorer_entries.is_some()
+		);
+		if show_explorer_index {
+			let entries = explorer_entries.unwrap();
+			let rail_width = 16.0;
+			let rail = Rect::new(center_x - rail_width * 0.5, track.y, rail_width, track.h);
+			self.painter.rounded_rect(rail, rail_width * 0.5, theme::ELEVATED);
+			let grab_offset = match &self.active {
+				Some(ActiveInteraction::ScrollbarDrag { grab_offset, .. }) => *grab_offset,
+				_ => thumb_height * 0.5,
+			};
+			let sections = explorer_letter_sections(entries);
+			let active_section = (
+				explorer_active_section(&sections, scroll, entries.len())
+			);
+			let markers = (
+				explorer_letter_markers(&sections, track, travel, grab_offset, max_scroll)
+			);
+			for (section_index, label, y) in markers {
+				let active = active_section == Some(section_index);
+				if active {
+					self.painter.circle(
+						center_x,
+						y,
+						7.0,
+						theme::ACCENT.with_alpha(0.26),
+					);
+				}
+				self.painter.text_in(
+					Rect::new(center_x - 8.0, y - 7.0, 16.0, 14.0),
+					&label.to_string(),
+					style(
+						9.0,
+						if active { w700() } else { w500() },
+						if active { theme::ACCENT_BRIGHT } else { theme::TEXT_SECONDARY },
+					),
+					Align::Center,
+				);
+			}
+			if let Some(active_index) = active_section {
+				if let Some(section) = sections.get(active_index) {
+					let bubble_y = (
+						self.pointer.1.clamp(track.y + 19.0, track.bottom() - 19.0)
+					);
+					let bubble_x = center_x - 34.0;
+					self.painter.circle(bubble_x, bubble_y, 19.0, theme::ACCENT);
+					self.painter.text_in(
+						Rect::new(bubble_x - 19.0, bubble_y - 19.0, 38.0, 38.0),
+						&section.label.to_string(),
+						style(18.0, w700(), theme::ACCENT_DARK),
+						Align::Center,
+					);
+				}
+			}
+		} else {
+			if growth > 0.01 {
+				let rail = Rect::new(center_x - 5.0, track.y - 2.0, 10.0, track.h + 4.0);
+				self.painter.rounded_rect(rail, 5.0, Color::alpha(0xffffff, 0.045 * growth));
+			}
+			self.painter.rounded_rect(
+				thumb,
+				thumb.w * 0.5,
+				Color::alpha(0xffffff, 0.16 + 0.16 * growth),
+			);
+		}
 	}
 
 	pub(super) fn wrap_lines(
@@ -1057,7 +1166,14 @@ impl Ui {
 		self.painter.pop_clip();
 		if max_scroll > 0.5 {
 			let track = Rect::new(sidebar.w - 7.0, viewport.y + 2.0, 4.0, viewport.h - 4.0);
-			self.draw_scrollbar(track, viewport.h, self.sidebar_scroll, max_scroll);
+			self.draw_scrollbar(
+				ScrollTarget::Sidebar,
+				track,
+				viewport.h,
+				self.sidebar_scroll,
+				max_scroll,
+				None,
+			);
 		}
 
 		// Settings pinned to the bottom of the sidebar

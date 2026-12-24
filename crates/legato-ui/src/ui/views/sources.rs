@@ -177,7 +177,14 @@ impl Ui {
 				4.0,
 				list_rect.h - 8.0,
 			);
-			self.draw_scrollbar(track, list_rect.h, self.sources_scroll, max_scroll);
+			self.draw_scrollbar(
+				ScrollTarget::Sources,
+				track,
+				list_rect.h,
+				self.sources_scroll,
+				max_scroll,
+				None,
+			);
 		}
 		if !has_sources {
 			let y = list_rect.y + 150.0;

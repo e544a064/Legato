@@ -97,7 +97,14 @@ impl Ui {
 				4.0,
 				content_area.h - 8.0,
 			);
-			self.draw_scrollbar(track, content_area.h, self.settings_scroll, max_scroll);
+			self.draw_scrollbar(
+				ScrollTarget::Settings,
+				track,
+				content_area.h,
+				self.settings_scroll,
+				max_scroll,
+				None,
+			);
 		}
 	}
 

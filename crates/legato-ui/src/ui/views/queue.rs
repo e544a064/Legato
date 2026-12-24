@@ -332,7 +332,14 @@ impl Ui {
 				4.0,
 				list_rect.h - 8.0,
 			);
-			self.draw_scrollbar(track, list_rect.h, self.queue_scroll, max_scroll);
+			self.draw_scrollbar(
+				ScrollTarget::Queue,
+				track,
+				list_rect.h,
+				self.queue_scroll,
+				max_scroll,
+				None,
+			);
 		}
 	}
 

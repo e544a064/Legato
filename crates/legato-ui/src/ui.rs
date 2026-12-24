@@ -285,6 +285,13 @@ pub(crate) enum ActiveInteraction {
 	Seek { preview_ms: u64 },
 	Volume { value: f32 },
 	QueueDrag { queue_id: u64, start_y: f32, target_index: Option<usize> },
+	ScrollbarDrag {
+		target: ScrollTarget,
+		track_y: f32,
+		travel: f32,
+		grab_offset: f32,
+		max_scroll: f32,
+	},
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +334,7 @@ pub(crate) enum Action {
 	ShowQueueMenu(u64),
 	DismissQueueMenu,
 	QueueDragStart(u64),
+	Scrollbar(ScrollTarget),
 	ClearQueue,
 	ConfirmClearQueue,
 	DismissClearQueue,
@@ -381,6 +389,20 @@ pub(crate) struct ScrollArea {
 	pub rect: Rect,
 	pub target: ScrollTarget,
 	pub max_scroll: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollbarGeometry {
+	pub target: ScrollTarget,
+	pub track: Rect,
+	pub thumb: Rect,
+	pub max_scroll: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExplorerLetterSection {
+	pub label: char,
+	pub start_index: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -513,6 +535,11 @@ pub struct Ui {
 	pub(crate) hotspots: Vec<Hotspot>,
 	pub(crate) tooltip_targets: Vec<TooltipTarget>,
 	pub(crate) scroll_areas: Vec<ScrollArea>,
+	pub(crate) scrollbars: Vec<ScrollbarGeometry>,
+	scrollbar_growth: f32,
+	scrollbar_growth_target: Option<ScrollTarget>,
+	scrollbar_last_time: Instant,
+	scrollbar_animating: bool,
 	pub(crate) next_hotspot_id: u64,
 	pub(crate) active: Option<ActiveInteraction>,
 	pub(crate) last_click: Option<(Instant, (f32, f32), ClickTarget)>,
@@ -581,6 +608,8 @@ const OVERSCROLL_SPRING_STIFFNESS: f32 = 240.0;
 const OVERSCROLL_SPRING_DAMPING: f32 = 28.0;
 const OVERSCROLL_INERTIA_TRANSFER: f32 = 0.12;
 const OVERSCROLL_PAGE_PULL_RATIO: f32 = 0.22;
+const SCROLLBAR_HOT_ZONE_HALF_WIDTH: f32 = 8.0;
+const SCROLLBAR_HOT_ZONE_PADDING_Y: f32 = 6.0;
 const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
@@ -733,6 +762,11 @@ impl Ui {
 			hotspots: Vec::new(),
 			tooltip_targets: Vec::new(),
 			scroll_areas: Vec::new(),
+			scrollbars: Vec::new(),
+			scrollbar_growth: 0.0,
+			scrollbar_growth_target: None,
+			scrollbar_last_time: Instant::now(),
+			scrollbar_animating: false,
 			next_hotspot_id: 1,
 			active: None,
 			last_click: None,
@@ -938,6 +972,7 @@ impl Ui {
 					ActiveInteraction::Seek { .. }
 					| ActiveInteraction::Volume { .. }
 					| ActiveInteraction::QueueDrag { .. }
+					| ActiveInteraction::ScrollbarDrag { .. }
 				)
 			)
 		) {
@@ -962,6 +997,7 @@ impl Ui {
 		|| self.touch_pending.is_some()
 		|| self.touch_inertia.is_some()
 		|| self.overscroll.target.is_some()
+		|| self.scrollbar_animating
 		|| self.queue_feedback.is_active(Instant::now())
 		|| self.tooltip_waiting(Instant::now())
 	}
@@ -1648,6 +1684,10 @@ impl Ui {
 			self.last_click = None;
 			return;
 		}
+		if let Action::Scrollbar(target) = hotspot.action {
+			self.begin_scrollbar_drag(target, y);
+			return;
+		}
 		if !matches!(hotspot.action, Action::Focus(_)) {
 			if self.focused.is_some() {
 				self.focused = None;
@@ -1714,6 +1754,9 @@ impl Ui {
 					target_index: target,
 				});
 			}
+			Some(ActiveInteraction::ScrollbarDrag { .. }) => {
+				self.update_scrollbar_drag(y);
+			}
 			None => {}
 		}
 	}
@@ -1751,8 +1794,107 @@ impl Ui {
 					}
 				}
 			}
+			Some(ActiveInteraction::ScrollbarDrag { .. }) => {}
 			None => {}
 		}
+	}
+
+	fn scrollbar_for_target(&self, target: ScrollTarget) -> Option<ScrollbarGeometry> {
+		self
+		. scrollbars
+		. iter()
+		. rev()
+		. find(|scrollbar| scrollbar.target == target)
+		. copied()
+	}
+
+	fn advance_scrollbar_growth(&mut self, now: Instant) {
+		let dt = now.duration_since(self.scrollbar_last_time).as_secs_f32().clamp(0.0, 0.05);
+		self.scrollbar_last_time = now;
+		let dragging = match &self.active {
+			Some(ActiveInteraction::ScrollbarDrag { target, .. }) => Some(*target),
+			_ => None,
+		};
+		let hovered = if (
+			dragging.is_none()
+			&& self.layout_mode == UiLayout::Desktop
+			&& !self.layout.mobile
+			&& self.pointer_inside
+		) {
+			self
+			. scrollbars
+			. iter()
+			. rev()
+			. find(|scrollbar| {
+				scrollbar_hit_rect(scrollbar.track).contains(self.pointer.0, self.pointer.1)
+			})
+			. map(|scrollbar| scrollbar.target)
+		} else {
+			None
+		};
+		self.scrollbar_animating = false;
+		if let Some(target) = dragging.or(hovered) {
+			if self.scrollbar_growth_target != Some(target) {
+				self.scrollbar_growth_target = Some(target);
+				self.scrollbar_growth = 0.0;
+			}
+			if self.scrollbar_growth < 1.0 {
+				self.scrollbar_growth = (self.scrollbar_growth + dt / 0.10).min(1.0);
+				self.scrollbar_animating = self.scrollbar_growth < 1.0;
+			}
+		} else if self.scrollbar_growth_target.is_some() && self.scrollbar_growth > 0.0 {
+			self.scrollbar_growth = (self.scrollbar_growth - dt / 0.14).max(0.0);
+			if self.scrollbar_growth <= 0.0 {
+				self.scrollbar_growth_target = None;
+			} else {
+				self.scrollbar_animating = true;
+			}
+		}
+	}
+
+	fn begin_scrollbar_drag(&mut self, target: ScrollTarget, y: f32) {
+		let Some(scrollbar) = self.scrollbar_for_target(target) else {
+			return;
+		};
+		let thumb_height = scrollbar.thumb.h;
+		let travel = (scrollbar.track.h - thumb_height).max(0.0);
+		if travel <= 0.0 || scrollbar.max_scroll <= 0.5 {
+			return;
+		}
+		let grab_offset = if (
+			y >= scrollbar.thumb.y && y <= scrollbar.thumb.bottom()
+		) {
+			(y - scrollbar.thumb.y).clamp(0.0, thumb_height)
+		} else {
+			thumb_height * 0.5
+		};
+		self.clear_overscroll();
+		self.touch_pending = None;
+		self.touch_scroll = None;
+		self.touch_inertia = None;
+		self.active = Some(ActiveInteraction::ScrollbarDrag {
+			target,
+			track_y: scrollbar.track.y,
+			travel,
+			grab_offset,
+			max_scroll: scrollbar.max_scroll,
+		});
+		self.update_scrollbar_drag(y);
+		self.last_click = None;
+	}
+
+	fn update_scrollbar_drag(&mut self, y: f32) {
+		let Some(ActiveInteraction::ScrollbarDrag {
+			target,
+			track_y,
+			travel,
+			grab_offset,
+			max_scroll,
+		}) = self.active.clone() else {
+			return;
+		};
+		let scroll = scrollbar_scroll_from_drag(y, track_y, travel, grab_offset, max_scroll);
+		self.set_scroll_position(target, scroll, max_scroll);
 	}
 
 	fn seek_position_for_x(&self, x: f32, duration: u64) -> u64 {
@@ -2938,6 +3080,7 @@ impl Ui {
 				self.queue_menu = None;
 			}
 			Action::QueueDragStart(_) => {}
+			Action::Scrollbar(_) => {}
 			Action::ClearQueue => {
 				if clear_queue_prompt(&self.snapshot).is_some() {
 					self.clear_queue_confirm = true;
@@ -3223,6 +3366,141 @@ fn apply_overscroll_row(row: Rect, deform: OverscrollRow) -> Rect {
 		row.w,
 		row.h + deform.extra_height,
 	)
+}
+
+fn scrollbar_hit_rect(track: Rect) -> Rect {
+	let center_x = track.x + track.w * 0.5;
+	Rect::new(
+		center_x - SCROLLBAR_HOT_ZONE_HALF_WIDTH,
+		track.y - SCROLLBAR_HOT_ZONE_PADDING_Y,
+		SCROLLBAR_HOT_ZONE_HALF_WIDTH * 2.0,
+		track.h + SCROLLBAR_HOT_ZONE_PADDING_Y * 2.0,
+	)
+}
+
+fn scrollbar_thumb_metrics(
+	track_height: f32,
+	viewport_height: f32,
+	scroll: f32,
+	max_scroll: f32,
+) -> (f32, f32, f32) {
+	let content_height = (viewport_height + max_scroll.max(0.0)).max(1.0);
+	let thumb_height = (
+		track_height * (viewport_height / content_height)
+	).clamp(28.0_f32.min(track_height), track_height);
+	let travel = (track_height - thumb_height).max(0.0);
+	let ratio = if max_scroll > 0.0 {
+		(scroll / max_scroll).clamp(0.0, 1.0)
+	} else {
+		0.0
+	};
+	(thumb_height, travel * ratio, travel)
+}
+
+fn scrollbar_scroll_from_drag(
+	pointer_y: f32,
+	track_y: f32,
+	travel: f32,
+	grab_offset: f32,
+	max_scroll: f32,
+) -> f32 {
+	if travel <= 0.0 || max_scroll <= 0.0 {
+		return 0.0;
+	}
+	let ratio = ((pointer_y - track_y - grab_offset) / travel).clamp(0.0, 1.0);
+	ratio * max_scroll
+}
+
+fn explorer_section_label(name: &str) -> char {
+	let first = name.trim_start().chars().next();
+	match first {
+		Some(character) if character.is_ascii_alphabetic() => character.to_ascii_uppercase(),
+		_ => '#',
+	}
+}
+
+fn explorer_letter_sections(entries: &[ExplorerEntry]) -> Vec<ExplorerLetterSection> {
+	let mut sections: Vec<ExplorerLetterSection> = Vec::new();
+	for (index, entry) in entries.iter().enumerate() {
+		let label = explorer_section_label(&entry.name);
+		if sections.last().is_none_or(|section| section.label != label) {
+			sections.push(ExplorerLetterSection {
+				label,
+				start_index: index,
+			});
+		}
+	}
+	sections
+}
+
+fn explorer_active_section(
+	sections: &[ExplorerLetterSection],
+	scroll: f32,
+	entry_count: usize,
+) -> Option<usize> {
+	if sections.is_empty() || entry_count == 0 {
+		return None;
+	}
+	let row = ((scroll.max(0.0) / views::EXPLORER_ROW_HEIGHT).floor() as usize)
+		. min(entry_count - 1);
+	sections.iter().rposition(|section| section.start_index <= row)
+}
+
+fn explorer_letter_markers(
+	sections: &[ExplorerLetterSection],
+	track: Rect,
+	travel: f32,
+	grab_offset: f32,
+	max_scroll: f32,
+) -> Vec<(usize, char, f32)> {
+	if sections.is_empty() || max_scroll <= 0.0 || track.h <= 1.0 {
+		return Vec::new();
+	}
+	let min_y = track.y + 8.0;
+	let max_y = (track.bottom() - 8.0).max(min_y);
+	let mut markers: Vec<(usize, char, f32)> = (
+		sections
+		. iter()
+		. enumerate()
+		. map(|(index, section)| {
+			let section_scroll = (
+				section.start_index as f32 * views::EXPLORER_ROW_HEIGHT
+			).clamp(0.0, max_scroll);
+			let y = (
+				track.y + (section_scroll / max_scroll) * travel + grab_offset
+			).clamp(min_y, max_y);
+			(index, section.label, y)
+		})
+		. collect()
+	);
+	let min_gap = 11.0;
+	for index in 1..markers.len() {
+		let next_min = markers[index - 1].2 + min_gap;
+		if markers[index].2 < next_min {
+			markers[index].2 = next_min;
+		}
+	}
+	if markers.last().is_some_and(|marker| marker.2 > max_y) {
+		let last = markers.len() - 1;
+		markers[last].2 = max_y;
+		for index in (0..last).rev() {
+			let max_previous = markers[index + 1].2 - min_gap;
+			if markers[index].2 > max_previous {
+				markers[index].2 = max_previous;
+			}
+		}
+		if markers.first().is_some_and(|marker| marker.2 < min_y) {
+			let step = if markers.len() > 1 {
+				(max_y - min_y) / (markers.len() - 1) as f32
+			} else {
+				0.0
+			};
+			for (index, marker) in markers.iter_mut().enumerate() {
+				marker.2 = min_y + step * index as f32;
+			}
+		}
+	}
+	markers
 }
 
 fn mouse_navigation(button: UiMouseButton, view: MainView) -> Option<Command> {
@@ -3719,6 +3997,101 @@ mod tests {
 		assert!(peak < -10.0);
 		assert!(peak > -40.0);
 		assert!(offset.abs() < 0.01);
+	}
+
+	#[test]
+	fn scrollbar_thumb_metrics_respect_viewport_and_bounds() {
+		let (thumb, offset, travel) = scrollbar_thumb_metrics(400.0, 200.0, 0.0, 200.0);
+		assert_eq!((thumb, offset, travel), (200.0, 0.0, 200.0));
+		let (_, offset, _) = scrollbar_thumb_metrics(400.0, 200.0, 200.0, 200.0);
+		assert_eq!(offset, 200.0);
+		let (thumb, _, travel) = scrollbar_thumb_metrics(400.0, 10.0, 0.0, 1000.0);
+		assert_eq!(thumb, 28.0);
+		assert_eq!(travel, 372.0);
+		let (thumb, _, travel) = scrollbar_thumb_metrics(20.0, 10.0, 0.0, 100.0);
+		assert_eq!(thumb, 20.0);
+		assert_eq!(travel, 0.0);
+	}
+
+	#[test]
+	fn scrollbar_drag_maps_pointer_to_scroll_and_clamps() {
+		assert_eq!(scrollbar_scroll_from_drag(100.0, 100.0, 200.0, 50.0, 1000.0), 0.0);
+		assert_eq!(scrollbar_scroll_from_drag(250.0, 100.0, 200.0, 50.0, 1000.0), 500.0);
+		assert_eq!(scrollbar_scroll_from_drag(350.0, 100.0, 200.0, 50.0, 1000.0), 1000.0);
+		assert_eq!(scrollbar_scroll_from_drag(500.0, 100.0, 200.0, 50.0, 1000.0), 1000.0);
+		assert_eq!(scrollbar_scroll_from_drag(250.0, 100.0, 0.0, 50.0, 1000.0), 0.0);
+	}
+
+	#[test]
+	fn explorer_alphabet_sections_follow_row_order() {
+		let entry = |name: &str| ExplorerEntry {
+			name: name.to_string(),
+			kind: ExplorerEntryKind::Track,
+			location: None,
+			track: None,
+		};
+		let entries = vec![
+			entry("Apple"),
+			entry("album"),
+			entry("12 Monkeys"),
+			entry("Banana"),
+			entry("  "),
+			entry("cherry"),
+		];
+		let sections = explorer_letter_sections(&entries);
+		assert_eq!(
+			sections,
+			vec![
+				ExplorerLetterSection { label: 'A', start_index: 0 },
+				ExplorerLetterSection { label: '#', start_index: 2 },
+				ExplorerLetterSection { label: 'B', start_index: 3 },
+				ExplorerLetterSection { label: '#', start_index: 4 },
+				ExplorerLetterSection { label: 'C', start_index: 5 },
+			],
+		);
+		assert_eq!(explorer_active_section(&sections, 0.0, entries.len()), Some(0));
+		assert_eq!(
+			explorer_active_section(
+				&sections,
+				views::EXPLORER_ROW_HEIGHT * 2.0,
+				entries.len(),
+			),
+			Some(1),
+		);
+		assert_eq!(
+			explorer_active_section(
+				&sections,
+				views::EXPLORER_ROW_HEIGHT * 3.0,
+				entries.len(),
+			),
+			Some(2),
+		);
+		assert_eq!(
+			explorer_active_section(&sections, 10_000.0, entries.len()),
+			Some(4),
+		);
+		assert_eq!(explorer_active_section(&sections, 0.0, 0), None);
+	}
+
+	#[test]
+	fn explorer_letter_markers_stay_inside_track_and_ordered() {
+		let sections: Vec<ExplorerLetterSection> = ('A'..='Z')
+			. enumerate()
+			. map(|(index, label)| ExplorerLetterSection {
+				label,
+				start_index: index * 4,
+			})
+			. collect();
+		let track = Rect::new(100.0, 20.0, 4.0, 260.0);
+		let markers = explorer_letter_markers(&sections, track, 200.0, 12.0, 5000.0);
+		assert_eq!(markers.len(), sections.len());
+		for pair in markers.windows(2) {
+			assert!(pair[1].2 >= pair[0].2);
+		}
+		for (_, _, y) in &markers {
+			assert!(*y >= track.y + 8.0);
+			assert!(*y <= track.bottom() - 8.0);
+		}
 	}
 
 	#[test]
