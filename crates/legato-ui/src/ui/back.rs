@@ -117,6 +117,7 @@ impl Ui {
 		self.touch_scroll = None;
 		self.touch_inertia = None;
 		self.active = None;
+		self.cancel_autoscroll();
 		self.clear_overscroll();
 	}
 

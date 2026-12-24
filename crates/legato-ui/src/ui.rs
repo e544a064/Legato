@@ -461,6 +461,15 @@ struct TouchScrollbarPending {
 	hotspot: Option<Hotspot>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AutoScrollState {
+	target: ScrollTarget,
+	origin: (f32, f32),
+	pointer: (f32, f32),
+	max_scroll: f32,
+	last_time: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OverscrollState {
 	target: Option<ScrollTarget>,
@@ -562,6 +571,7 @@ pub struct Ui {
 	touch_scroll: Option<TouchScroll>,
 	touch_scrollbar: Option<TouchScrollbarPending>,
 	touch_inertia: Option<ScrollInertia>,
+	autoscroll: Option<AutoScrollState>,
 	last_touch_x: Option<f32>,
 
 	pub(crate) sidebar_scroll: f32,
@@ -620,6 +630,9 @@ const SCROLLBAR_HOT_ZONE_HALF_WIDTH: f32 = 8.0;
 const SCROLLBAR_HOT_ZONE_PADDING_Y: f32 = 6.0;
 const SCROLLBAR_TOUCH_HOT_ZONE_HALF_WIDTH: f32 = 11.0;
 const SCROLLBAR_TOUCH_HOT_ZONE_PADDING_Y: f32 = 8.0;
+const AUTOSCROLL_DEAD_ZONE: f32 = 8.0;
+const AUTOSCROLL_GAIN: f32 = 12.0;
+const AUTOSCROLL_MAX_SPEED: f32 = 1400.0;
 const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
@@ -792,6 +805,7 @@ impl Ui {
 			touch_scroll: None,
 			touch_scrollbar: None,
 			touch_inertia: None,
+			autoscroll: None,
 			last_touch_x: None,
 			sidebar_scroll: 0.0,
 			sources_scroll: 0.0,
@@ -907,6 +921,7 @@ impl Ui {
 			self.context_menu = None;
 			self.queue_menu = None;
 			self.clear_overscroll_for(ScrollTarget::Explorer);
+			self.cancel_autoscroll();
 		}
 		self.explorer_scroll_memory.prune(&snapshot);
 		self.prune_explorer_views(&snapshot);
@@ -953,6 +968,10 @@ impl Ui {
 		}
 		if previous_queue_len != self.snapshot.queue.items.len() {
 			self.clear_overscroll_for(ScrollTarget::Queue);
+			self.cancel_autoscroll();
+		}
+		if self.snapshot.explorer.loading {
+			self.cancel_autoscroll_for(ScrollTarget::Explorer);
 		}
 		if self.clear_queue_confirm && clear_queue_prompt(&self.snapshot).is_none() {
 			self.clear_queue_confirm = false;
@@ -976,6 +995,9 @@ impl Ui {
 	}
 
 	pub fn cursor(&self) -> CursorKind {
+		if self.autoscroll.is_some() {
+			return CursorKind::Default;
+		}
 		if (
 			matches!(
 				self.active,
@@ -1009,6 +1031,7 @@ impl Ui {
 		|| self.touch_inertia.is_some()
 		|| self.overscroll.target.is_some()
 		|| self.scrollbar_animating
+		|| self.autoscroll.is_some()
 		|| self.queue_feedback.is_active(Instant::now())
 		|| self.tooltip_waiting(Instant::now())
 	}
@@ -1017,6 +1040,7 @@ impl Ui {
 		self.back_animation_active()
 		|| self.overscroll.target.is_some()
 		|| self.scrollbar_animating
+		|| self.autoscroll.is_some()
 	}
 
 	pub(crate) fn set_hovered_id(&mut self, hovered_id: Option<u64>) {
@@ -1074,6 +1098,10 @@ impl Ui {
 			UiInput::PointerMoved { x, y } => {
 				self.pointer = (x, y);
 				self.pointer_inside = true;
+				if let Some(autoscroll) = self.autoscroll.as_mut() {
+					autoscroll.pointer = (x, y);
+					return;
+				}
 				self.update_hover();
 				self.update_pointer_interactions(x, y);
 			}
@@ -1091,12 +1119,14 @@ impl Ui {
 			UiInput::PointerLeft => {
 				self.pointer_inside = false;
 				self.set_hovered_id(None);
+				self.cancel_autoscroll();
 			}
 			UiInput::Touch { phase, x, y } => {
 				self.handle_touch(phase, x, y);
 			}
 			UiInput::Wheel { x, y, delta_y } => {
 				self.pointer = (x, y);
+				self.cancel_autoscroll();
 				if self.context_menu.is_some() || self.clear_queue_confirm {
 					return;
 				}
@@ -1137,6 +1167,7 @@ impl Ui {
 			}
 			UiInput::FocusLost => {
 				self.focused = None;
+				self.cancel_autoscroll();
 			}
 		}
 	}
@@ -1192,6 +1223,7 @@ impl Ui {
 	}
 
 	pub fn restore_screen(&mut self, screen: UiScreen) {
+		self.cancel_autoscroll();
 		self.clear_overscroll();
 		self.view = match screen {
 			UiScreen::Queue => MainView::Queue,
@@ -1272,6 +1304,7 @@ impl Ui {
 		self.touch_inertia = None;
 		self.touch_scroll = None;
 		self.touch_scrollbar = None;
+		self.cancel_autoscroll();
 		self.clear_overscroll();
 		let hotspot = self.topmost_hotspot(x, y).cloned();
 		if let Some(hotspot) = &hotspot {
@@ -1659,6 +1692,10 @@ impl Ui {
 	}
 
 	fn pointer_down(&mut self, x: f32, y: f32, button: UiMouseButton) {
+		if self.autoscroll.is_some() {
+			self.cancel_autoscroll();
+			return;
+		}
 		if self.clear_queue_confirm && button != UiMouseButton::Left {
 			return;
 		}
@@ -1687,6 +1724,17 @@ impl Ui {
 		}
 		if button == UiMouseButton::Right {
 			self.open_context_menu(x, y);
+			return;
+		}
+		if button == UiMouseButton::Middle {
+			if (
+				self.context_menu.is_none()
+				&& self.queue_menu.is_none()
+				&& self.text_menu.is_none()
+				&& !self.clear_queue_confirm
+			) {
+				self.begin_autoscroll(x, y);
+			}
 			return;
 		}
 		if button != UiMouseButton::Left {
@@ -1911,6 +1959,7 @@ impl Ui {
 	}
 
 	fn begin_scrollbar_drag(&mut self, target: ScrollTarget, y: f32) {
+		self.cancel_autoscroll();
 		let Some(scrollbar) = self.scrollbar_for_target(target) else {
 			return;
 		};
@@ -1953,6 +2002,76 @@ impl Ui {
 		};
 		let scroll = scrollbar_scroll_from_drag(y, track_y, travel, grab_offset, max_scroll);
 		self.set_scroll_position(target, scroll, max_scroll);
+	}
+
+	fn cancel_autoscroll(&mut self) {
+		self.autoscroll = None;
+	}
+
+	fn cancel_autoscroll_for(&mut self, target: ScrollTarget) {
+		if self.autoscroll.is_some_and(|autoscroll| autoscroll.target == target) {
+			self.autoscroll = None;
+		}
+	}
+
+	fn begin_autoscroll(&mut self, x: f32, y: f32) {
+		let Some(area) = self.scroll_area_at(x, y) else {
+			return;
+		};
+		if !matches!(area.target, ScrollTarget::Explorer | ScrollTarget::Queue) {
+			return;
+		}
+		if area.max_scroll <= 0.5 {
+			return;
+		}
+		self.clear_overscroll();
+		self.touch_pending = None;
+		self.touch_scroll = None;
+		self.touch_scrollbar = None;
+		self.touch_inertia = None;
+		self.active = None;
+		self.text_menu = None;
+		self.queue_menu = None;
+		self.context_menu = None;
+		self.focused = None;
+		self.autoscroll = Some(AutoScrollState {
+			target: area.target,
+			origin: (x, y),
+			pointer: (x, y),
+			max_scroll: area.max_scroll,
+			last_time: Instant::now(),
+		});
+	}
+
+	fn advance_autoscroll(&mut self, now: Instant) {
+		let Some(autoscroll) = self.autoscroll else {
+			return;
+		};
+		let dt = (
+			now.duration_since(autoscroll.last_time)
+			. as_secs_f32()
+			. clamp(0.0, 0.05)
+		);
+		if let Some(autoscroll) = self.autoscroll.as_mut() {
+			autoscroll.last_time = now;
+		}
+		let max_scroll = (
+			self
+			. scroll_area_for_target(autoscroll.target)
+			. map_or(autoscroll.max_scroll, |area| area.max_scroll)
+		);
+		if let Some(current) = self.autoscroll.as_mut() {
+			current.max_scroll = max_scroll;
+		}
+		let velocity = autoscroll_velocity(autoscroll.pointer.1, autoscroll.origin.1);
+		if velocity.abs() < 0.01 || dt <= 0.0 {
+			return;
+		}
+		let current = self.scroll_position(autoscroll.target);
+		let next = autoscroll_scroll_position(current, velocity, dt, max_scroll);
+		if (next - current).abs() > 0.001 {
+			self.set_scroll_position(autoscroll.target, next, max_scroll);
+		}
 	}
 
 	fn seek_position_for_x(&self, x: f32, duration: u64) -> u64 {
@@ -2541,6 +2660,12 @@ impl Ui {
 	}
 
 	fn handle_key(&mut self, key: KeyInput, ctrl: bool, shift: bool, repeat: bool) {
+		if self.autoscroll.is_some() {
+			self.cancel_autoscroll();
+			if key == KeyInput::Escape {
+				return;
+			}
+		}
 		if let Some(field) = self.focused {
 			if ctrl && key == KeyInput::Character("a".to_string()) {
 				self.select_all_focused();
@@ -2740,6 +2865,7 @@ impl Ui {
 		}
 		self.view = view;
 		self.clear_overscroll();
+		self.cancel_autoscroll();
 		self.pending_explorer_reveal = None;
 		self.held_explorer_preview = None;
 		self.context_menu = None;
@@ -3479,6 +3605,26 @@ fn scrollbar_scroll_from_drag(
 	ratio * max_scroll
 }
 
+fn autoscroll_velocity(pointer_y: f32, origin_y: f32) -> f32 {
+	let delta = pointer_y - origin_y;
+	let excess = delta.abs() - AUTOSCROLL_DEAD_ZONE;
+	if excess <= 0.0 {
+		return 0.0;
+	}
+	let speed = (excess * AUTOSCROLL_GAIN).min(AUTOSCROLL_MAX_SPEED);
+	speed.copysign(delta)
+}
+
+fn autoscroll_scroll_position(
+	current: f32,
+	velocity: f32,
+	dt: f32,
+	max_scroll: f32,
+) -> f32 {
+	let max_scroll = max_scroll.max(0.0);
+	(current + velocity * dt.max(0.0)).clamp(0.0, max_scroll)
+}
+
 fn explorer_section_label(name: &str) -> char {
 	let first = name.trim_start().chars().next();
 	match first {
@@ -4103,6 +4249,30 @@ mod tests {
 		assert!(hit.contains(102.0, 228.0));
 		assert!(!hit.contains(80.0, 120.0));
 		assert!(!hit.contains(102.0, 11.0));
+	}
+
+	#[test]
+	fn autoscroll_velocity_has_dead_zone_and_speed_cap() {
+		assert_eq!(autoscroll_velocity(100.0, 100.0), 0.0);
+		assert_eq!(autoscroll_velocity(108.0, 100.0), 0.0);
+		assert_eq!(autoscroll_velocity(92.0, 100.0), 0.0);
+		assert_eq!(autoscroll_velocity(120.0, 100.0), 12.0 * AUTOSCROLL_GAIN);
+		assert_eq!(
+			autoscroll_velocity(80.0, 100.0),
+			-autoscroll_velocity(120.0, 100.0),
+		);
+		assert_eq!(autoscroll_velocity(1000.0, 100.0), AUTOSCROLL_MAX_SPEED);
+		assert_eq!(autoscroll_velocity(-1000.0, 100.0), -AUTOSCROLL_MAX_SPEED);
+	}
+
+	#[test]
+	fn autoscroll_scroll_position_clamps_and_accumulates() {
+		let advanced = autoscroll_scroll_position(100.0, 500.0, 0.1, 1000.0);
+		assert!((advanced - 150.0).abs() < 0.001);
+		assert_eq!(autoscroll_scroll_position(980.0, 500.0, 0.1, 1000.0), 1000.0);
+		assert_eq!(autoscroll_scroll_position(20.0, -500.0, 0.1, 1000.0), 0.0);
+		assert_eq!(autoscroll_scroll_position(100.0, 500.0, 0.1, 0.0), 0.0);
+		assert_eq!(autoscroll_scroll_position(100.0, 500.0, 0.0, 1000.0), 100.0);
 	}
 
 	#[test]

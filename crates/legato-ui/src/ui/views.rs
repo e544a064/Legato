@@ -34,6 +34,7 @@ use super::{
 	TooltipTarget,
 	Ui,
 	UiLayout,
+	autoscroll_velocity,
 	explorer_active_section,
 	explorer_letter_markers,
 	explorer_letter_sections,
@@ -89,6 +90,7 @@ impl Ui {
 		}
 		let now = Instant::now();
 		self.advance_touch(now);
+		self.advance_autoscroll(now);
 		self.advance_overscroll(now);
 		self.advance_scrollbar_growth(now);
 		self.advance_back_gesture(now);
@@ -191,6 +193,7 @@ impl Ui {
 			}
 		}
 		self.draw_forward_loading_indicator(&layout, now);
+		self.draw_autoscroll_marker(&layout);
 		if layout.mobile {
 			self.draw_mobile_player(&layout, &snapshot);
 			self.draw_mobile_nav(&layout);
@@ -201,13 +204,57 @@ impl Ui {
 		self.draw_overlays(&layout, &snapshot, now);
 		self.painter.set_overlay_layer(false);
 
-		let hovered = if self.pointer_inside {
+		let hovered = if self.pointer_inside && self.autoscroll.is_none() {
 			self.topmost_hotspot_id(self.pointer.0, self.pointer.1)
 		} else {
 			None
 		};
 		self.set_hovered_id(hovered);
 		self.painter.paint(device, queue, encoder, target);
+	}
+
+	fn draw_autoscroll_marker(&mut self, layout: &Layout) {
+		let Some(autoscroll) = self.autoscroll else {
+			return;
+		};
+		let (ox, oy) = autoscroll.origin;
+		if !layout.main.contains(ox, oy) {
+			return;
+		}
+		let velocity = autoscroll_velocity(autoscroll.pointer.1, autoscroll.origin.1);
+		let up_active = velocity < -0.01;
+		let down_active = velocity > 0.01;
+		let ring = if up_active || down_active {
+			theme::ACCENT.with_alpha(0.55)
+		} else {
+			Color::alpha(0xffffff, 0.16)
+		};
+		self.painter.circle(ox, oy, 18.0, ring);
+		self.painter.circle(ox, oy, 16.5, Color::alpha(0x232327, 0.98));
+		let active_color = theme::ACCENT_BRIGHT;
+		let muted_color = theme::TEXT_MUTED;
+		self.painter.triangle(
+			(ox, oy - 11.0),
+			(ox - 4.5, oy - 5.0),
+			(ox + 4.5, oy - 5.0),
+			if up_active { active_color } else { muted_color },
+		);
+		self.painter.triangle(
+			(ox, oy + 11.0),
+			(ox - 4.5, oy + 5.0),
+			(ox + 4.5, oy + 5.0),
+			if down_active { active_color } else { muted_color },
+		);
+		self.painter.circle(
+			ox,
+			oy,
+			2.4,
+			if up_active || down_active {
+				active_color
+			} else {
+				theme::TEXT_SECONDARY
+			},
+		);
 	}
 
 	fn view_transition(&self) -> Option<ViewTransition> {
@@ -471,7 +518,7 @@ impl Ui {
 	}
 
 	pub(super) fn is_hovered(&self, id: u64) -> bool {
-		self.hovered_id == Some(id) && self.active.is_none()
+		self.hovered_id == Some(id) && self.active.is_none() && self.autoscroll.is_none()
 	}
 
 	pub(super) fn add_scroll_area(&mut self, rect: Rect, target: ScrollTarget, max_scroll: f32) {

@@ -232,6 +232,7 @@ impl Ui {
 		self.touch_scroll = None;
 		self.touch_inertia = None;
 		self.active = None;
+		self.cancel_autoscroll();
 		self.clear_overscroll();
 		self.forward_animation = Some(ForwardAnimation {
 			progress: 0.0,
@@ -271,6 +272,7 @@ impl Ui {
 		self.touch_scroll = None;
 		self.touch_inertia = None;
 		self.active = None;
+		self.cancel_autoscroll();
 		self.clear_overscroll();
 		let Some(command) = command else {
 			if let Some(reveal) = &reveal {
