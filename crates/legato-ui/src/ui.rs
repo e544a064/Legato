@@ -415,6 +415,7 @@ struct TouchPending {
 struct TouchScroll {
 	target: ScrollTarget,
 	max_scroll: f32,
+	viewport_height: f32,
 	start_y: f32,
 	start_position: f32,
 	last_position: f32,
@@ -426,8 +427,25 @@ struct TouchScroll {
 struct ScrollInertia {
 	target: ScrollTarget,
 	max_scroll: f32,
+	viewport_height: f32,
 	velocity: f32,
 	last_time: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OverscrollState {
+	target: Option<ScrollTarget>,
+	offset: f32,
+	velocity: f32,
+	limit: f32,
+	return_at: Option<Instant>,
+	last_time: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OverscrollRow {
+	pub offset_y: f32,
+	pub extra_height: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -517,6 +535,7 @@ pub struct Ui {
 	pub(crate) explorer_scroll_memory: ExplorerScrollMemory,
 	pub(crate) queue_scroll: f32,
 	pub(crate) settings_scroll: f32,
+	overscroll: OverscrollState,
 
 	pub(crate) explorer_location: Option<ExplorerLocation>,
 	pub(crate) explorer_selected: Option<usize>,
@@ -553,6 +572,15 @@ const QUEUE_TRACK_FEEDBACK_DURATION: Duration = Duration::from_millis(900);
 const QUEUE_TRACK_GLOW_DURATION: Duration = Duration::from_millis(380);
 const QUEUE_TRACK_CHECK_HOLD: Duration = Duration::from_millis(600);
 const QUEUE_TRACK_CHECK_FADE: Duration = Duration::from_millis(300);
+const OVERSCROLL_GAIN: f32 = 0.55;
+const OVERSCROLL_MIN_LIMIT: f32 = 48.0;
+const OVERSCROLL_MAX_LIMIT: f32 = 96.0;
+const OVERSCROLL_VIEWPORT_RATIO: f32 = 0.14;
+const OVERSCROLL_RETURN_DELAY_MS: u64 = 80;
+const OVERSCROLL_SPRING_STIFFNESS: f32 = 240.0;
+const OVERSCROLL_SPRING_DAMPING: f32 = 28.0;
+const OVERSCROLL_INERTIA_TRANSFER: f32 = 0.12;
+const OVERSCROLL_PAGE_PULL_RATIO: f32 = 0.22;
 const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
@@ -726,6 +754,7 @@ impl Ui {
 			explorer_scroll_memory: ExplorerScrollMemory::default(),
 			queue_scroll: 0.0,
 			settings_scroll: 0.0,
+			overscroll: OverscrollState::default(),
 			explorer_location,
 			explorer_selected: None,
 			pending_explorer_reveal: None,
@@ -832,6 +861,7 @@ impl Ui {
 			self.explorer_selected = None;
 			self.context_menu = None;
 			self.queue_menu = None;
+			self.clear_overscroll_for(ScrollTarget::Explorer);
 		}
 		self.explorer_scroll_memory.prune(&snapshot);
 		self.prune_explorer_views(&snapshot);
@@ -875,6 +905,9 @@ impl Ui {
 		self.snapshot_received_at = now;
 		if queue_grew(previous_queue_len, self.snapshot.queue.items.len()) {
 			self.queue_feedback.record_pulse(now);
+		}
+		if previous_queue_len != self.snapshot.queue.items.len() {
+			self.clear_overscroll_for(ScrollTarget::Queue);
 		}
 		if self.clear_queue_confirm && clear_queue_prompt(&self.snapshot).is_none() {
 			self.clear_queue_confirm = false;
@@ -928,8 +961,13 @@ impl Ui {
 		|| self.active.is_some()
 		|| self.touch_pending.is_some()
 		|| self.touch_inertia.is_some()
+		|| self.overscroll.target.is_some()
 		|| self.queue_feedback.is_active(Instant::now())
 		|| self.tooltip_waiting(Instant::now())
+	}
+
+	pub fn fast_animation_active(&self) -> bool {
+		self.back_animation_active() || self.overscroll.target.is_some()
 	}
 
 	pub(crate) fn set_hovered_id(&mut self, hovered_id: Option<u64>) {
@@ -1105,6 +1143,7 @@ impl Ui {
 	}
 
 	pub fn restore_screen(&mut self, screen: UiScreen) {
+		self.clear_overscroll();
 		self.view = match screen {
 			UiScreen::Queue => MainView::Queue,
 			UiScreen::Sources => MainView::Sources,
@@ -1183,6 +1222,7 @@ impl Ui {
 		self.set_hovered_id(None);
 		self.touch_inertia = None;
 		self.touch_scroll = None;
+		self.clear_overscroll();
 		let hotspot = self.topmost_hotspot(x, y).cloned();
 		if let Some(hotspot) = &hotspot {
 			if matches!(
@@ -1242,6 +1282,7 @@ impl Ui {
 		self.touch_scroll = Some(TouchScroll {
 			target: area.target,
 			max_scroll: area.max_scroll,
+			viewport_height: area.rect.h,
 			start_y: start.1,
 			start_position,
 			last_position: start_position,
@@ -1253,21 +1294,57 @@ impl Ui {
 
 	fn update_touch_scroll(&mut self, y: f32) {
 		let now = Instant::now();
-		let Some(scroll) = self.touch_scroll.as_mut() else {
+		let Some(scroll) = self.touch_scroll.as_ref() else {
 			return;
 		};
-		let next = (
-			scroll.start_position + (scroll.start_y - y)
-		).clamp(0.0, scroll.max_scroll);
-		let dt = now.duration_since(scroll.last_time).as_secs_f32();
-		if dt > 0.001 {
-			let velocity = (next - scroll.last_position) / dt;
-			scroll.velocity = scroll.velocity * 0.4 + velocity * 0.6;
-		}
-		scroll.last_time = now;
-		scroll.last_position = next;
 		let target = scroll.target;
 		let max_scroll = scroll.max_scroll;
+		let viewport_height = scroll.viewport_height;
+		let start_y = scroll.start_y;
+		let start_position = scroll.start_position;
+		let last_position = scroll.last_position;
+		let last_time = scroll.last_time;
+		let mut scroll_velocity = scroll.velocity;
+		let raw_next = start_position + (start_y - y);
+		let bounce = overscroll_supported(target) && max_scroll > 0.5;
+		let (next, elastic_offset) = if bounce && raw_next < 0.0 {
+			let limit = overscroll_limit(viewport_height);
+			(0.0, overscroll_from_raw(-raw_next, limit))
+		} else if bounce && raw_next > max_scroll {
+			let limit = overscroll_limit(viewport_height);
+			(max_scroll, -overscroll_from_raw(raw_next - max_scroll, limit))
+		} else {
+			(raw_next.clamp(0.0, max_scroll), 0.0)
+		};
+		let dt = now.duration_since(last_time).as_secs_f32();
+		if dt > 0.001 {
+			let velocity = (next - last_position) / dt;
+			scroll_velocity = scroll_velocity * 0.4 + velocity * 0.6;
+		}
+		let old_offset = if self.overscroll.target == Some(target) {
+			self.overscroll.offset
+		} else {
+			0.0
+		};
+		if elastic_offset != 0.0 {
+			if self.ensure_overscroll_target(target, viewport_height) {
+				let offset_velocity = (
+					(elastic_offset - old_offset) / dt.max(0.001)
+				).clamp(-1600.0, 1600.0);
+				let velocity = self.overscroll.velocity;
+				self.overscroll.offset = elastic_offset;
+				self.overscroll.velocity = velocity * 0.4 + offset_velocity * 0.6;
+				self.overscroll.return_at = None;
+				self.overscroll.last_time = Some(now);
+			}
+		} else if self.overscroll.target == Some(target) {
+			self.clear_overscroll();
+		}
+		if let Some(scroll) = self.touch_scroll.as_mut() {
+			scroll.last_position = next;
+			scroll.last_time = now;
+			scroll.velocity = scroll_velocity;
+		}
 		self.set_scroll_position(target, next, max_scroll);
 	}
 
@@ -1280,13 +1357,26 @@ impl Ui {
 			return;
 		}
 		if let Some(scroll) = self.touch_scroll.take() {
-			if scroll.velocity.abs() > TOUCH_INERTIA_MIN_VELOCITY {
-				self.touch_inertia = Some(ScrollInertia {
-					target: scroll.target,
-					max_scroll: scroll.max_scroll,
-					velocity: scroll.velocity,
-					last_time: Instant::now(),
-				});
+			let now = Instant::now();
+			if (
+				self.overscroll.target == Some(scroll.target)
+				&& (
+					self.overscroll.offset.abs() > 0.1
+					|| self.overscroll.velocity.abs() > 10.0
+				)
+			) {
+				self.release_overscroll(now);
+			} else {
+				self.clear_overscroll_for(scroll.target);
+				if scroll.velocity.abs() > TOUCH_INERTIA_MIN_VELOCITY {
+					self.touch_inertia = Some(ScrollInertia {
+						target: scroll.target,
+						max_scroll: scroll.max_scroll,
+						viewport_height: scroll.viewport_height,
+						velocity: scroll.velocity,
+						last_time: now,
+					});
+				}
 			}
 			self.touch_pending = None;
 			return;
@@ -1322,6 +1412,7 @@ impl Ui {
 		self.touch_scroll = None;
 		self.touch_inertia = None;
 		self.active = None;
+		self.clear_overscroll();
 		self.pointer_inside = false;
 		self.set_hovered_id(None);
 	}
@@ -1386,10 +1477,27 @@ impl Ui {
 		let dt = now.duration_since(inertia.last_time).as_secs_f32().max(0.001);
 		inertia.last_time = now;
 		let current = self.scroll_position(inertia.target);
-		let next = (current + inertia.velocity * dt).clamp(0.0, inertia.max_scroll);
+		let raw_next = current + inertia.velocity * dt;
+		let max_scroll = inertia.max_scroll;
+		let bounce = overscroll_supported(inertia.target) && max_scroll > 0.5;
+		let at_top = raw_next <= 0.0 && inertia.velocity < 0.0;
+		let at_bottom = raw_next >= max_scroll && inertia.velocity > 0.0;
+		if bounce && (at_top || at_bottom) {
+			let boundary = if at_top { 0.0 } else { max_scroll };
+			self.set_scroll_position(inertia.target, boundary, max_scroll);
+			let transferred = -inertia.velocity * OVERSCROLL_INERTIA_TRANSFER;
+			self.begin_overscroll_impulse(
+				inertia.target,
+				inertia.viewport_height,
+				transferred,
+				now,
+			);
+			return;
+		}
+		let next = raw_next.clamp(0.0, max_scroll);
 		let at_boundary = (
 			(next <= 0.0 && inertia.velocity < 0.0)
-			|| (next >= inertia.max_scroll && inertia.velocity > 0.0)
+			|| (next >= max_scroll && inertia.velocity > 0.0)
 		);
 		inertia.velocity *= (-6.0 * dt).exp();
 		let stop = (
@@ -1400,7 +1508,7 @@ impl Ui {
 		if at_boundary {
 			inertia.velocity = 0.0;
 		}
-		self.set_scroll_position(inertia.target, next, inertia.max_scroll);
+		self.set_scroll_position(inertia.target, next, max_scroll);
 		if !stop {
 			self.touch_inertia = Some(inertia);
 		}
@@ -1531,6 +1639,7 @@ impl Ui {
 			return;
 		}
 		if let Action::QueueDragStart(queue_id) = hotspot.action {
+			self.clear_overscroll();
 			self.active = Some(ActiveInteraction::QueueDrag {
 				queue_id,
 				start_y: y,
@@ -1713,13 +1822,216 @@ impl Ui {
 		}
 	}
 
+	fn scroll_area_for_target(&self, target: ScrollTarget) -> Option<ScrollArea> {
+		self
+		. scroll_areas
+		. iter()
+		. rev()
+		. find(|area| area.target == target)
+		. cloned()
+	}
+
+	fn clear_overscroll(&mut self) {
+		self.overscroll = OverscrollState::default();
+	}
+
+	fn clear_overscroll_for(&mut self, target: ScrollTarget) {
+		if self.overscroll.target == Some(target) {
+			self.clear_overscroll();
+		}
+	}
+
+	pub(crate) fn overscroll_margin(&self, target: ScrollTarget, max_stretch: f32) -> f32 {
+		if self.overscroll.target == Some(target) {
+			self.overscroll.limit * 1.5 + max_stretch
+		} else {
+			0.0
+		}
+	}
+
+	pub(crate) fn overscroll_deform_row(
+		&self,
+		target: ScrollTarget,
+		viewport: Rect,
+		row: Rect,
+		max_stretch: f32,
+	) -> Rect {
+		if self.overscroll.target != Some(target) {
+			return row;
+		}
+		let deform = overscroll_row(
+			self.overscroll.offset,
+			self.overscroll.limit,
+			viewport,
+			row.y + row.h * 0.5,
+			max_stretch,
+		);
+		apply_overscroll_row(row, deform)
+	}
+
+	fn ensure_overscroll_target(&mut self, target: ScrollTarget, viewport_height: f32) -> bool {
+		if !overscroll_supported(target) {
+			return false;
+		}
+		let limit = overscroll_limit(viewport_height);
+		if limit <= 0.0 {
+			return false;
+		}
+		if self.overscroll.target == Some(target) {
+			if (self.overscroll.limit - limit).abs() > 0.01 {
+				let ratio = if self.overscroll.limit > 0.0 {
+					limit / self.overscroll.limit
+				} else {
+					1.0
+				};
+				self.overscroll.offset *= ratio;
+				self.overscroll.velocity *= ratio;
+				self.overscroll.limit = limit;
+			}
+		} else {
+			self.overscroll = OverscrollState {
+				target: Some(target),
+				limit,
+				..OverscrollState::default()
+			};
+		}
+		true
+	}
+
+	fn add_overscroll_pull(
+		&mut self,
+		target: ScrollTarget,
+		viewport_height: f32,
+		raw_delta: f32,
+		now: Instant,
+	) {
+		if raw_delta == 0.0 || !self.ensure_overscroll_target(target, viewport_height) {
+			return;
+		}
+		let limit = self.overscroll.limit;
+		let raw = overscroll_raw(self.overscroll.offset, limit) + raw_delta;
+		self.overscroll.offset = overscroll_from_raw(raw, limit);
+		self.overscroll.velocity = 0.0;
+		self.overscroll.return_at = Some(
+			now + Duration::from_millis(OVERSCROLL_RETURN_DELAY_MS),
+		);
+		self.overscroll.last_time = Some(now);
+	}
+
+	fn begin_overscroll_impulse(
+		&mut self,
+		target: ScrollTarget,
+		viewport_height: f32,
+		velocity: f32,
+		now: Instant,
+	) {
+		if velocity == 0.0 || !self.ensure_overscroll_target(target, viewport_height) {
+			return;
+		}
+		self.overscroll.offset = 0.0;
+		self.overscroll.velocity = velocity;
+		self.overscroll.return_at = Some(now);
+		self.overscroll.last_time = Some(now);
+	}
+
+	fn release_overscroll(&mut self, now: Instant) {
+		if self.overscroll.target.is_none() {
+			return;
+		}
+		if self.overscroll.offset.abs() < 0.1 && self.overscroll.velocity.abs() < 10.0 {
+			self.clear_overscroll();
+			return;
+		}
+		self.overscroll.return_at = Some(now);
+		self.overscroll.last_time = Some(now);
+	}
+
+	fn advance_overscroll(&mut self, now: Instant) {
+		let Some(return_at) = self.overscroll.return_at else {
+			return;
+		};
+		if self.overscroll.target.is_none() || now < return_at {
+			return;
+		}
+		let start = self.overscroll.last_time.map_or(return_at, |last| last.max(return_at));
+		if now <= start {
+			self.overscroll.last_time = Some(now);
+			return;
+		}
+		let elapsed = now.duration_since(start).as_secs_f32().min(0.05);
+		self.overscroll.last_time = Some(now);
+		let mut offset = self.overscroll.offset;
+		let mut velocity = self.overscroll.velocity;
+		let steps = ((elapsed / 0.008).ceil() as usize).clamp(1, 8);
+		let dt = elapsed / steps as f32;
+		for _ in 0..steps {
+			let (next_offset, next_velocity) = overscroll_spring_step(offset, velocity, dt);
+			offset = next_offset;
+			velocity = next_velocity;
+		}
+		if offset.abs() < 0.35 && velocity.abs() < 6.0 {
+			self.clear_overscroll();
+			return;
+		}
+		self.overscroll.offset = offset;
+		self.overscroll.velocity = velocity;
+	}
+
 	fn handle_wheel(&mut self, x: f32, y: f32, delta_y: f32) {
 		let Some(area) = self.scroll_area_at(x, y) else {
 			return;
 		};
 		let delta = -delta_y * 54.0;
-		let current = self.scroll_position(area.target);
-		self.set_scroll_position(area.target, current + delta, area.max_scroll);
+		if delta == 0.0 {
+			return;
+		}
+		let now = Instant::now();
+		let target = area.target;
+		let max_scroll = area.max_scroll;
+		let viewport_height = area.rect.h;
+		let bounce = overscroll_supported(target) && max_scroll > 0.5;
+		if !bounce {
+			let current = self.scroll_position(target);
+			self.set_scroll_position(target, current + delta, max_scroll);
+			return;
+		}
+		if self.overscroll.target == Some(target) && self.overscroll.offset != 0.0 {
+			self.ensure_overscroll_target(target, viewport_height);
+			let limit = self.overscroll.limit;
+			let raw = overscroll_raw(self.overscroll.offset, limit);
+			let next_raw = raw - delta;
+			if next_raw == 0.0 {
+				self.clear_overscroll();
+				return;
+			}
+			if next_raw.signum() == raw.signum() {
+				self.overscroll.offset = overscroll_from_raw(next_raw, limit);
+				self.overscroll.velocity = 0.0;
+				self.overscroll.return_at = Some(
+					now + Duration::from_millis(OVERSCROLL_RETURN_DELAY_MS),
+				);
+				self.overscroll.last_time = Some(now);
+				return;
+			}
+			self.clear_overscroll();
+		}
+		let current = self.scroll_position(target);
+		let unscrolled = current + delta;
+		if unscrolled < 0.0 {
+			self.set_scroll_position(target, 0.0, max_scroll);
+			self.add_overscroll_pull(target, viewport_height, -unscrolled, now);
+		} else if unscrolled > max_scroll {
+			self.set_scroll_position(target, max_scroll, max_scroll);
+			self.add_overscroll_pull(
+				target,
+				viewport_height,
+				-(unscrolled - max_scroll),
+				now,
+			);
+		} else {
+			self.clear_overscroll();
+			self.set_scroll_position(target, unscrolled, max_scroll);
+		}
 	}
 
 	fn focused_value(&self, field: Field) -> Option<&str> {
@@ -2133,22 +2445,35 @@ impl Ui {
 		let Some(target) = page_scroll_target(self.view) else {
 			return;
 		};
-		let Some((page, max_scroll)) = (
-			self
-			. scroll_areas
-			. iter()
-			. rev()
-			. find(|area| area.target == target)
-			. map(|area| (area.rect.h, area.max_scroll))
-		) else {
+		let Some(area) = self.scroll_area_for_target(target) else {
 			return;
 		};
+		let delta = if down { area.rect.h } else { -area.rect.h };
 		let current = self.scroll_position(target);
-		let next = page_scroll_position(current, page, max_scroll, down);
-		self.set_scroll_position(target, next, max_scroll);
+		let unscrolled = current + delta;
+		let bounce = overscroll_supported(target) && area.max_scroll > 0.5;
+		if !bounce {
+			self.clear_overscroll_for(target);
+			let next = page_scroll_position(current, area.rect.h, area.max_scroll, down);
+			self.set_scroll_position(target, next, area.max_scroll);
+			return;
+		}
+		let now = Instant::now();
+		let nudge = area.rect.h.abs() * OVERSCROLL_PAGE_PULL_RATIO;
+		if unscrolled < 0.0 {
+			self.set_scroll_position(target, 0.0, area.max_scroll);
+			self.add_overscroll_pull(target, area.rect.h, nudge, now);
+		} else if unscrolled > area.max_scroll {
+			self.set_scroll_position(target, area.max_scroll, area.max_scroll);
+			self.add_overscroll_pull(target, area.rect.h, -nudge, now);
+		} else {
+			self.clear_overscroll_for(target);
+			self.set_scroll_position(target, unscrolled, area.max_scroll);
+		}
 	}
 
 	fn ensure_explorer_visible(&mut self, index: usize) {
+		self.clear_overscroll_for(ScrollTarget::Explorer);
 		let rect = self.explorer_list_rect;
 		if rect.h <= 0.0 {
 			return;
@@ -2187,6 +2512,7 @@ impl Ui {
 		self.explorer_selected = Some(index);
 		self.context_menu = None;
 		self.explorer_scroll = reveal_scroll_for_index(index, list_rect.h, max_scroll);
+		self.clear_overscroll_for(ScrollTarget::Explorer);
 		self.remember_explorer_scroll();
 	}
 
@@ -2213,6 +2539,7 @@ impl Ui {
 			self.remember_explorer_scroll();
 		}
 		self.view = view;
+		self.clear_overscroll();
 		self.pending_explorer_reveal = None;
 		self.held_explorer_preview = None;
 		self.context_menu = None;
@@ -2804,6 +3131,83 @@ fn page_scroll_position(current: f32, page: f32, max_scroll: f32, down: bool) ->
 	(current + delta).clamp(0.0, max_scroll.max(0.0))
 }
 
+fn overscroll_supported(target: ScrollTarget) -> bool {
+	matches!(target, ScrollTarget::Explorer | ScrollTarget::Queue)
+}
+
+fn overscroll_limit(viewport_height: f32) -> f32 {
+	if viewport_height <= 0.0 {
+		return 0.0;
+	}
+	let limit = (viewport_height * OVERSCROLL_VIEWPORT_RATIO).clamp(
+		OVERSCROLL_MIN_LIMIT,
+		OVERSCROLL_MAX_LIMIT,
+	);
+	limit.min(viewport_height * 0.45)
+}
+
+fn overscroll_from_raw(raw: f32, limit: f32) -> f32 {
+	if limit <= 0.0 || raw == 0.0 {
+		return 0.0;
+	}
+	let magnitude = limit * ((raw.abs() * OVERSCROLL_GAIN / limit).tanh());
+	magnitude.copysign(raw)
+}
+
+fn overscroll_raw(offset: f32, limit: f32) -> f32 {
+	if limit <= 0.0 || offset == 0.0 {
+		return 0.0;
+	}
+	let ratio = (offset.abs() / limit).min(0.999);
+	let raw = (limit / OVERSCROLL_GAIN) * ratio.atanh();
+	raw.copysign(offset)
+}
+
+fn overscroll_spring_step(offset: f32, velocity: f32, dt: f32) -> (f32, f32) {
+	let acceleration = (
+		-OVERSCROLL_SPRING_STIFFNESS * offset - OVERSCROLL_SPRING_DAMPING * velocity
+	);
+	let velocity = velocity + acceleration * dt;
+	let offset = offset + velocity * dt;
+	(offset, velocity)
+}
+
+fn overscroll_row(
+	elastic_offset: f32,
+	limit: f32,
+	viewport: Rect,
+	row_center_y: f32,
+	max_stretch: f32,
+) -> OverscrollRow {
+	if (
+		elastic_offset == 0.0
+		|| limit <= 0.0
+		|| viewport.h <= 1.0
+	) {
+		return OverscrollRow::default();
+	}
+	let position = ((row_center_y - viewport.y) / viewport.h).clamp(0.0, 1.0);
+	let weight = if elastic_offset > 0.0 {
+		(1.0 - position).powi(2)
+	} else {
+		position.powi(2)
+	};
+	let progress = (elastic_offset.abs() / limit).clamp(0.0, 1.0);
+	OverscrollRow {
+		offset_y: elastic_offset * weight,
+		extra_height: max_stretch * progress * weight,
+	}
+}
+
+fn apply_overscroll_row(row: Rect, deform: OverscrollRow) -> Rect {
+	Rect::new(
+		row.x,
+		row.y + deform.offset_y - deform.extra_height * 0.5,
+		row.w,
+		row.h + deform.extra_height,
+	)
+}
+
 fn mouse_navigation(button: UiMouseButton, view: MainView) -> Option<Command> {
 	if view != MainView::Explorer {
 		return None;
@@ -3227,6 +3631,77 @@ mod tests {
 		assert!(memory.restore_scroll(&keep_remote) > 0.0);
 		assert_eq!(memory.restore_scroll(&removed_local), 0.0);
 		assert_eq!(memory.restore_scroll(&removed_remote), 0.0);
+	}
+
+	#[test]
+	fn overscroll_curve_resists_and_round_trips_raw() {
+		let limit = 80.0;
+		let first = overscroll_from_raw(54.0, limit);
+		let second = overscroll_from_raw(108.0, limit);
+		assert!(first > 0.0 && first < 54.0 && first < limit);
+		assert!(second > first && second < limit);
+		assert!(overscroll_from_raw(10000.0, limit) <= limit);
+		assert_eq!(overscroll_from_raw(-54.0, limit), -first);
+		let raw = overscroll_raw(first, limit);
+		assert!((raw - 54.0).abs() < 0.01);
+		assert_eq!(overscroll_from_raw(0.0, limit), 0.0);
+		assert_eq!(overscroll_limit(0.0), 0.0);
+		assert!(overscroll_limit(500.0) > OVERSCROLL_MIN_LIMIT);
+		assert!(overscroll_limit(500.0) < OVERSCROLL_MAX_LIMIT);
+	}
+
+	#[test]
+	fn overscroll_rows_separate_and_stretch_from_pulled_edge() {
+		let viewport = Rect::new(0.0, 0.0, 400.0, 400.0);
+		let top_center = 25.0;
+		let mid_center = 200.0;
+		let bottom_center = 375.0;
+		let top_row = overscroll_row(60.0, 80.0, viewport, top_center, 6.0);
+		let mid_row = overscroll_row(60.0, 80.0, viewport, mid_center, 6.0);
+		let bottom_row = overscroll_row(60.0, 80.0, viewport, bottom_center, 6.0);
+		assert!(top_row.offset_y > mid_row.offset_y);
+		assert!(mid_row.offset_y > bottom_row.offset_y);
+		assert!(top_row.offset_y > 40.0);
+		assert!(bottom_row.offset_y.abs() < 1.0);
+		assert!(top_row.extra_height > mid_row.extra_height);
+		assert!(mid_row.extra_height > bottom_row.extra_height);
+		let bottom_edge = overscroll_row(-60.0, 80.0, viewport, bottom_center, 6.0);
+		let top_edge = overscroll_row(-60.0, 80.0, viewport, top_center, 6.0);
+		assert!(bottom_edge.offset_y < -40.0);
+		assert!(top_edge.offset_y.abs() < 1.0);
+		assert!(bottom_edge.extra_height > top_edge.extra_height);
+		let base = Rect::new(0.0, 18.0, 100.0, 50.0);
+		let deformed = apply_overscroll_row(base, top_row);
+		let expected_y = base.y + top_row.offset_y - top_row.extra_height * 0.5;
+		assert!((deformed.y - expected_y).abs() < 0.01);
+		assert!((deformed.h - (base.h + top_row.extra_height)).abs() < 0.01);
+	}
+
+	#[test]
+	fn overscroll_spring_returns_to_rest() {
+		let mut offset = 60.0;
+		let mut velocity = 0.0;
+		for _ in 0..480 {
+			let (next_offset, next_velocity) =
+				overscroll_spring_step(offset, velocity, 1.0 / 120.0);
+			offset = next_offset;
+			velocity = next_velocity;
+		}
+		assert!(offset.abs() < 0.01);
+		assert!(velocity.abs() < 0.05);
+		offset = 0.0;
+		velocity = -1200.0;
+		let mut peak = 0.0_f32;
+		for _ in 0..480 {
+			let (next_offset, next_velocity) =
+				overscroll_spring_step(offset, velocity, 1.0 / 120.0);
+			offset = next_offset;
+			velocity = next_velocity;
+			peak = peak.min(offset);
+		}
+		assert!(peak < -10.0);
+		assert!(peak > -40.0);
+		assert!(offset.abs() < 0.01);
 	}
 
 	#[test]

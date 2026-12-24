@@ -19,6 +19,8 @@ use crate::ui::{
 
 use super::QUEUE_ROW_HEIGHT;
 
+const QUEUE_ROW_STRETCH: f32 = 6.5;
+
 impl Ui {
 	pub(super) fn draw_queue_view(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
 		let area = layout.main;
@@ -93,22 +95,32 @@ impl Ui {
 		let max_scroll = (content_height - list_rect.h + 8.0).max(0.0);
 		self.queue_scroll = self.queue_scroll.clamp(0.0, max_scroll);
 		self.add_scroll_area(list_rect, ScrollTarget::Queue, max_scroll);
+		let overscroll_margin = self.overscroll_margin(ScrollTarget::Queue, QUEUE_ROW_STRETCH);
 
 		self.painter.push_clip(list_rect);
 		for (index, entry) in items.iter().enumerate() {
 			let row_y = list_rect.y - self.queue_scroll + index as f32 * QUEUE_ROW_HEIGHT;
-			if row_y + QUEUE_ROW_HEIGHT < list_rect.y {
+			if row_y + QUEUE_ROW_HEIGHT + overscroll_margin < list_rect.y {
 				continue;
 			}
-			if row_y > list_rect.bottom() {
+			if row_y - overscroll_margin > list_rect.bottom() {
 				break;
 			}
-			let row = Rect::new(
+			let base_row = Rect::new(
 				list_rect.x + 4.0,
 				row_y + 2.0,
 				list_rect.w - 14.0,
 				QUEUE_ROW_HEIGHT - 4.0,
 			);
+			let row = self.overscroll_deform_row(
+				ScrollTarget::Queue,
+				list_rect,
+				base_row,
+				QUEUE_ROW_STRETCH,
+			);
+			if row.bottom() < list_rect.y || row.y > list_rect.bottom() {
+				continue;
+			}
 			let current = snapshot.queue.current_index == Some(index);
 			let selected = self.queue_selected == Some(entry.id);
 			let row_id = self.reserve_id();

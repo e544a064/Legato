@@ -22,6 +22,7 @@ use super::{
 	Hotspot,
 	Layout,
 	MainView,
+	OverscrollState,
 	Rect,
 	QueueMenu,
 	ScrollArea,
@@ -79,6 +80,7 @@ impl Ui {
 		}
 		let now = Instant::now();
 		self.advance_touch(now);
+		self.advance_overscroll(now);
 		self.advance_back_gesture(now);
 		self.advance_forward_transition(now);
 		let snapshot = self.snapshot.clone();
@@ -317,8 +319,10 @@ impl Ui {
 		let saved_queue_geometry = self.queue_geometry;
 		let saved_seek_rect = self.seek_rect;
 		let saved_volume_rect = self.volume_rect;
+		let saved_overscroll = self.overscroll;
 
 		self.view = preview.view;
+		self.overscroll = OverscrollState::default();
 		self.sidebar_scroll = preview.sidebar_scroll;
 		self.sources_scroll = preview.sources_scroll;
 		self.explorer_scroll = preview.explorer_scroll;
@@ -357,6 +361,7 @@ impl Ui {
 		self.queue_geometry = saved_queue_geometry;
 		self.seek_rect = saved_seek_rect;
 		self.volume_rect = saved_volume_rect;
+		self.overscroll = saved_overscroll;
 	}
 
 	fn draw_held_explorer_view(
@@ -368,10 +373,13 @@ impl Ui {
 		let mut copy = (**snapshot).clone();
 		copy.explorer = held.explorer.clone();
 		let draw_snapshot = Arc::new(copy);
+		let saved_overscroll = self.overscroll;
+		self.overscroll = OverscrollState::default();
 		self.explorer_scroll = held.scroll;
 		self.explorer_selected = None;
 		self.pending_explorer_reveal = None;
 		self.draw_explorer_view(layout, &draw_snapshot);
+		self.overscroll = saved_overscroll;
 	}
 
 	pub(super) fn topmost_hotspot_id(&self, x: f32, y: f32) -> Option<u64> {

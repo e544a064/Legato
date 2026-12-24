@@ -6,9 +6,11 @@ use legato_engine::model::{AppSnapshot, ExplorerEntryKind};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, CursorKind, Layout, TrackMenuAction, Ui};
+use crate::ui::{Action, CursorKind, Layout, ScrollTarget, TrackMenuAction, Ui};
 
 use super::EXPLORER_ROW_HEIGHT;
+
+const EXPLORER_ROW_STRETCH: f32 = 5.0;
 
 impl Ui {
 	pub(super) fn draw_explorer_view(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
@@ -179,25 +181,37 @@ impl Ui {
 		self.apply_pending_explorer_reveal(list_rect, max_scroll);
 		self.explorer_scroll = self.explorer_scroll.clamp(0.0, max_scroll);
 		self.remember_explorer_scroll();
-		self.add_scroll_area(list_rect, crate::ui::ScrollTarget::Explorer, max_scroll);
+		self.add_scroll_area(list_rect, ScrollTarget::Explorer, max_scroll);
+		let overscroll_margin = (
+			self.overscroll_margin(ScrollTarget::Explorer, EXPLORER_ROW_STRETCH)
+		);
 
 		let current_track_id = snapshot.queue.current().map(|entry| entry.track.id.clone());
 		let now = Instant::now();
 		self.painter.push_clip(list_rect);
 		for (index, entry) in snapshot.explorer.entries.iter().enumerate() {
 			let row_y = list_rect.y - self.explorer_scroll + index as f32 * EXPLORER_ROW_HEIGHT;
-			if row_y + EXPLORER_ROW_HEIGHT < list_rect.y {
+			if row_y + EXPLORER_ROW_HEIGHT + overscroll_margin < list_rect.y {
 				continue;
 			}
-			if row_y > list_rect.bottom() {
+			if row_y - overscroll_margin > list_rect.bottom() {
 				break;
 			}
-			let row = Rect::new(
+			let base_row = Rect::new(
 				list_rect.x + 4.0,
 				row_y + 1.0,
 				list_rect.w - 12.0,
 				EXPLORER_ROW_HEIGHT - 2.0,
 			);
+			let row = self.overscroll_deform_row(
+				ScrollTarget::Explorer,
+				list_rect,
+				base_row,
+				EXPLORER_ROW_STRETCH,
+			);
+			if row.bottom() < list_rect.y || row.y > list_rect.bottom() {
+				continue;
+			}
 			let track_feedback = if entry.kind == ExplorerEntryKind::Track {
 				entry
 				. track

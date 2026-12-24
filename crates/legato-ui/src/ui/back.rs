@@ -117,6 +117,7 @@ impl Ui {
 		self.touch_scroll = None;
 		self.touch_inertia = None;
 		self.active = None;
+		self.clear_overscroll();
 	}
 
 	fn explorer_preview_for_target(&self, target: &BackTarget) -> Option<CachedExplorerView> {
