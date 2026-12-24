@@ -454,6 +454,13 @@ struct ScrollInertia {
 	last_time: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct TouchScrollbarPending {
+	target: ScrollTarget,
+	start: (f32, f32),
+	hotspot: Option<Hotspot>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OverscrollState {
 	target: Option<ScrollTarget>,
@@ -553,6 +560,7 @@ pub struct Ui {
 	pub(crate) text_menu: Option<TextFieldMenu>,
 	touch_pending: Option<TouchPending>,
 	touch_scroll: Option<TouchScroll>,
+	touch_scrollbar: Option<TouchScrollbarPending>,
 	touch_inertia: Option<ScrollInertia>,
 	last_touch_x: Option<f32>,
 
@@ -610,6 +618,8 @@ const OVERSCROLL_INERTIA_TRANSFER: f32 = 0.12;
 const OVERSCROLL_PAGE_PULL_RATIO: f32 = 0.22;
 const SCROLLBAR_HOT_ZONE_HALF_WIDTH: f32 = 8.0;
 const SCROLLBAR_HOT_ZONE_PADDING_Y: f32 = 6.0;
+const SCROLLBAR_TOUCH_HOT_ZONE_HALF_WIDTH: f32 = 11.0;
+const SCROLLBAR_TOUCH_HOT_ZONE_PADDING_Y: f32 = 8.0;
 const QUEUE_FEEDBACK_SETTLE_GRACE: Duration = Duration::from_millis(50);
 const MAX_QUEUE_PULSES: usize = 3;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(420);
@@ -780,6 +790,7 @@ impl Ui {
 			text_menu: None,
 			touch_pending: None,
 			touch_scroll: None,
+			touch_scrollbar: None,
 			touch_inertia: None,
 			last_touch_x: None,
 			sidebar_scroll: 0.0,
@@ -1003,7 +1014,9 @@ impl Ui {
 	}
 
 	pub fn fast_animation_active(&self) -> bool {
-		self.back_animation_active() || self.overscroll.target.is_some()
+		self.back_animation_active()
+		|| self.overscroll.target.is_some()
+		|| self.scrollbar_animating
 	}
 
 	pub(crate) fn set_hovered_id(&mut self, hovered_id: Option<u64>) {
@@ -1258,6 +1271,7 @@ impl Ui {
 		self.set_hovered_id(None);
 		self.touch_inertia = None;
 		self.touch_scroll = None;
+		self.touch_scrollbar = None;
 		self.clear_overscroll();
 		let hotspot = self.topmost_hotspot(x, y).cloned();
 		if let Some(hotspot) = &hotspot {
@@ -1269,6 +1283,15 @@ impl Ui {
 				self.pointer_down(x, y, UiMouseButton::Left);
 				return;
 			}
+		}
+		if let Some(target) = self.scrollbar_touch_target(x, y) {
+			self.touch_pending = None;
+			self.touch_scrollbar = Some(TouchScrollbarPending {
+				target,
+				start: (x, y),
+				hotspot,
+			});
+			return;
 		}
 		self.touch_pending = Some(TouchPending {
 			started: Instant::now(),
@@ -1285,6 +1308,20 @@ impl Ui {
 		self.set_hovered_id(None);
 		if self.active.is_some() {
 			self.update_pointer_interactions(x, y);
+			return;
+		}
+		if self.touch_scrollbar.is_some() {
+			let (start, target) = {
+				let pending = self.touch_scrollbar.as_ref().unwrap();
+				(pending.start, pending.target)
+			};
+			let distance = ((x - start.0).powi(2) + (y - start.1).powi(2)).sqrt();
+			if distance > TOUCH_MOVE_THRESHOLD {
+				self.touch_scrollbar = None;
+				self.touch_pending = None;
+				self.begin_scrollbar_drag(target, start.1);
+				self.update_scrollbar_drag(y);
+			}
 			return;
 		}
 		if self.touch_scroll.is_some() {
@@ -1392,6 +1429,10 @@ impl Ui {
 			self.update_pointer_up(x, y, UiMouseButton::Left);
 			return;
 		}
+		if let Some(pending) = self.touch_scrollbar.take() {
+			self.finish_touch_tap(pending.hotspot, pending.start);
+			return;
+		}
 		if let Some(scroll) = self.touch_scroll.take() {
 			let now = Instant::now();
 			if (
@@ -1423,15 +1464,19 @@ impl Ui {
 		if pending.long_press_fired || pending.moved {
 			return;
 		}
-		if let Some(hotspot) = pending.hotspot {
-			self.pointer = pending.start;
+		self.finish_touch_tap(pending.hotspot, pending.start);
+	}
+
+	fn finish_touch_tap(&mut self, hotspot: Option<Hotspot>, start: (f32, f32)) {
+		if let Some(hotspot) = hotspot {
+			self.pointer = start;
 			let text_field = match &hotspot.action {
 				Action::Focus(field) => Some(*field),
 				_ => None,
 			};
 			self.dispatch_touch_tap(hotspot.action);
 			if let Some(field) = text_field {
-				self.place_caret_from_tap(field, pending.start.0);
+				self.place_caret_from_tap(field, start.0);
 			}
 		} else {
 			self.focused = None;
@@ -1446,6 +1491,7 @@ impl Ui {
 	fn touch_cancelled(&mut self) {
 		self.touch_pending = None;
 		self.touch_scroll = None;
+		self.touch_scrollbar = None;
 		self.touch_inertia = None;
 		self.active = None;
 		self.clear_overscroll();
@@ -1808,6 +1854,17 @@ impl Ui {
 		. copied()
 	}
 
+	fn scrollbar_touch_target(&self, x: f32, y: f32) -> Option<ScrollTarget> {
+		self
+		. scrollbars
+		. iter()
+		. rev()
+		. find(|scrollbar| {
+			scrollbar_touch_hit_rect(scrollbar.track).contains(x, y)
+		})
+		. map(|scrollbar| scrollbar.target)
+	}
+
 	fn advance_scrollbar_growth(&mut self, now: Instant) {
 		let dt = now.duration_since(self.scrollbar_last_time).as_secs_f32().clamp(0.0, 0.05);
 		self.scrollbar_last_time = now;
@@ -1833,7 +1890,8 @@ impl Ui {
 			None
 		};
 		self.scrollbar_animating = false;
-		if let Some(target) = dragging.or(hovered) {
+		let pending_touch = self.touch_scrollbar.as_ref().map(|pending| pending.target);
+		if let Some(target) = dragging.or(pending_touch).or(hovered) {
 			if self.scrollbar_growth_target != Some(target) {
 				self.scrollbar_growth_target = Some(target);
 				self.scrollbar_growth = 0.0;
@@ -3378,6 +3436,16 @@ fn scrollbar_hit_rect(track: Rect) -> Rect {
 	)
 }
 
+fn scrollbar_touch_hit_rect(track: Rect) -> Rect {
+	let center_x = track.x + track.w * 0.5;
+	Rect::new(
+		center_x - SCROLLBAR_TOUCH_HOT_ZONE_HALF_WIDTH,
+		track.y - SCROLLBAR_TOUCH_HOT_ZONE_PADDING_Y,
+		SCROLLBAR_TOUCH_HOT_ZONE_HALF_WIDTH * 2.0,
+		track.h + SCROLLBAR_TOUCH_HOT_ZONE_PADDING_Y * 2.0,
+	)
+}
+
 fn scrollbar_thumb_metrics(
 	track_height: f32,
 	viewport_height: f32,
@@ -4020,6 +4088,21 @@ mod tests {
 		assert_eq!(scrollbar_scroll_from_drag(350.0, 100.0, 200.0, 50.0, 1000.0), 1000.0);
 		assert_eq!(scrollbar_scroll_from_drag(500.0, 100.0, 200.0, 50.0, 1000.0), 1000.0);
 		assert_eq!(scrollbar_scroll_from_drag(250.0, 100.0, 0.0, 50.0, 1000.0), 0.0);
+	}
+
+	#[test]
+	fn scrollbar_touch_hit_strip_surrounds_track() {
+		let track = Rect::new(100.0, 20.0, 4.0, 200.0);
+		let hit = scrollbar_touch_hit_rect(track);
+		assert_eq!(hit.x, 91.0);
+		assert_eq!(hit.w, 22.0);
+		assert_eq!(hit.y, 12.0);
+		assert_eq!(hit.h, 216.0);
+		assert!(hit.contains(102.0, 120.0));
+		assert!(hit.contains(102.0, 12.0));
+		assert!(hit.contains(102.0, 228.0));
+		assert!(!hit.contains(80.0, 120.0));
+		assert!(!hit.contains(102.0, 11.0));
 	}
 
 	#[test]

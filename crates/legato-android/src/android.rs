@@ -1377,7 +1377,7 @@ impl ApplicationHandler<WakeEvent> for AndroidUi {
 			self
 			. ui
 			. as_ref()
-			. is_some_and(Ui::back_animation_active)
+			. is_some_and(Ui::fast_animation_active)
 		);
 		if continuous {
 			if let Some(window) = &self.window {
