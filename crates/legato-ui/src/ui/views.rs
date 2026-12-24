@@ -244,9 +244,9 @@ impl Ui {
 		} else {
 			theme::ELEVATED
 		};
-		self.painter.rounded_rect(rect, 11.0, fill);
+		self.painter.rounded_rect(rect, 10.0, fill);
 		if !active {
-			self.draw_rounded_border(rect, 11.0, theme::BORDER);
+			self.draw_rounded_border(rect, 10.0, theme::BORDER);
 		}
 		let color = if active {
 			theme::ACCENT_DARK

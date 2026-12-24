@@ -75,7 +75,7 @@ impl Ui {
 		self.draw_secondary_button(
 			Rect::new(
 				area.right() - 24.0 - header_reserve - clear_width,
-				area.y + 30.0,
+				area.y + 22.0,
 				clear_width,
 				36.0,
 			),
