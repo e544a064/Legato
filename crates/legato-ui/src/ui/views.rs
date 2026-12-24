@@ -197,7 +197,11 @@ impl Ui {
 			}
 		}
 		self.draw_forward_loading_indicator(&layout, now);
+		self.painter.set_foreground_layer(true);
+		self.painter.push_clip(layout.main);
 		self.draw_autoscroll_marker(&layout);
+		self.painter.pop_clip();
+		self.painter.set_foreground_layer(false);
 		if layout.mobile {
 			self.draw_mobile_player(&layout, &snapshot);
 			self.draw_mobile_nav(&layout);

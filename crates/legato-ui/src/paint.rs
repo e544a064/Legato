@@ -178,6 +178,7 @@ struct TextDraw {
 	scale: f32,
 	bounds: TextBounds,
 	color: GlyphonColor,
+	layer: TextLayer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +195,34 @@ struct Layer {
 enum TextLayer {
 	Base,
 	Overlay,
+}
+
+impl TextLayer {
+	fn index(self) -> usize {
+		match self {
+			TextLayer::Base => 0,
+			TextLayer::Overlay => 1,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapeLayer {
+	Base,
+	Foreground,
+	Overlay,
+}
+
+impl ShapeLayer {
+	const ALL: [Self; 3] = [Self::Base, Self::Foreground, Self::Overlay];
+
+	fn index(self) -> usize {
+		match self {
+			ShapeLayer::Base => 0,
+			ShapeLayer::Foreground => 1,
+			ShapeLayer::Overlay => 2,
+		}
+	}
 }
 
 /// Returns the horizontal pieces of `line` that remain visible inside `clip`
@@ -289,7 +318,9 @@ pub struct Painter {
 	vertex_capacity: u64,
 	index_capacity: u64,
 	vertices: Vec<Vertex>,
-	indices: Vec<u32>,
+	indices: [Vec<u32>; 3],
+	index_ranges: [(u32, u32); 3],
+	shape_layer: ShapeLayer,
 	clip_stack: Vec<Rect>,
 	layer_stack: Vec<Layer>,
 	viewport_width: f32,
@@ -303,7 +334,7 @@ pub struct Painter {
 	swash_cache: SwashCache,
 	_cache: Cache,
 	atlas: TextAtlas,
-	text_renderer: TextRenderer,
+	text_renderers: [TextRenderer; 2],
 	text_viewport: Viewport,
 	text_buffers: Vec<Buffer>,
 	text_draws: Vec<TextDraw>,
@@ -437,10 +468,21 @@ impl Painter {
 		let cache = Cache::new(device);
 		let text_viewport = Viewport::new(device, &cache);
 		let mut atlas = TextAtlas::new(device, queue, &cache, format);
-		let text_renderer = TextRenderer::new(
+		let text_multisample = || wgpu::MultisampleState {
+			count: SAMPLE_COUNT,
+			mask: !0,
+			alpha_to_coverage_enabled: false,
+		};
+		let base_text_renderer = TextRenderer::new(
 			&mut atlas,
 			device,
-			wgpu::MultisampleState::default(),
+			text_multisample(),
+			None,
+		);
+		let overlay_text_renderer = TextRenderer::new(
+			&mut atlas,
+			device,
+			text_multisample(),
 			None,
 		);
 
@@ -454,7 +496,9 @@ impl Painter {
 			vertex_capacity,
 			index_capacity,
 			vertices: Vec::new(),
-			indices: Vec::new(),
+			indices: std::array::from_fn(|_| Vec::new()),
+			index_ranges: [(0, 0); 3],
+			shape_layer: ShapeLayer::Base,
 			clip_stack: Vec::new(),
 			layer_stack: Vec::new(),
 			viewport_width: 0.0,
@@ -467,7 +511,7 @@ impl Painter {
 			swash_cache,
 			_cache: cache,
 			atlas,
-			text_renderer,
+			text_renderers: [base_text_renderer, overlay_text_renderer],
 			text_viewport,
 			text_buffers: Vec::new(),
 			text_draws: Vec::new(),
@@ -492,7 +536,11 @@ impl Painter {
 		self.physical_width = physical_width;
 		self.physical_height = physical_height;
 		self.vertices.clear();
-		self.indices.clear();
+		for indices in &mut self.indices {
+			indices.clear();
+		}
+		self.index_ranges = [(0, 0); 3];
+		self.shape_layer = ShapeLayer::Base;
 		self.text_buffers.clear();
 		self.text_draws.clear();
 		self.text_layer = TextLayer::Base;
@@ -521,7 +569,23 @@ impl Painter {
 	}
 
 	pub fn set_overlay_layer(&mut self, overlay: bool) {
-		self.text_layer = if overlay { TextLayer::Overlay } else { TextLayer::Base };
+		if overlay {
+			self.text_layer = TextLayer::Overlay;
+			self.shape_layer = ShapeLayer::Overlay;
+		} else {
+			self.text_layer = TextLayer::Base;
+			self.shape_layer = ShapeLayer::Base;
+		}
+	}
+
+	pub fn set_foreground_layer(&mut self, foreground: bool) {
+		self.shape_layer = if foreground {
+			ShapeLayer::Foreground
+		} else if self.text_layer == TextLayer::Overlay {
+			ShapeLayer::Overlay
+		} else {
+			ShapeLayer::Base
+		};
 	}
 
 	pub fn push_layer(
@@ -628,6 +692,14 @@ impl Painter {
 		index
 	}
 
+	fn push_shape_indices(&mut self, indices: &[u32]) {
+		self.indices[self.shape_layer.index()].extend_from_slice(indices);
+	}
+
+	fn push_shape_index(&mut self, index: u32) {
+		self.indices[self.shape_layer.index()].push(index);
+	}
+
 	fn push_triangle(
 		&mut self,
 		a: (f32, f32),
@@ -640,7 +712,7 @@ impl Painter {
 		self.push_vertex(a.0, a.1, color, clip);
 		self.push_vertex(b.0, b.1, color, clip);
 		self.push_vertex(c.0, c.1, color, clip);
-		self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+		self.push_shape_indices(&[base, base + 1, base + 2]);
 	}
 
 	fn clip_array(&self) -> [f32; 4] {
@@ -693,7 +765,7 @@ impl Painter {
 			self.push_vertex(rect.right(), rect.bottom(), bottom, top_clip);
 			self.push_vertex(rect.x, rect.bottom(), bottom, top_clip);
 			let _ = mid;
-			self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+			self.push_shape_indices(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 			return;
 		}
 		let segments = if radius >= 18.0 { 12 } else { 8 };
@@ -752,12 +824,12 @@ impl Painter {
 			self.push_vertex(*x, *y, color_at(*y), clip);
 		}
 		for index in 0..perimeter.len() - 1 {
-			self.indices.extend_from_slice(
+			self.push_shape_indices(
 				&[center_index, start_index + index as u32, start_index + index as u32 + 1],
 			);
 		}
 		let last = start_index + perimeter.len() as u32 - 1;
-		self.indices.extend_from_slice(&[center_index, last, start_index]);
+		self.push_shape_indices(&[center_index, last, start_index]);
 	}
 
 	pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
@@ -783,7 +855,7 @@ impl Painter {
 		self.push_vertex(x2 + nx, y2 + ny, color, clip);
 		self.push_vertex(x2 - nx, y2 - ny, color, clip);
 		self.push_vertex(x1 - nx, y1 - ny, color, clip);
-		self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+		self.push_shape_indices(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 	}
 
 	pub fn triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: Color) {
@@ -829,7 +901,7 @@ impl Painter {
 			self.push_vertex(vertex.x, vertex.y, color, clip);
 		}
 		for index in geometry.indices {
-			self.indices.push(base + index);
+			self.push_shape_index(base + index);
 		}
 	}
 
@@ -860,7 +932,7 @@ impl Painter {
 			self.push_vertex(vertex.x, vertex.y, color, clip);
 		}
 		for index in geometry.indices {
-			self.indices.push(base + index);
+			self.push_shape_index(base + index);
 		}
 	}
 
@@ -1010,6 +1082,7 @@ impl Painter {
 				scale: glyph_scale,
 				bounds: bounds_for(clip.x, clip.right()),
 				color,
+				layer: self.text_layer,
 			});
 		} else {
 			let line = Rect::new(draw_left - 2.0, y - 2.0, width + 4.0, style.size * 1.35 + 4.0);
@@ -1026,6 +1099,7 @@ impl Painter {
 					scale: glyph_scale,
 					bounds: bounds_for(span_left, span_right),
 					color,
+					layer: self.text_layer,
 				});
 			}
 		}
@@ -1049,11 +1123,20 @@ impl Painter {
 	}
 
 	fn ensure_buffers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-		if self.vertices.is_empty() || self.indices.is_empty() {
+		let total_indices: usize = self.indices.iter().map(Vec::len).sum();
+		if self.vertices.is_empty() || total_indices == 0 {
+			self.index_ranges = [(0, 0); 3];
 			return;
 		}
+		let mut ordered_indices = Vec::with_capacity(total_indices);
+		for layer in ShapeLayer::ALL {
+			let start = ordered_indices.len() as u32;
+			ordered_indices.extend_from_slice(&self.indices[layer.index()]);
+			let end = ordered_indices.len() as u32;
+			self.index_ranges[layer.index()] = (start, end);
+		}
 		let vertex_bytes: &[u8] = bytemuck::cast_slice(&self.vertices);
-		let index_bytes: &[u8] = bytemuck::cast_slice(&self.indices);
+		let index_bytes: &[u8] = bytemuck::cast_slice(&ordered_indices);
 		if vertex_bytes.len() as u64 > self.vertex_capacity {
 			self.vertex_capacity = (vertex_bytes.len() as u64).next_power_of_two().max(8192);
 			self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1074,6 +1157,22 @@ impl Painter {
 		}
 		queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
 		queue.write_buffer(&self.index_buffer, 0, index_bytes);
+	}
+
+	fn draw_shape_layer<'pass>(
+		&'pass self,
+		pass: &mut wgpu::RenderPass<'pass>,
+		layer: ShapeLayer,
+	) {
+		let (start, end) = self.index_ranges[layer.index()];
+		if end <= start {
+			return;
+		}
+		pass.set_pipeline(&self.pipeline);
+		pass.set_bind_group(0, &self.bind_group, &[]);
+		pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+		pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+		pass.draw_indexed(start..end, 0, 0..1);
 	}
 
 	fn ensure_msaa(&mut self, device: &wgpu::Device) -> &wgpu::TextureView {
@@ -1125,54 +1224,54 @@ impl Painter {
 		if self.physical_width == 0 || self.physical_height == 0 {
 			return;
 		}
-		// Prepare text before starting any render pass.
-		let has_text = !self.text_draws.is_empty();
-		if has_text {
+		// Prepare each text layer before starting any render pass.
+		{
 			let Self {
 				font_system,
 				swash_cache,
 				atlas,
-				text_renderer,
+				text_renderers,
 				text_viewport,
 				text_buffers,
 				text_draws,
 				..
 			} = self;
-			let areas: Vec<TextArea<'_>> = (
-				text_draws
-				. iter()
-				. map(|draw| TextArea {
-					buffer: &text_buffers[draw.buffer_index],
-					left: draw.left,
-					top: draw.top,
-					scale: draw.scale,
-					bounds: draw.bounds,
-					default_color: draw.color,
-					custom_glyphs: &[],
-				})
-				. collect()
-			);
-			if let Err(error) = text_renderer.prepare(
-				device,
-				queue,
-				font_system,
-				atlas,
-				text_viewport,
-				areas,
-				swash_cache,
-			) {
-				log::warn!("could not prepare UI text: {error}");
+			for layer in [TextLayer::Base, TextLayer::Overlay] {
+				let areas: Vec<TextArea<'_>> = (
+					text_draws
+					. iter()
+					. filter(|draw| draw.layer == layer)
+					. map(|draw| TextArea {
+						buffer: &text_buffers[draw.buffer_index],
+						left: draw.left,
+						top: draw.top,
+						scale: draw.scale,
+						bounds: draw.bounds,
+						default_color: draw.color,
+						custom_glyphs: &[],
+					})
+					. collect()
+				);
+				if let Err(error) = text_renderers[layer.index()].prepare(
+					device,
+					queue,
+					font_system,
+					atlas,
+					text_viewport,
+					areas,
+					swash_cache,
+				) {
+					log::warn!("could not prepare UI text: {error}");
+				}
 			}
 		}
 
 		self.ensure_buffers(device, queue);
-		let has_shapes = !self.indices.is_empty();
-		let index_count = self.indices.len() as u32;
 		let msaa_view = self.ensure_msaa(device);
 
 		{
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("legato shapes pass"),
+				label: Some("legato ui pass"),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
 					view: &msaa_view,
 					resolve_target: Some(target),
@@ -1185,31 +1284,17 @@ impl Painter {
 				timestamp_writes: None,
 				occlusion_query_set: None,
 			});
-			if has_shapes {
-				pass.set_pipeline(&self.pipeline);
-				pass.set_bind_group(0, &self.bind_group, &[]);
-				pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-				pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-				pass.draw_indexed(0..index_count, 0, 0..1);
+			self.draw_shape_layer(&mut pass, ShapeLayer::Base);
+			if let Err(error) = self.text_renderers[TextLayer::Base.index()].render(
+				&self.atlas,
+				&self.text_viewport,
+				&mut pass,
+			) {
+				log::warn!("could not render UI text: {error}");
 			}
-		}
-
-		if has_text {
-			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("legato text pass"),
-				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: target,
-					resolve_target: None,
-					ops: wgpu::Operations {
-						load: wgpu::LoadOp::Load,
-						store: wgpu::StoreOp::Store,
-					},
-				})],
-				depth_stencil_attachment: None,
-				timestamp_writes: None,
-				occlusion_query_set: None,
-			});
-			if let Err(error) = self.text_renderer.render(
+			self.draw_shape_layer(&mut pass, ShapeLayer::Foreground);
+			self.draw_shape_layer(&mut pass, ShapeLayer::Overlay);
+			if let Err(error) = self.text_renderers[TextLayer::Overlay.index()].render(
 				&self.atlas,
 				&self.text_viewport,
 				&mut pass,
