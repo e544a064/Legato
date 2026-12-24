@@ -320,6 +320,7 @@ pub struct Painter {
 	index_capacity: u64,
 	vertices: Vec<Vertex>,
 	indices: [Vec<u32>; 3],
+	ordered_indices: Vec<u32>,
 	index_ranges: [(u32, u32); 3],
 	shape_layer: ShapeLayer,
 	clip_stack: Vec<Rect>,
@@ -498,6 +499,7 @@ impl Painter {
 			index_capacity,
 			vertices: Vec::new(),
 			indices: std::array::from_fn(|_| Vec::new()),
+			ordered_indices: Vec::new(),
 			index_ranges: [(0, 0); 3],
 			shape_layer: ShapeLayer::Base,
 			clip_stack: Vec::new(),
@@ -540,6 +542,7 @@ impl Painter {
 		for indices in &mut self.indices {
 			indices.clear();
 		}
+		self.ordered_indices.clear();
 		self.index_ranges = [(0, 0); 3];
 		self.shape_layer = ShapeLayer::Base;
 		self.text_buffers.clear();
@@ -1141,15 +1144,18 @@ impl Painter {
 			self.index_ranges = [(0, 0); 3];
 			return;
 		}
-		let mut ordered_indices = Vec::with_capacity(total_indices);
+		self.ordered_indices.clear();
+		if self.ordered_indices.capacity() < total_indices {
+			self.ordered_indices.reserve(total_indices);
+		}
 		for layer in ShapeLayer::ALL {
-			let start = ordered_indices.len() as u32;
-			ordered_indices.extend_from_slice(&self.indices[layer.index()]);
-			let end = ordered_indices.len() as u32;
+			let start = self.ordered_indices.len() as u32;
+			self.ordered_indices.extend_from_slice(&self.indices[layer.index()]);
+			let end = self.ordered_indices.len() as u32;
 			self.index_ranges[layer.index()] = (start, end);
 		}
 		let vertex_bytes: &[u8] = bytemuck::cast_slice(&self.vertices);
-		let index_bytes: &[u8] = bytemuck::cast_slice(&ordered_indices);
+		let index_bytes: &[u8] = bytemuck::cast_slice(&self.ordered_indices);
 		if vertex_bytes.len() as u64 > self.vertex_capacity {
 			self.vertex_capacity = (vertex_bytes.len() as u64).next_power_of_two().max(8192);
 			self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
