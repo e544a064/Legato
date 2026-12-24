@@ -28,6 +28,7 @@ use lyon::tessellation::{
 };
 
 const MAX_TEXT_WIDTH: f32 = 1_000_000.0;
+const ROUNDED_RECT_PERIMETER_MAX: usize = 4 * 13;
 const SAMPLE_COUNT: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -795,14 +796,20 @@ impl Painter {
 				std::f32::consts::PI,
 			),
 		];
-		let mut perimeter: Vec<(f32, f32)> = Vec::with_capacity(segments * 4);
+		let mut perimeter = [(0.0_f32, 0.0_f32); ROUNDED_RECT_PERIMETER_MAX];
+		let mut perimeter_len = 0;
 		for (cx, cy, start, end) in corners {
 			for step in 0..=segments {
 				let t = step as f32 / segments as f32;
 				let angle = start + (end - start) * t;
-				perimeter.push((cx + angle.cos() * radius, cy + angle.sin() * radius));
+				perimeter[perimeter_len] = (
+					cx + angle.cos() * radius,
+					cy + angle.sin() * radius,
+				);
+				perimeter_len += 1;
 			}
 		}
+		let perimeter = &perimeter[..perimeter_len];
 		let center = Color {
 			r: (top.r + bottom.r) * 0.5,
 			g: (top.g + bottom.g) * 0.5,
@@ -820,7 +827,7 @@ impl Painter {
 			clip,
 		);
 		let start_index = self.vertices.len() as u32;
-		for (x, y) in &perimeter {
+		for (x, y) in perimeter {
 			self.push_vertex(*x, *y, color_at(*y), clip);
 		}
 		for index in 0..perimeter.len() - 1 {
