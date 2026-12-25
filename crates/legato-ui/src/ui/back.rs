@@ -47,6 +47,49 @@ struct BackTouch {
 	direction: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingBackGesture {
+	progress: f32,
+	touch: Option<BackTouch>,
+}
+
+impl PendingBackGesture {
+	fn new(progress: f32, touch: Option<BackTouch>) -> Self {
+		Self { progress, touch }
+	}
+
+	fn apply_framework_progress(&mut self, progress: f32) -> bool {
+		if progress >= 0.999 {
+			return false;
+		}
+		self.progress = progress.clamp(0.0, 1.0);
+		self.touch = None;
+		true
+	}
+
+	fn apply_touch_progress(&mut self, x: f32, width: f32) -> bool {
+		let Some(touch) = self.touch else {
+			return false;
+		};
+		self.progress = back_touch_progress(touch.start_x, touch.direction, x, width);
+		true
+	}
+
+	fn into_back_gesture(
+		self,
+		target: BackTarget,
+		explorer_preview: Option<CachedExplorerView>,
+	) -> BackGesture {
+		BackGesture {
+			target,
+			progress: self.progress,
+			settle: None,
+			explorer_preview,
+			touch: self.touch,
+		}
+	}
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BackGesture {
 	pub target: BackTarget,
@@ -140,12 +183,43 @@ impl Ui {
 	}
 
 	fn explorer_preview_for_target(&self, target: &BackTarget) -> Option<CachedExplorerView> {
+		self.explorer_preview_for_target_with_fallback(target, None)
+	}
+
+	fn explorer_preview_for_target_with_fallback(
+		&self,
+		target: &BackTarget,
+		fallback: Option<CachedExplorerView>,
+	) -> Option<CachedExplorerView> {
 		match target {
 			BackTarget::ExplorerBack { location } => {
+				if let Some(fallback) = fallback {
+					if location.as_ref() == Some(&fallback.location) {
+						return Some(fallback);
+					}
+				}
 				Some(self.explorer_preview_for(location.as_ref()))
 			}
 			_ => None,
 		}
+	}
+
+	pub(crate) fn resume_pending_back_gesture(
+		&mut self,
+		fallback: Option<CachedExplorerView>,
+	) -> bool {
+		let Some(pending) = self.pending_back_gesture.take() else {
+			return false;
+		};
+		let target = self.back_target();
+		if matches!(target, BackTarget::Exit) {
+			return false;
+		}
+		let explorer_preview = (
+			self.explorer_preview_for_target_with_fallback(&target, fallback)
+		);
+		self.back_gesture = Some(pending.into_back_gesture(target, explorer_preview));
+		true
 	}
 
 	fn start_back_gesture(
@@ -171,31 +245,28 @@ impl Ui {
 		touch_x: Option<f32>,
 		swipe_edge: i32,
 	) {
-		if self.forward_transition_active() {
-			return;
-		}
-		let target = self.back_target();
-		self.prepare_for_back_gesture();
-		if matches!(target, BackTarget::Exit) {
-			self.back_gesture = None;
-			return;
-		}
-		let touch = match (touch_x, swipe_edge) {
-			(Some(start_x), 0) => Some(BackTouch {
-				start_x,
-				direction: 1.0,
-			}),
-			(Some(start_x), 1) => Some(BackTouch {
-				start_x,
-				direction: -1.0,
-			}),
-			_ => None,
-		};
+		let touch = back_touch_from_event(touch_x, swipe_edge);
 		let progress = progress.clamp(0.0, 1.0);
+		self.pending_back_gesture = None;
+		self.back_gesture = None;
+		self.prepare_for_back_gesture();
+		if self.forward_pending.is_some() {
+			self.pending_back_gesture = Some(PendingBackGesture::new(progress, touch));
+			return;
+		}
+		self.complete_forward_animation();
+		let target = self.back_target();
+		if matches!(target, BackTarget::Exit) {
+			return;
+		}
 		self.start_back_gesture(target, progress, None, touch);
 	}
 
 	pub fn back_gesture_progressed(&mut self, progress: f32) {
+		if let Some(pending) = self.pending_back_gesture.as_mut() {
+			pending.apply_framework_progress(progress);
+			return;
+		}
 		if let Some(gesture) = self.back_gesture.as_mut() {
 			gesture.apply_framework_progress(progress);
 		}
@@ -203,12 +274,20 @@ impl Ui {
 
 	pub(crate) fn back_gesture_touch_moved(&mut self, x: f32) {
 		let width = self.layout.width;
+		if let Some(pending) = self.pending_back_gesture.as_mut() {
+			pending.apply_touch_progress(x, width);
+			return;
+		}
 		if let Some(gesture) = self.back_gesture.as_mut() {
 			gesture.apply_touch_progress(x, width);
 		}
 	}
 
 	pub fn begin_back_commit(&mut self) -> bool {
+		if self.pending_back_gesture.take().is_some() {
+			self.abort_pending_forward_navigation();
+			return true;
+		}
 		if self.forward_transition_active() {
 			return true;
 		}
@@ -241,6 +320,9 @@ impl Ui {
 	}
 
 	pub fn back_gesture_cancelled(&mut self) {
+		if self.pending_back_gesture.take().is_some() {
+			return;
+		}
 		let Some(gesture) = self.back_gesture.as_ref() else {
 			return;
 		};
@@ -265,6 +347,10 @@ impl Ui {
 	/// Starts the commit animation for an active gesture.
 	/// Returns false when no gesture is active, so callers should invoke back immediately.
 	pub fn commit_back_gesture(&mut self) -> bool {
+		if self.pending_back_gesture.take().is_some() {
+			self.abort_pending_forward_navigation();
+			return true;
+		}
 		let Some(gesture) = self.back_gesture.as_ref() else {
 			return false;
 		};
@@ -330,6 +416,7 @@ impl Ui {
 
 	pub fn back_animation_active(&self) -> bool {
 		self.back_gesture.is_some()
+		|| self.pending_back_gesture.is_some()
 		|| self.forward_animation.is_some()
 		|| self.forward_pending.as_ref().is_some_and(|pending| {
 			pending.started.elapsed().as_secs_f32() * 1000.0 >= forward::FORWARD_LOADING_DELAY_MS
@@ -451,6 +538,20 @@ impl Ui {
 	}
 }
 
+fn back_touch_from_event(touch_x: Option<f32>, swipe_edge: i32) -> Option<BackTouch> {
+	match (touch_x, swipe_edge) {
+		(Some(start_x), 0) => Some(BackTouch {
+			start_x,
+			direction: 1.0,
+		}),
+		(Some(start_x), 1) => Some(BackTouch {
+			start_x,
+			direction: -1.0,
+		}),
+		_ => None,
+	}
+}
+
 fn back_touch_progress(start_x: f32, direction: f32, x: f32, width: f32) -> f32 {
 	let width = if width > 0.0 { width } else { 400.0 };
 	let travel = (width * BACK_SWIPE_TRAVEL_FRACTION).max(120.0);
@@ -468,6 +569,7 @@ mod tests {
 		BackSettle,
 		BackTarget,
 		BackTouch,
+		PendingBackGesture,
 		back_touch_progress,
 	};
 
@@ -501,6 +603,24 @@ mod tests {
 		assert!((gesture.progress - 0.37).abs() < 0.001);
 		assert!(!gesture.apply_framework_progress(1.0));
 		assert!((gesture.progress - 0.37).abs() < 0.001);
+	}
+
+	#[test]
+	fn pending_back_progress_survives_forward_resolution() {
+		let mut pending = PendingBackGesture::new(
+			0.2,
+			Some(BackTouch {
+				start_x: 0.0,
+				direction: 1.0,
+			}),
+		);
+		assert!(pending.apply_touch_progress(100.0, 400.0));
+		assert!((pending.progress - 0.5).abs() < 0.001);
+		assert!(pending.apply_framework_progress(0.63));
+		let gesture = pending.into_back_gesture(BackTarget::ExplorerToSources, None);
+		assert_eq!(gesture.target, BackTarget::ExplorerToSources);
+		assert!((gesture.progress - 0.63).abs() < 0.001);
+		assert!(!gesture.is_settling());
 	}
 
 	#[test]

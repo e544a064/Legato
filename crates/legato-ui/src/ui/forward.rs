@@ -329,6 +329,12 @@ impl Ui {
 			self.apply_reveal_preview(reveal);
 		}
 		let incoming = self.capture_preview(pending.target_view);
+		if self.pending_back_gesture.is_some() {
+			let fallback = explorer_preview_from_preview(&pending.outgoing);
+			self.apply_preview_state(&incoming);
+			self.resume_pending_back_gesture(fallback);
+			return;
+		}
 		self.forward_animation = Some(ForwardAnimation {
 			progress: 0.0,
 			direction: pending.direction,
@@ -337,6 +343,48 @@ impl Ui {
 			incoming,
 			style: TransitionStyle::Depth,
 		});
+	}
+
+	pub(crate) fn complete_forward_animation(&mut self) -> bool {
+		let Some(animation) = self.forward_animation.take() else {
+			return false;
+		};
+		self.apply_preview_state(&animation.incoming);
+		true
+	}
+
+	pub(crate) fn abort_pending_forward_navigation(&mut self) {
+		let Some(pending) = self.forward_pending.take() else {
+			return;
+		};
+		self.pending_back_gesture = None;
+		if pending.outgoing.view != MainView::Explorer || self.view != MainView::Explorer {
+			return;
+		}
+		if let Some(location) = pending.outgoing.snapshot.explorer.location.clone() {
+			self.held_explorer_preview = Some(CachedExplorerView {
+				location,
+				explorer: pending.outgoing.snapshot.explorer.clone(),
+				scroll: pending.outgoing.explorer_scroll,
+			});
+		}
+		self.engine.send(Command::GoBack);
+	}
+
+	fn apply_preview_state(&mut self, incoming: &PreviewState) {
+		self.view = incoming.view;
+		self.sidebar_scroll = incoming.sidebar_scroll;
+		self.sources_scroll = incoming.sources_scroll;
+		self.explorer_scroll = incoming.explorer_scroll;
+		self.queue_scroll = incoming.queue_scroll;
+		self.settings_scroll = incoming.settings_scroll;
+		self.settings_tab = incoming.settings_tab;
+		self.explorer_selected = incoming.explorer_selected;
+		self.pending_explorer_reveal = None;
+		self.held_explorer_preview = None;
+		if self.view == MainView::Explorer {
+			self.remember_explorer_scroll();
+		}
 	}
 
 	pub(crate) fn advance_forward_transition(&mut self, now: Instant) {
@@ -354,19 +402,7 @@ impl Ui {
 			return;
 		}
 		let animation = self.forward_animation.take().unwrap();
-		self.view = animation.incoming.view;
-		self.sidebar_scroll = animation.incoming.sidebar_scroll;
-		self.sources_scroll = animation.incoming.sources_scroll;
-		self.explorer_scroll = animation.incoming.explorer_scroll;
-		self.queue_scroll = animation.incoming.queue_scroll;
-		self.settings_scroll = animation.incoming.settings_scroll;
-		self.settings_tab = animation.incoming.settings_tab;
-		self.explorer_selected = animation.incoming.explorer_selected;
-		self.pending_explorer_reveal = None;
-		self.held_explorer_preview = None;
-		if self.view == MainView::Explorer {
-			self.remember_explorer_scroll();
-		}
+		self.apply_preview_state(&animation.incoming);
 	}
 
 	fn apply_reveal_preview(&mut self, reveal: &PendingExplorerReveal) {
@@ -395,6 +431,18 @@ impl Ui {
 		let max_scroll = (content_height - list_rect.h + 8.0).max(0.0);
 		self.explorer_scroll = reveal_scroll_for_index(index, list_rect.h, max_scroll);
 	}
+}
+
+fn explorer_preview_from_preview(preview: &PreviewState) -> Option<CachedExplorerView> {
+	if preview.view != MainView::Explorer {
+		return None;
+	}
+	let location = preview.snapshot.explorer.location.clone()?;
+	Some(CachedExplorerView {
+		location,
+		explorer: preview.snapshot.explorer.clone(),
+		scroll: preview.explorer_scroll,
+	})
 }
 
 fn explorer_depth(location: &ExplorerLocation) -> usize {

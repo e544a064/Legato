@@ -21,7 +21,7 @@ mod back;
 mod forward;
 mod views;
 
-pub(crate) use back::{BackGesture, BackTarget, CachedExplorerView};
+pub(crate) use back::{BackGesture, BackTarget, CachedExplorerView, PendingBackGesture};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiMouseButton {
@@ -615,6 +615,7 @@ pub struct Ui {
 	pub(crate) context_menu: Option<ContextMenu>,
 	pub(crate) queue_menu: Option<QueueMenu>,
 	pub(crate) back_gesture: Option<BackGesture>,
+	pub(crate) pending_back_gesture: Option<PendingBackGesture>,
 	pub(crate) forward_pending: Option<forward::PendingForward>,
 	pub(crate) forward_animation: Option<forward::ForwardAnimation>,
 	pub(crate) explorer_view_cache: Vec<CachedExplorerView>,
@@ -865,6 +866,7 @@ impl Ui {
 			context_menu: None,
 			queue_menu: None,
 			back_gesture: None,
+			pending_back_gesture: None,
 			forward_pending: None,
 			forward_animation: None,
 			explorer_view_cache: Vec::new(),
@@ -1077,6 +1079,7 @@ impl Ui {
 		self.snapshot.playback.status == PlaybackStatus::Playing
 		|| self.focused.is_some()
 		|| self.back_gesture.is_some()
+		|| self.pending_back_gesture.is_some()
 		|| self.forward_pending.is_some()
 		|| self.forward_animation.is_some()
 		|| self.active.is_some()
@@ -1141,7 +1144,7 @@ impl Ui {
 	}
 
 	pub fn handle_input(&mut self, input: UiInput) {
-		if self.back_gesture.is_some() {
+		if self.back_gesture.is_some() || self.pending_back_gesture.is_some() {
 			if let UiInput::Touch { phase: TouchPhase::Moved, x, .. } = &input {
 				self.back_gesture_touch_moved(*x);
 			}
