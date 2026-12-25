@@ -7,6 +7,8 @@ use super::{MainView, Ui, forward, source_exists};
 const BACK_COMMIT_MS: f32 = 160.0;
 const BACK_CANCEL_MS: f32 = 180.0;
 const BACK_SWIPE_TRAVEL_FRACTION: f32 = 0.5;
+const BACK_CATCHUP_TAU: f32 = 0.04;
+const BACK_CATCHUP_EPSILON: f32 = 0.002;
 const MAX_CACHED_EXPLORER_VIEWS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,11 +53,16 @@ struct BackTouch {
 pub(crate) struct PendingBackGesture {
 	progress: f32,
 	touch: Option<BackTouch>,
+	commit_requested: bool,
 }
 
 impl PendingBackGesture {
 	fn new(progress: f32, touch: Option<BackTouch>) -> Self {
-		Self { progress, touch }
+		Self {
+			progress,
+			touch,
+			commit_requested: false,
+		}
 	}
 
 	fn apply_framework_progress(&mut self, progress: f32) -> bool {
@@ -79,14 +86,22 @@ impl PendingBackGesture {
 		self,
 		target: BackTarget,
 		explorer_preview: Option<CachedExplorerView>,
+		now: Instant,
 	) -> BackGesture {
-		BackGesture {
+		let mut gesture = BackGesture {
 			target,
 			progress: self.progress,
+			visual_progress: 0.0,
+			catching_up: self.progress > 0.001,
+			last_progress_time: now,
 			settle: None,
 			explorer_preview,
 			touch: self.touch,
+		};
+		if self.commit_requested {
+			gesture.begin_commit(now);
 		}
+		gesture
 	}
 }
 
@@ -94,9 +109,12 @@ impl PendingBackGesture {
 pub(crate) struct BackGesture {
 	pub target: BackTarget,
 	pub progress: f32,
+	pub visual_progress: f32,
 	settle: Option<BackSettle>,
 	pub explorer_preview: Option<CachedExplorerView>,
 	touch: Option<BackTouch>,
+	catching_up: bool,
+	last_progress_time: Instant,
 }
 
 impl BackGesture {
@@ -109,6 +127,9 @@ impl BackGesture {
 			return false;
 		}
 		self.progress = progress.clamp(0.0, 1.0);
+		if !self.catching_up {
+			self.visual_progress = self.progress;
+		}
 		self.touch = None;
 		true
 	}
@@ -121,7 +142,22 @@ impl BackGesture {
 			return false;
 		};
 		self.progress = back_touch_progress(touch.start_x, touch.direction, x, width);
+		if !self.catching_up {
+			self.visual_progress = self.progress;
+		}
 		true
+	}
+
+	fn begin_commit(&mut self, now: Instant) {
+		let from = self.visual_progress;
+		self.progress = from;
+		self.catching_up = false;
+		self.settle = Some(BackSettle {
+			from,
+			to: 1.0,
+			started: now,
+			duration_ms: if (1.0 - from).abs() <= 0.001 { 0.0 } else { BACK_COMMIT_MS },
+		});
 	}
 }
 
@@ -207,6 +243,7 @@ impl Ui {
 	pub(crate) fn resume_pending_back_gesture(
 		&mut self,
 		fallback: Option<CachedExplorerView>,
+		now: Instant,
 	) -> bool {
 		let Some(pending) = self.pending_back_gesture.take() else {
 			return false;
@@ -218,7 +255,7 @@ impl Ui {
 		let explorer_preview = (
 			self.explorer_preview_for_target_with_fallback(&target, fallback)
 		);
-		self.back_gesture = Some(pending.into_back_gesture(target, explorer_preview));
+		self.back_gesture = Some(pending.into_back_gesture(target, explorer_preview, now));
 		true
 	}
 
@@ -230,9 +267,13 @@ impl Ui {
 		touch: Option<BackTouch>,
 	) {
 		let explorer_preview = self.explorer_preview_for_target(&target);
+		let now = Instant::now();
 		self.back_gesture = Some(BackGesture {
 			target,
 			progress,
+			visual_progress: progress,
+			catching_up: false,
+			last_progress_time: now,
 			settle,
 			explorer_preview,
 			touch,
@@ -250,11 +291,10 @@ impl Ui {
 		self.pending_back_gesture = None;
 		self.back_gesture = None;
 		self.prepare_for_back_gesture();
-		if self.forward_pending.is_some() {
+		if self.forward_pending.is_some() || self.forward_animation.is_some() {
 			self.pending_back_gesture = Some(PendingBackGesture::new(progress, touch));
 			return;
 		}
-		self.complete_forward_animation();
 		let target = self.back_target();
 		if matches!(target, BackTarget::Exit) {
 			return;
@@ -284,8 +324,13 @@ impl Ui {
 	}
 
 	pub fn begin_back_commit(&mut self) -> bool {
-		if self.pending_back_gesture.take().is_some() {
-			self.abort_pending_forward_navigation();
+		if self.pending_back_gesture.is_some() {
+			if self.forward_pending.is_some() {
+				self.pending_back_gesture = None;
+				self.abort_pending_forward_navigation();
+			} else if let Some(pending) = self.pending_back_gesture.as_mut() {
+				pending.commit_requested = true;
+			}
 			return true;
 		}
 		if self.forward_transition_active() {
@@ -329,12 +374,14 @@ impl Ui {
 		if gesture.is_settling() {
 			return;
 		}
-		if gesture.progress <= 0.001 {
+		if gesture.visual_progress <= 0.001 {
 			self.back_gesture = None;
 			return;
 		}
-		let from = gesture.progress;
+		let from = gesture.visual_progress;
 		if let Some(gesture) = self.back_gesture.as_mut() {
+			gesture.progress = from;
+			gesture.catching_up = false;
 			gesture.settle = Some(BackSettle {
 				from,
 				to: 0.0,
@@ -347,8 +394,13 @@ impl Ui {
 	/// Starts the commit animation for an active gesture.
 	/// Returns false when no gesture is active, so callers should invoke back immediately.
 	pub fn commit_back_gesture(&mut self) -> bool {
-		if self.pending_back_gesture.take().is_some() {
-			self.abort_pending_forward_navigation();
+		if self.pending_back_gesture.is_some() {
+			if self.forward_pending.is_some() {
+				self.pending_back_gesture = None;
+				self.abort_pending_forward_navigation();
+			} else if let Some(pending) = self.pending_back_gesture.as_mut() {
+				pending.commit_requested = true;
+			}
 			return true;
 		}
 		let Some(gesture) = self.back_gesture.as_ref() else {
@@ -357,56 +409,66 @@ impl Ui {
 		if gesture.is_settling() {
 			return true;
 		}
-		let from = gesture.progress;
-		let duration_ms = if (1.0 - from).abs() <= 0.001 { 0.0 } else { BACK_COMMIT_MS };
+		let now = Instant::now();
 		if let Some(gesture) = self.back_gesture.as_mut() {
-			gesture.settle = Some(BackSettle {
-				from,
-				to: 1.0,
-				started: Instant::now(),
-				duration_ms,
-			});
+			gesture.begin_commit(now);
 		}
 		true
 	}
 
 	pub(crate) fn advance_back_gesture(&mut self, now: Instant) {
-		let Some(gesture) = self.back_gesture.as_ref() else {
+		let Some(gesture) = self.back_gesture.as_mut() else {
 			return;
 		};
-		let Some(settle) = gesture.settle.as_ref() else {
-			return;
-		};
-		let duration = (settle.duration_ms / 1000.0).max(0.001);
-		let elapsed = now.saturating_duration_since(settle.started).as_secs_f32();
-		let t = (elapsed / duration).clamp(0.0, 1.0);
-		if t < 1.0 {
-			let eased = 1.0 - (1.0 - t).powi(3);
-			let progress = (settle.from + (settle.to - settle.from) * eased).clamp(0.0, 1.0);
-			if let Some(gesture) = self.back_gesture.as_mut() {
+		if let Some(settle) = gesture.settle.as_ref() {
+			let duration = (settle.duration_ms / 1000.0).max(0.001);
+			let elapsed = now.saturating_duration_since(settle.started).as_secs_f32();
+			let t = (elapsed / duration).clamp(0.0, 1.0);
+			if t < 1.0 {
+				let eased = 1.0 - (1.0 - t).powi(3);
+				let progress = (
+					settle.from + (settle.to - settle.from) * eased
+				).clamp(0.0, 1.0);
 				gesture.progress = progress;
+				gesture.visual_progress = progress;
+				return;
+			}
+			let commit = settle.to > 0.5;
+			let Some(BackGesture {
+				target,
+				explorer_preview,
+				..
+			}) = self.back_gesture.take() else {
+				return;
+			};
+			if !commit {
+				return;
+			}
+			if matches!(&target, BackTarget::ExplorerBack { .. }) {
+				if let Some(preview) = explorer_preview {
+					self.explorer_scroll = preview.scroll;
+					self.held_explorer_preview = Some(preview);
+				}
+			}
+			if !self.apply_back_target(target) {
+				self.back_exit_requested = true;
 			}
 			return;
 		}
-		let commit = settle.to > 0.5;
-		let Some(BackGesture {
-			target,
-			explorer_preview,
-			..
-		}) = self.back_gesture.take() else {
-			return;
-		};
-		if !commit {
-			return;
-		}
-		if matches!(&target, BackTarget::ExplorerBack { .. }) {
-			if let Some(preview) = explorer_preview {
-				self.explorer_scroll = preview.scroll;
-				self.held_explorer_preview = Some(preview);
-			}
-		}
-		if !self.apply_back_target(target) {
-			self.back_exit_requested = true;
+		if gesture.catching_up {
+			let dt = (
+				now.saturating_duration_since(gesture.last_progress_time)
+					. as_secs_f32()
+					. clamp(0.0, 0.05)
+			);
+			gesture.last_progress_time = now;
+			let (visual, catching_up) = back_catch_up_progress(
+				gesture.visual_progress,
+				gesture.progress,
+				dt,
+			);
+			gesture.visual_progress = visual;
+			gesture.catching_up = catching_up;
 		}
 	}
 
@@ -431,7 +493,7 @@ impl Ui {
 		. back_gesture
 		. as_ref()
 		. filter(|gesture| matches(&gesture.target))
-		. map(|gesture| gesture.progress)
+		. map(|gesture| gesture.visual_progress)
 	}
 
 	pub(crate) fn back_focus_dismiss_progress(&self) -> f32 {
@@ -538,6 +600,16 @@ impl Ui {
 	}
 }
 
+fn back_catch_up_progress(visual: f32, live: f32, dt: f32) -> (f32, bool) {
+	let factor = 1.0 - (-dt / BACK_CATCHUP_TAU).exp();
+	let next = visual + (live - visual) * factor;
+	if (live - next).abs() <= BACK_CATCHUP_EPSILON {
+		(live, false)
+	} else {
+		(next, true)
+	}
+}
+
 fn back_touch_from_event(touch_x: Option<f32>, swipe_edge: i32) -> Option<BackTouch> {
 	match (touch_x, swipe_edge) {
 		(Some(start_x), 0) => Some(BackTouch {
@@ -570,6 +642,7 @@ mod tests {
 		BackTarget,
 		BackTouch,
 		PendingBackGesture,
+		back_catch_up_progress,
 		back_touch_progress,
 	};
 
@@ -588,17 +661,22 @@ mod tests {
 		let mut gesture = BackGesture {
 			target: BackTarget::SettingsToQueue,
 			progress: 0.0,
+			visual_progress: 0.0,
 			settle: None,
 			explorer_preview: None,
 			touch: Some(BackTouch {
 				start_x: 0.0,
 				direction: 1.0,
 			}),
+			catching_up: false,
+			last_progress_time: Instant::now(),
 		};
 		assert!(gesture.apply_touch_progress(100.0, 400.0));
 		assert!((gesture.progress - 0.5).abs() < 0.001);
+		assert!((gesture.visual_progress - 0.5).abs() < 0.001);
 		assert!(gesture.apply_framework_progress(0.37));
 		assert!((gesture.progress - 0.37).abs() < 0.001);
+		assert!((gesture.visual_progress - 0.37).abs() < 0.001);
 		assert!(!gesture.apply_touch_progress(200.0, 400.0));
 		assert!((gesture.progress - 0.37).abs() < 0.001);
 		assert!(!gesture.apply_framework_progress(1.0));
@@ -617,10 +695,50 @@ mod tests {
 		assert!(pending.apply_touch_progress(100.0, 400.0));
 		assert!((pending.progress - 0.5).abs() < 0.001);
 		assert!(pending.apply_framework_progress(0.63));
-		let gesture = pending.into_back_gesture(BackTarget::ExplorerToSources, None);
+		let gesture = pending.into_back_gesture(
+			BackTarget::ExplorerToSources,
+			None,
+			Instant::now(),
+		);
 		assert_eq!(gesture.target, BackTarget::ExplorerToSources);
 		assert!((gesture.progress - 0.63).abs() < 0.001);
+		assert_eq!(gesture.visual_progress, 0.0);
+		assert!(gesture.catching_up);
 		assert!(!gesture.is_settling());
+	}
+
+	#[test]
+	fn back_catch_up_eases_toward_live_progress() {
+		let mut visual = 0.0;
+		let mut catching_up = true;
+		let mut steps = 0;
+		while catching_up && steps < 60 {
+			let (next, active) = back_catch_up_progress(visual, 0.6, 0.016);
+			assert!(next >= visual);
+			visual = next;
+			catching_up = active;
+			steps += 1;
+		}
+		assert!(!catching_up);
+		assert_eq!(visual, 0.6);
+		assert!(steps > 2);
+		let (moving, active) = back_catch_up_progress(0.2, 0.8, 0.016);
+		assert!(active);
+		assert!(moving > 0.2 && moving < 0.8);
+	}
+
+	#[test]
+	fn pending_back_commit_waits_for_forward_resolution() {
+		let mut pending = PendingBackGesture::new(0.4, None);
+		pending.commit_requested = true;
+		let gesture = pending.into_back_gesture(
+			BackTarget::ExplorerBack { location: None },
+			None,
+			Instant::now(),
+		);
+		assert!(gesture.is_settling());
+		assert_eq!(gesture.visual_progress, 0.0);
+		assert_eq!(gesture.progress, 0.0);
 	}
 
 	#[test]
@@ -634,15 +752,19 @@ mod tests {
 		let mut gesture = BackGesture {
 			target: BackTarget::SourcesToQueue,
 			progress: 0.2,
+			visual_progress: 0.2,
 			settle: Some(settle),
 			explorer_preview: None,
 			touch: Some(BackTouch {
 				start_x: 0.0,
 				direction: 1.0,
 			}),
+			catching_up: false,
+			last_progress_time: Instant::now(),
 		};
 		assert!(!gesture.apply_framework_progress(0.6));
 		assert!(!gesture.apply_touch_progress(150.0, 400.0));
 		assert_eq!(gesture.progress, 0.2);
+		assert_eq!(gesture.visual_progress, 0.2);
 	}
 }

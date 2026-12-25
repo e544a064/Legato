@@ -329,12 +329,6 @@ impl Ui {
 			self.apply_reveal_preview(reveal);
 		}
 		let incoming = self.capture_preview(pending.target_view);
-		if self.pending_back_gesture.is_some() {
-			let fallback = explorer_preview_from_preview(&pending.outgoing);
-			self.apply_preview_state(&incoming);
-			self.resume_pending_back_gesture(fallback);
-			return;
-		}
 		self.forward_animation = Some(ForwardAnimation {
 			progress: 0.0,
 			direction: pending.direction,
@@ -345,11 +339,15 @@ impl Ui {
 		});
 	}
 
-	pub(crate) fn complete_forward_animation(&mut self) -> bool {
+	pub(crate) fn finish_forward_animation(&mut self, now: Instant) -> bool {
 		let Some(animation) = self.forward_animation.take() else {
 			return false;
 		};
 		self.apply_preview_state(&animation.incoming);
+		if self.pending_back_gesture.is_some() {
+			let fallback = explorer_preview_from_preview(&animation.outgoing);
+			self.resume_pending_back_gesture(fallback, now);
+		}
 		true
 	}
 
@@ -401,8 +399,7 @@ impl Ui {
 			}
 			return;
 		}
-		let animation = self.forward_animation.take().unwrap();
-		self.apply_preview_state(&animation.incoming);
+		self.finish_forward_animation(now);
 	}
 
 	fn apply_reveal_preview(&mut self, reveal: &PendingExplorerReveal) {

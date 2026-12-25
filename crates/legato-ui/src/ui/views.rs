@@ -326,7 +326,7 @@ impl Ui {
 
 	fn back_view_transition(&self) -> Option<ViewTransition> {
 		let gesture = self.back_gesture.as_ref()?;
-		let progress = gesture.progress;
+		let progress = gesture.visual_progress;
 		let (incoming_view, outgoing_view) = match &gesture.target {
 			BackTarget::ExplorerBack { .. } => (MainView::Explorer, MainView::Explorer),
 			BackTarget::ExplorerToSources => (MainView::Sources, MainView::Explorer),
