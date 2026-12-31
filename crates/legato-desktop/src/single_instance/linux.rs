@@ -89,11 +89,19 @@ fn runtime_base() -> io::Result<PathBuf> {
 		. filter(|path| path.is_absolute())
 	);
 	if let Some(base) = xdg_runtime {
-		return Ok(base);
+		match app_runtime_dir(&base) {
+			Ok(_) => return Ok(base),
+			Err(error) => {
+				log::warn!(
+					"could not use XDG_RUNTIME_DIR {} for single-instance state: {error}",
+					base.display(),
+				);
+			}
+		}
 	}
 	// Fall back to a per-user private directory when the session does not
-	// provide XDG_RUNTIME_DIR, for example when launched from a minimal
-	// service manager. The directory is validated and restricted below.
+	// provide a usable XDG_RUNTIME_DIR, for example when launched from a
+	// minimal service manager. The directory is validated and restricted.
 	let base = env::temp_dir().join(format!("legato-runtime-{}", unsafe {
 		libc::geteuid()
 	}));
