@@ -50,6 +50,14 @@ impl Ui {
 			}
 			nav_x += 36.0;
 		}
+		if can_back || can_forward {
+			self.hint_geometry.history = Some(Rect::new(
+				area.x + 20.0,
+				top_y - 4.0,
+				76.0,
+				40.0,
+			));
+		}
 
 		// Breadcrumbs fill the remaining space on the navigation row.
 		let crumbs = snapshot.explorer.breadcrumbs.clone();

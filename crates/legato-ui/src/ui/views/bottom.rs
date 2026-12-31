@@ -169,6 +169,14 @@ impl Ui {
 		}
 
 		let has_next = snapshot.queue.next().is_some();
+		if has_previous || has_next {
+			self.hint_geometry.prev_next = Some(Rect::new(
+				center_x - 65.0,
+				controls_y - 21.0,
+				130.0,
+				42.0,
+			));
+		}
 		self.transport_button(
 			center_x + 44.0,
 			controls_y,
@@ -231,6 +239,14 @@ impl Ui {
 				4.0,
 			);
 			self.seek_rect = if duration > 0 { track } else { Rect::default() };
+			if duration > 0 {
+				self.hint_geometry.seek = Some(Rect::new(
+					region_left - 4.0,
+					seek_y - 16.0,
+					region_right - region_left + 8.0,
+					32.0,
+				));
+			}
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id) && duration > 0;
 			let ratio = if duration > 0 {
@@ -374,6 +390,12 @@ impl Ui {
 			style(11.5, w500(), if muted { theme::TEXT_MUTED } else { theme::TEXT_SECONDARY }),
 			Align::Right,
 		);
+		self.hint_geometry.volume = Some(Rect::new(
+			right_x - 6.0,
+			volume_y - 18.0,
+			242.0,
+			36.0,
+		));
 	}
 
 	fn transport_button(

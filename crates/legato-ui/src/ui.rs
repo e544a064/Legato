@@ -136,6 +136,7 @@ pub enum UiInput {
 	PointerLeft,
 	Touch { phase: TouchPhase, x: f32, y: f32 },
 	Wheel { x: f32, y: f32, delta_y: f32 },
+	Modifiers { ctrl: bool, shift: bool, alt: bool },
 	Key { key: KeyInput, ctrl: bool, shift: bool, alt: bool, repeat: bool },
 	Text(String),
 	Paste(String),
@@ -174,6 +175,31 @@ pub(crate) enum MainView {
 pub(crate) enum FocusZone {
 	Main,
 	Sidebar,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldModifiers {
+	pub ctrl: bool,
+	pub shift: bool,
+	pub alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModifierHintKind {
+	CtrlTransport,
+	CtrlVolume,
+	ShiftSeek,
+	ShiftReorder,
+	AltHistory,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ModifierHintGeometry {
+	pub prev_next: Option<Rect>,
+	pub volume: Option<Rect>,
+	pub seek: Option<Rect>,
+	pub history: Option<Rect>,
+	pub queue_row: Option<Rect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -599,6 +625,37 @@ fn source_items(snapshot: &AppSnapshot) -> Vec<SidebarItem> {
 	items
 }
 
+fn active_modifier_hints(
+	modifiers: HeldModifiers,
+	mobile: bool,
+	suppressed: bool,
+	focus_zone: FocusZone,
+	view: MainView,
+	queue_selected: bool,
+	history_available: bool,
+) -> Vec<ModifierHintKind> {
+	if mobile || suppressed {
+		return Vec::new();
+	}
+	let ctrl_only = modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+	let shift_only = modifiers.shift && !modifiers.ctrl && !modifiers.alt;
+	let alt_only = modifiers.alt && !modifiers.ctrl && !modifiers.shift;
+	if ctrl_only {
+		return vec![ModifierHintKind::CtrlTransport, ModifierHintKind::CtrlVolume];
+	}
+	if shift_only {
+		let mut hints = vec![ModifierHintKind::ShiftSeek];
+		if view == MainView::Queue && focus_zone == FocusZone::Main && queue_selected {
+			hints.push(ModifierHintKind::ShiftReorder);
+		}
+		return hints;
+	}
+	if alt_only && view == MainView::Explorer && focus_zone == FocusZone::Main && history_available {
+		return vec![ModifierHintKind::AltHistory];
+	}
+	Vec::new()
+}
+
 fn action_focuses_main_content(action: &Action) -> bool {
 	matches!(
 		action,
@@ -695,6 +752,8 @@ pub struct Ui {
 	overscroll: OverscrollState,
 
 	pub(crate) focus_zone: FocusZone,
+	pub(crate) modifiers: HeldModifiers,
+	pub(crate) hint_geometry: ModifierHintGeometry,
 	pub(crate) sidebar_selected: Option<SidebarItem>,
 	pub(crate) sources_selected: Option<SidebarItem>,
 	pub(crate) sidebar_item_rects: Vec<(SidebarItem, Rect)>,
@@ -911,6 +970,8 @@ impl Ui {
 			settings_tab: SettingsTab::Folders,
 			layout: Layout::default(),
 			focus_zone: FocusZone::Main,
+			modifiers: HeldModifiers::default(),
+			hint_geometry: ModifierHintGeometry::default(),
 			pointer: (-1.0, -1.0),
 			pointer_inside: false,
 			hovered_id: None,
@@ -1313,7 +1374,11 @@ impl Ui {
 				}
 				self.handle_wheel(x, y, delta_y);
 			}
+			UiInput::Modifiers { ctrl, shift, alt } => {
+				self.modifiers = HeldModifiers { ctrl, shift, alt };
+			}
 			UiInput::Key { key, ctrl, shift, alt, repeat } => {
+				self.modifiers = HeldModifiers { ctrl, shift, alt };
 				self.handle_key(key, ctrl, shift, alt, repeat);
 			}
 			UiInput::Text(text) => {
@@ -1348,6 +1413,7 @@ impl Ui {
 			}
 			UiInput::FocusLost => {
 				self.focused = None;
+				self.modifiers = HeldModifiers::default();
 				self.cancel_autoscroll();
 			}
 		}
@@ -4873,6 +4939,68 @@ mod tests {
 		assert_eq!(byte_to_utf16(text, 7), 5);
 		assert_eq!(byte_to_utf16(text, text.len()), 5);
 		assert_eq!(utf16_to_byte(text, 99), text.len());
+	}
+
+	#[test]
+	fn modifier_hints_follow_the_held_key_and_current_context() {
+		let ctrl = HeldModifiers { ctrl: true, shift: false, alt: false };
+		let shift = HeldModifiers { ctrl: false, shift: true, alt: false };
+		let alt = HeldModifiers { ctrl: false, shift: false, alt: true };
+		let ctrl_shift = HeldModifiers { ctrl: true, shift: true, alt: false };
+		assert_eq!(
+			active_modifier_hints(
+				ctrl, false, false, FocusZone::Main, MainView::Queue, false, false,
+			),
+			vec![ModifierHintKind::CtrlTransport, ModifierHintKind::CtrlVolume],
+		);
+		assert_eq!(
+			active_modifier_hints(
+				shift, false, false, FocusZone::Main, MainView::Queue, true, false,
+			),
+			vec![ModifierHintKind::ShiftSeek, ModifierHintKind::ShiftReorder],
+		);
+		assert_eq!(
+			active_modifier_hints(
+				shift, false, false, FocusZone::Sidebar, MainView::Queue, true, false,
+			),
+			vec![ModifierHintKind::ShiftSeek],
+		);
+		assert_eq!(
+			active_modifier_hints(
+				alt, false, false, FocusZone::Main, MainView::Explorer, false, true,
+			),
+			vec![ModifierHintKind::AltHistory],
+		);
+		assert_eq!(
+			active_modifier_hints(
+				alt, false, false, FocusZone::Main, MainView::Explorer, false, false,
+			),
+			Vec::new(),
+		);
+		assert_eq!(
+			active_modifier_hints(
+				alt, false, false, FocusZone::Main, MainView::Queue, false, true,
+			),
+			Vec::new(),
+		);
+		assert_eq!(
+			active_modifier_hints(
+				ctrl_shift, false, false, FocusZone::Main, MainView::Queue, true, true,
+			),
+			Vec::new(),
+		);
+		assert_eq!(
+			active_modifier_hints(
+				ctrl, false, true, FocusZone::Main, MainView::Queue, false, false,
+			),
+			Vec::new(),
+		);
+		assert_eq!(
+			active_modifier_hints(
+				ctrl, true, false, FocusZone::Main, MainView::Queue, false, false,
+			),
+			Vec::new(),
+		);
 	}
 
 	#[test]

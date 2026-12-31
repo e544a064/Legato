@@ -36,6 +36,8 @@ use super::{
 	TooltipTarget,
 	Ui,
 	UiLayout,
+	ModifierHintKind,
+	active_modifier_hints,
 	autoscroll_velocity,
 	explorer_active_section,
 	explorer_bubble_rect,
@@ -164,6 +166,7 @@ impl Ui {
 		self.volume_rect = Rect::default();
 		self.queue_geometry = None;
 		self.explorer_list_rect = Rect::default();
+		self.hint_geometry = Default::default();
 
 		self.painter.begin_frame(queue, width, height, scale, width_px, height_px);
 		let text_occluders = self.overlay_occluders(&layout, &snapshot, now);
@@ -217,6 +220,7 @@ impl Ui {
 			self.draw_mobile_nav(&layout);
 		} else {
 			self.draw_bottom_bar(&layout, &snapshot);
+			self.draw_modifier_hints(&layout, &snapshot);
 		}
 		self.painter.set_overlay_layer(true);
 		self.draw_overlays(&layout, &snapshot, now);
@@ -1740,6 +1744,7 @@ impl Ui {
 			("Home / End", "First / last item"),
 			("Enter", "Activate selected item"),
 			("Esc", "Close menu, dialog or help"),
+			("Hold Ctrl / Shift / Alt", "Highlight available controls"),
 		];
 		let right: &[(&str, &str)] = &[
 			("Explorer", ""),
@@ -1813,6 +1818,123 @@ impl Ui {
 				}
 				y += row_height;
 			}
+		}
+	}
+
+	fn draw_modifier_hints(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
+		let suppressed = (
+			self.focused.is_some()
+			|| self.active.is_some()
+			|| self.shortcuts_open
+			|| self.context_menu.is_some()
+			|| self.queue_menu.is_some()
+			|| self.text_menu.is_some()
+			|| self.clear_queue_confirm
+		);
+		let history_available = (
+			snapshot.explorer.can_go_back || snapshot.explorer.can_go_forward
+		);
+		let hints = active_modifier_hints(
+			self.modifiers,
+			self.layout.mobile,
+			suppressed,
+			self.focus_zone,
+			self.view,
+			self.queue_selected.is_some(),
+			history_available,
+		);
+		let mut targets: Vec<Rect> = Vec::new();
+		let mut segments: Vec<(&'static str, &'static str)> = Vec::new();
+		for hint in hints {
+			let item = match hint {
+				ModifierHintKind::CtrlTransport => (
+					self.hint_geometry.prev_next,
+					"Ctrl + ←/→",
+					"Previous / next",
+				),
+				ModifierHintKind::CtrlVolume => (
+					self.hint_geometry.volume,
+					"Ctrl + ↑/↓",
+					"Volume",
+				),
+				ModifierHintKind::ShiftSeek => (
+					self.hint_geometry.seek,
+					"Shift + ←/→",
+					"Seek 5 seconds",
+				),
+				ModifierHintKind::ShiftReorder => (
+					self.hint_geometry.queue_row,
+					"Shift + ↑/↓",
+					"Reorder",
+				),
+				ModifierHintKind::AltHistory => (
+					self.hint_geometry.history,
+					"Alt + ←/→",
+					"Back / forward",
+				),
+			};
+			let (target, key, action) = item;
+			let Some(rect) = target else {
+				continue;
+			};
+			targets.push(rect);
+			segments.push((key, action));
+		}
+		for rect in targets {
+			self.painter.rounded_rect(rect, 12.0, theme::ACCENT.with_alpha(0.10));
+			self.draw_rounded_border(rect, 12.0, theme::ACCENT.with_alpha(0.9));
+		}
+		if segments.is_empty() {
+			return;
+		}
+		let key_style = style(11.5, w600(), theme::ACCENT_BRIGHT);
+		let action_style = style(12.0, w500(), theme::TEXT);
+		let measure: Vec<(f32, f32)> = (
+			segments
+			. iter()
+			.map(|(key, action)| {
+				(
+					self.painter.measure_text(key, key_style.size, key_style.weight),
+					self.painter.measure_text(action, action_style.size, action_style.weight),
+				)
+			})
+			.collect()
+		);
+		let padding = 14.0;
+		let inner_gap = 7.0;
+		let item_gap = 20.0;
+		let segments_width = (
+			measure
+			.iter()
+			.map(|(key, action)| key + inner_gap + action)
+			.sum::<f32>()
+			+ item_gap * (segments.len().saturating_sub(1) as f32)
+		);
+		let width = (segments_width + padding * 2.0).min(layout.width - 16.0);
+		let height = 28.0;
+		let x = ((layout.width - width) * 0.5).max(8.0);
+		let y = (layout.bottom.y - height - 10.0).max(8.0);
+		let ribbon = Rect::new(x, y, width, height);
+		self.painter.shadow(ribbon, 8.0);
+		self.painter.rounded_rect(ribbon, 10.0, theme::ELEVATED);
+		self.draw_rounded_border(ribbon, 10.0, theme::ACCENT.with_alpha(0.7));
+		let mut cursor = x + padding;
+		for (index, (key, action)) in segments.iter().enumerate() {
+			let (key_width, action_width) = measure[index];
+			self.painter.text_in(
+				Rect::new(cursor, y, key_width + 1.0, height),
+				key,
+				key_style,
+				Align::Left,
+			);
+			cursor += key_width + inner_gap;
+			self.painter.text_in(
+				Rect::new(cursor, y, action_width + 1.0, height),
+				action,
+				action_style,
+				Align::Left,
+			);
+			cursor += action_width + item_gap;
 		}
 	}
 

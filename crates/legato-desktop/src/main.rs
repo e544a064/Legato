@@ -695,7 +695,13 @@ impl ApplicationHandler<UserEvent> for App {
 				self.send_ui_input(UiInput::Wheel { x, y, delta_y });
 			}
 			WindowEvent::ModifiersChanged(modifiers) => {
-				self.modifiers = modifiers.state();
+				let state = modifiers.state();
+				self.modifiers = state;
+				self.send_ui_input(UiInput::Modifiers {
+					ctrl: state.control_key(),
+					shift: state.shift_key(),
+					alt: state.alt_key(),
+				});
 			}
 			WindowEvent::KeyboardInput { event, .. } => {
 				if event.state == ElementState::Pressed {

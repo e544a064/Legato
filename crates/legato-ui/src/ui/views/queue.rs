@@ -153,6 +153,7 @@ impl Ui {
 			}
 			if selected && self.focus_zone == FocusZone::Main {
 				self.draw_rounded_border(row, 11.0, theme::ACCENT);
+				self.hint_geometry.queue_row = Some(row);
 			}
 
 			let drag_id = self.reserve_id();
