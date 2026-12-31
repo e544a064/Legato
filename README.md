@@ -119,7 +119,7 @@ Press `?` or `F1` in the app to show the shortcut overlay; `Esc`, `?`, `F1`, or 
 | `Enter` | Open, play, or activate the selected item |
 | `Esc` | Close a menu, dialog, or overlay |
 
-Explorer, Queue, Sources, and the sidebar share the same list movement: the keyboard selection always moves and scrolls into view. Activating Queue, a source, or Settings from the sidebar — with `Enter` or a primary click — hands keyboard focus to the main content so the arrow keys immediately control the opened view; press `Tab` to return to the sidebar. Clicking elsewhere in a sidebar or main-content area makes that area the active keyboard zone. There is no `Shift+Tab` zone cycling and no `F6` binding.
+Explorer, Queue, Sources, and the sidebar share the same list movement: the keyboard selection always moves and scrolls into view. Activating Queue, a source, or Settings from the sidebar — with `Enter` or a primary click — hands keyboard focus to the main content so the arrow keys immediately control the opened view; press `Tab` to return to the sidebar. Clicking elsewhere in a sidebar or main-content area makes that area the active keyboard zone.
 
 **Explorer**
 
@@ -144,7 +144,7 @@ Parent-folder and history navigation are separate. `Backspace` moves one level u
 
 | Key | Action |
 | --- | --- |
-| Menu key | Open a context menu for the selected item; `Shift+F10` is not bound |
+| Menu key | Open a context menu for the selected item |
 | `Up` / `Down` | Highlight a menu item |
 | `Enter` | Activate the highlighted menu item |
 | `Esc` | Close the menu |
