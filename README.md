@@ -26,7 +26,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
   - the same actions are available from a context menu (right-click or `⋯`) and from buttons that appear when a track row is hovered or selected. Hovering those quick-action buttons shows tooltips with their labels. Triggering any of them briefly shows a green checkmark on that row button and a fading row highlight; actions that grow the queue also pulse the sidebar queue badge.
 - **Queue view.** Current track highlight, next-track display, remove, **Show in explorer** (opens the track's containing folder in its configured Local or WebDAV source, selects it, and scrolls it into view; dimmed when the source is no longer configured), clear with a confirmation dialog (clearing while a track is playing or paused keeps that track and continues playback), Page Up/Page Down full-page scrolling on desktop, elastic overscroll with row stretching at both ends, a scrollbar that widens near the pointer or under touch and can be dragged directly with mouse or touch, and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track. On Android, rows are compact: no index column, the current track's playing bars sit in the drag-handle slot, and the duration shares the subtitle line; a thin vertical-ellipsis button (or long-pressing the row) opens a menu with **Show in explorer** and **Remove from queue**, giving long filenames most of the row width.
 - **Autoscroll.** On desktop, middle-clicking inside a scrollable Explorer or Queue list places a circular up/down marker above the row text at that point. Moving the pointer vertically beyond a small dead zone scrolls continuously, accelerating with distance up to a speed cap while highlighting the active direction; during Explorer autoscroll the scrollbar stretches into its A–Z/# letter rail, and the current-letter bubble squashes from a flat sliver into a bouncy circle to the left of the rail (never overlapping it) at the active marker; cancelling reverses the squash/stretch. Moving the pointer outside the window keeps autoscroll running at its last pointer offset until the pointer returns; pressing any mouse button, Escape or another key, the mouse wheel, touch, focus loss or changing views cancels it.
-- **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app. On Windows, only one Legato instance runs per data folder: launching the executable again restores the existing window instead of opening a second copy, while different data folders or portable copies can run side by side.
+- **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app. On Windows and Linux, only one Legato instance runs per data folder: launching the executable or AppImage again restores the existing window instead of opening a second copy, while different data folders or portable copies can run side by side. On Wayland the compositor may keep the restored window behind another window.
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off/all/one.
 - **Gapless playback.** The next queued track is prepared off the audio thread while the current one plays and appended to the same continuous output stream at an exact frame marker; seeks prime the current seek position and next track atomically before publishing audio. MP3 and Ogg Vorbis encoder delay/padding and boundary silence are trimmed, same-rate tracks pass through without resampling, mixed sample rates use a streaming cubic resampler, and boundary-silence trimming keeps queued transitions seamless on files with silent intros or tails.
 - **Loudness normalization.** Tracks are matched to −14 LUFS with a −1 dBTP true-peak ceiling and a +12 dB maximum boost cap using EBU R128 K-weighted integrated loudness. Local files are analyzed as soon as they enter the queue, cached WebDAV files as soon as their cache download completes, and results are stored in `loudness.json`. Uncached WebDAV streams start immediately at unity gain; once caching and analysis finish while the track is playing, its gain is applied with frame-accurate volume-bar compensation so the audible level does not jump. The **Normalize track loudness** toggle in Settings → Audio is on by default.
@@ -73,7 +73,7 @@ Tagged releases are published on the [GitHub Releases page](https://github.com/e
 
 - **Windows:** `legato-<version>-windows-x86_64.zip` contains `legato.exe`, `README.md`, `LICENSE`, and `OFL.txt`. Extract it and run `legato.exe`. The binary is not code-signed, so Windows SmartScreen may show a warning.
 - **macOS:** `legato-<version>-macos-universal.zip` contains `Legato.app` (universal Apple Silicon/Intel binary) plus `README.md`, `LICENSE`, and `OFL.txt`. The app is ad-hoc signed but not notarized, so the first launch may require right-clicking the app and choosing **Open**, or running `xattr -dr com.apple.quarantine Legato.app`.
-- **Linux:** `legato-<version>-linux-x86_64.tar.gz` contains the `legato` executable plus `README.md`, `LICENSE`, and `OFL.txt`. It requires the GTK 3, AppIndicator, ALSA and X11/Wayland runtime libraries and a panel or extension that hosts AppIndicator or StatusNotifier items for the tray icon.
+- **Linux:** `legato-<version>-linux-x86_64.AppImage` bundles GTK 3 and AppIndicator, and `legato-<version>-linux-x86_64.tar.gz` contains the bare `legato` executable plus `README.md`, `LICENSE`, and `OFL.txt`. The tarball requires the GTK 3, AppIndicator, ALSA and X11/Wayland runtime libraries. Both are x86-64 builds for glibc 2.35 or newer and need a working audio server and graphics drivers. The AppImage needs FUSE 2 to mount normally; without it, run it with `--appimage-extract-and-run`. A panel or extension that hosts AppIndicator or StatusNotifier items is still needed for the tray icon. Desktop-menu integration is optional and requires an AppImage integration tool.
 - **Android:** `legato-<version>-android.apk` is a signed universal APK for `arm64-v8a` and `x86_64` devices running Android 8.0 (API 26) or newer. Enable installation from unknown sources when sideloading it.
 
 Each release also includes `SHA256SUMS.txt`. Release archives and the Android APK are built from the tagged revision; the version in their filenames and in the app's version metadata comes from the release tag.
@@ -111,6 +111,18 @@ sudo apt-get install -y libasound2-dev libgtk-3-dev libayatana-appindicator3-dev
 
 The CI workflow installs the same packages. WebDAV credential storage links a vendored static `libdbus` on Linux, so `libdbus-1-dev` is not required. Linux tray support uses AppIndicator, so a desktop panel/extension that hosts AppIndicator or StatusNotifier items is needed to display the tray icon.
 
+### Building the Linux AppImage
+
+The release job builds the Linux tarball and AppImage on Ubuntu 22.04 to keep the glibc baseline at 2.35. To build an AppImage locally, install the Linux build packages above plus `curl`, `desktop-file-utils`, `squashfs-tools` and `zsync`, then run:
+
+```bash
+cargo build --release --locked -p legato-desktop
+packaging/linux/build-appimage.sh \
+  0.1.0 target/release/legato dist/legato-0.1.0-linux-x86_64.AppImage
+```
+
+The script downloads pinned `linuxdeploy`, `appimagetool` and GTK plugin copies into `target/appimage-tools` and verifies their checksums. Override that location with `LEGATO_APPIMAGE_TOOLS_DIR` if needed.
+
 ### Android build
 
 The Android project lives in `android/` and builds the `legato-android` Rust library through Gradle. It needs JDK 17, Android SDK 35, NDK 27, Rust Android targets and `cargo-ndk`.
@@ -133,9 +145,9 @@ The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
 | macOS | `~/Library/Application Support/Legato` | `~/Library/Caches/Legato/cache` |
 | Linux | `$XDG_DATA_HOME/Legato` (usually `~/.local/share/Legato`) | `$XDG_CACHE_HOME/Legato/cache` (usually `~/.cache/Legato/cache`) |
 | Android | app internal files `/legato` | app internal files `/legato-cache` |
-| Portable (`portable.txt` next to executable) | `<executable folder>/data` | `<executable folder>/data/cache` |
+| Portable (`portable.txt` next to executable or AppImage) | `<app folder>/data` | `<app folder>/data/cache` |
 
-To enable portable mode, place an empty file named `portable.txt` next to the executable (for example beside `legato.exe`). On the next launch, settings, queue, and the default cache are stored under the `data` folder beside the executable instead of the platform locations above. The executable folder must be writable. Portable mode only changes the default folders: an explicitly chosen cache folder in **Settings → Storage** still takes effect, and WebDAV passwords remain in the operating system credential store. Remove `portable.txt` to return to the platform locations.
+To enable portable mode, place an empty file named `portable.txt` next to the executable (for example beside `legato.exe`), or beside the outer `.AppImage` file rather than inside its read-only mount. On the next launch, settings, queue, and the default cache are stored under the `data` folder beside the executable or AppImage instead of the platform locations above. The executable or AppImage folder must be writable. Portable mode only changes the default folders: an explicitly chosen cache folder in **Settings → Storage** still takes effect, and WebDAV passwords remain in the operating system credential store. Remove `portable.txt` to return to the platform locations.
 
 The cache folder and size limit can be changed in **Settings → Storage**. Changing the cache folder does not move already cached files; the old folder can be removed manually.
 
@@ -199,7 +211,7 @@ The UI uses a retained interaction model: each paint records clipped hotspots an
 cargo test --workspace --all-targets
 ```
 
-The current suite has 133 tests, all headless and hardware-independent:
+The suite is headless and hardware-independent; some tests are platform-specific:
 
 - **Queue logic (14 tests):** Play now/Play next/Add to queue insertion rules, removing current/before-current/last-current items, retaining only the current track, reordering, repeat plans, shuffle round-trip, persistence.
 - **Resampler (4 tests):** exact output-frame counts at several rate pairs and lengths, chunked vs single-shot equivalence, constant signal preservation, streaming lookahead.
@@ -222,7 +234,7 @@ The current suite has 133 tests, all headless and hardware-independent:
 - **Text field menu (1 test):** the long-press text menu lists Copy and Cut only when the focused field has a selection.
 - **UI overlay text clipping (4 tests):** splitting a text line around a covering overlay, fully covered lines producing no spans, multiple overlays preserving each visible segment, and overlays outside the line or clip leaving text untouched.
 - **Cache prefetch and budget (3 tests):** queued WebDAV lookahead prefetched while stopped, sliding-window plan refresh after advancing, download budget skipping, and protected lookahead pruning with unprotected eviction.
-- **Portable path resolution (4 tests):** `portable.txt` beside the executable selects `<executable folder>/data` and its cache, platform defaults remain when absent, a directory named `portable.txt` is ignored, and environment overrides take precedence.
+- **Portable path resolution (6 tests):** `portable.txt` beside the executable selects `<executable folder>/data` and its cache, an AppImage looks for the marker beside its outer `.AppImage` file instead of the transient mount, platform defaults remain when absent, a directory named `portable.txt` is ignored, and environment overrides take precedence.
 - **Mouse navigation input (2 tests):** desktop mouse-button mapping for Back/Forward and UI navigation that sends Back/Forward only while Explorer is active.
 - **Page scrolling (2 tests):** Page Up/Page Down target only Explorer and Queue, move exactly one viewport height per press, and clamp at the list boundaries.
 - **Elastic overscroll (3 tests):** rubber-band resistance and raw round-trip, edge-weighted row separation and stretching, and damped spring return from rest or fling velocity.
@@ -234,8 +246,10 @@ The current suite has 133 tests, all headless and hardware-independent:
 - **Predictive back progress (5 tests):** framework progress updates touch-tracked gestures and takes over from raw touch tracking, pending back gestures retain progress across forward resolution, queued commits settle after forward resolution, visual catch-up eases toward live progress, while settling gestures ignore further progress.
 - **Index shape animation (3 tests):** Explorer letter-rail easing overshoots slightly on open and shrinks monotonically on close; the bubble starts flat, stretches past its final diameter, stays centred with its right edge fixed, and settles into a circle; the rail capsule stretches from thumb width with a small overshoot.
 - **Tray integration (2 tests):** tray clicks open the window only on left click, and tray menu IDs map to Show, Quit, or ignore.
-- **Windows single instance (1 test):** instance ownership is scoped to the resolved data folder, so the same folder rejects a second owner while a different folder is independent.
+- **Desktop single instance (5 tests):** instance ownership is scoped to the resolved data folder, so the same folder rejects a second owner while a different folder is independent. The Linux tests also cover symlink aliases, activation delivery and replacing a stale socket after the previous owner exits; the Windows test covers named-kernel-object ownership.
 - **Desktop paste shortcuts (2 tests):** platform-primary modifier selection (Ctrl+V vs Cmd+V), rejection of Alt-modified chords, and Shift+Insert on Windows/Linux.
+
+The Linux release job also smoke-tests the packaged AppImage under Xvfb: it checks bundled libraries, launches two separate data-folder profiles, confirms a same-folder launch hands off and exits, and confirms different-folder instances stay running. It does not validate a real tray host, audio device or GPU.
 
 What is **not** automated in CI: real audio-device output, actual GPU window presentation, live Koofr access, Android device/emulator runs, and audible inspection of gapless boundaries. The Windows hand-test covered real playback through the selected output device, automatic advance, explorer actions, context menus, queue view and all Settings tabs. An Android API 35 emulator smoke test covered SAF folder selection, browsing, playback through Oboe, foreground MediaSession controls, background playback, touch reveal/back navigation and a desktop mobile-layout preview.
 
