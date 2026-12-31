@@ -4967,6 +4967,18 @@ mod tests {
 		);
 		assert_eq!(
 			active_modifier_hints(
+				shift, false, false, FocusZone::Main, MainView::Queue, false, false,
+			),
+			vec![ModifierHintKind::ShiftSeek],
+		);
+		assert_eq!(
+			active_modifier_hints(
+				shift, false, false, FocusZone::Main, MainView::Explorer, false, true,
+			),
+			vec![ModifierHintKind::ShiftSeek],
+		);
+		assert_eq!(
+			active_modifier_hints(
 				alt, false, false, FocusZone::Main, MainView::Explorer, false, true,
 			),
 			vec![ModifierHintKind::AltHistory],

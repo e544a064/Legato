@@ -1874,11 +1874,10 @@ impl Ui {
 				),
 			};
 			let (target, key, action) = item;
-			let Some(rect) = target else {
-				continue;
-			};
-			targets.push(rect);
 			segments.push((key, action));
+			if let Some(rect) = target {
+				targets.push(rect);
+			}
 		}
 		for rect in targets {
 			self.painter.rounded_rect(rect, 12.0, theme::ACCENT.with_alpha(0.10));

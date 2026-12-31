@@ -239,14 +239,12 @@ impl Ui {
 				4.0,
 			);
 			self.seek_rect = if duration > 0 { track } else { Rect::default() };
-			if duration > 0 {
-				self.hint_geometry.seek = Some(Rect::new(
-					region_left - 4.0,
-					seek_y - 16.0,
-					region_right - region_left + 8.0,
-					32.0,
-				));
-			}
+			self.hint_geometry.seek = Some(Rect::new(
+				region_left - 4.0,
+				seek_y - 16.0,
+				region_right - region_left + 8.0,
+				32.0,
+			));
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id) && duration > 0;
 			let ratio = if duration > 0 {
