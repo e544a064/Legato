@@ -76,10 +76,10 @@ icon_file="$root/crates/legato-desktop/resources/icon.png"
 mkdir -p \
 	"$appdir/usr/bin" \
 	"$appdir/usr/share/applications" \
-	"$appdir/usr/share/icons/hicolor/256x256/apps"
+	"$appdir/usr/share/icons/hicolor/512x512/apps"
 install -Dm755 "$binary" "$appdir/usr/bin/legato"
 install -Dm644 "$desktop_file" "$appdir/usr/share/applications/$desktop_id.desktop"
-install -Dm644 "$icon_file" "$appdir/usr/share/icons/hicolor/256x256/apps/$desktop_id.png"
+install -Dm644 "$icon_file" "$appdir/usr/share/icons/hicolor/512x512/apps/$desktop_id.png"
 install -Dm644 "$desktop_file" "$appdir/$desktop_id.desktop"
 install -Dm644 "$icon_file" "$appdir/$desktop_id.png"
 
@@ -89,7 +89,7 @@ export PATH="$tools:$PATH"
 "$linuxdeploy" \
 	--appdir "$appdir" \
 	--desktop-file "$appdir/usr/share/applications/$desktop_id.desktop" \
-	--icon-file "$appdir/usr/share/icons/hicolor/256x256/apps/$desktop_id.png" \
+	--icon-file "$appdir/usr/share/icons/hicolor/512x512/apps/$desktop_id.png" \
 	--library "$appindicator" \
 	--plugin gtk
 
