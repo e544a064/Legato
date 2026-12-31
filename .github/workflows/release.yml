@@ -96,6 +96,7 @@ jobs:
             libgl1-mesa-dri \
             mesa-vulkan-drivers \
             pkg-config \
+            dbus \
             desktop-file-utils \
             squashfs-tools \
             xvfb \
@@ -186,7 +187,8 @@ jobs:
             exit 1
           fi
           test -n "$(find "$extract/squashfs-root" -name 'libayatana-appindicator3.so*' -print -quit)"
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+          LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- \
+            xvfb-run -a -s "-screen 0 1280x720x24" \
             bash packaging/linux/smoke-test-appimage.sh "$GITHUB_WORKSPACE/$appimage"
 
       - name: Package macOS app
