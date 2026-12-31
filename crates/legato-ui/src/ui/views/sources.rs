@@ -8,9 +8,11 @@ use crate::theme::{self, style, w400, w600, w700};
 use crate::ui::{
 	Action,
 	CursorKind,
+	FocusZone,
 	Layout,
 	ScrollTarget,
 	SettingsTab,
+	SidebarItem,
 	Ui,
 };
 
@@ -46,6 +48,7 @@ impl Ui {
 		if area.w <= 20.0 || area.h <= 20.0 {
 			return;
 		}
+		self.sources_item_rects.clear();
 		let header_reserve = if self.keep_awake_supported && layout.mobile {
 			KEEP_AWAKE_HEADER_RESERVE
 		} else {
@@ -116,6 +119,8 @@ impl Ui {
 		);
 		let max_scroll = (content_height - list_rect.h).max(0.0);
 		self.sources_scroll = self.sources_scroll.clamp(0.0, max_scroll);
+		self.sources_viewport = list_rect;
+		self.sources_max_scroll = max_scroll;
 		self.add_scroll_area(list_rect, ScrollTarget::Sources, max_scroll);
 		self.painter.push_clip(list_rect);
 		for (index, row) in rows.iter().enumerate() {
@@ -152,6 +157,7 @@ impl Ui {
 						name,
 						subtitle,
 						Action::OpenLocalRoot { root_id: id.clone() },
+						SidebarItem::Local(id.clone()),
 					);
 				}
 				SourceRow::Saf { id, name } => {
@@ -162,6 +168,7 @@ impl Ui {
 						name,
 						"On-device folder",
 						Action::OpenSafRoot { root_id: id.clone() },
+						SidebarItem::Saf(id.clone()),
 					);
 				}
 				SourceRow::Remote { id, name, subtitle } => {
@@ -172,6 +179,7 @@ impl Ui {
 						name,
 						subtitle,
 						Action::OpenRemote { server_id: id.clone() },
+						SidebarItem::Remote(id.clone()),
 					);
 				}
 			}
@@ -218,6 +226,7 @@ impl Ui {
 		name: &str,
 		subtitle: &str,
 		action: Action,
+		item: SidebarItem,
 	) {
 		let rect = Rect::new(
 			list_rect.x + 2.0,
@@ -225,11 +234,19 @@ impl Ui {
 			list_rect.w - 10.0,
 			SOURCE_ROW_HEIGHT - 6.0,
 		);
+		let focused = (
+			self.focus_zone == FocusZone::Main
+			&& self.sources_selected.as_ref() == Some(&item)
+		);
 		let id = self.reserve_id();
 		let hovered = self.is_hovered(id);
-		if hovered {
+		if focused {
+			self.painter.rounded_rect(rect, 11.0, theme::HOVER_STRONG);
+			self.draw_rounded_border(rect, 11.0, theme::ACCENT);
+		} else if hovered {
 			self.painter.rounded_rect(rect, 11.0, theme::HOVER);
 		}
+		self.sources_item_rects.push((item, rect));
 		self.painter.rounded_rect(
 			Rect::new(rect.x + 8.0, rect.y + 10.0, 36.0, 36.0),
 			10.0,

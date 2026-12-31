@@ -1302,6 +1302,7 @@ impl AndroidUi {
 				key,
 				ctrl: false,
 				shift: false,
+				alt: false,
 				repeat: false,
 			});
 		}

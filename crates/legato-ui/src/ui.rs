@@ -122,6 +122,9 @@ pub enum KeyInput {
 	End,
 	PageUp,
 	PageDown,
+	F1,
+	F5,
+	ContextMenu,
 	Character(String),
 }
 
@@ -133,7 +136,7 @@ pub enum UiInput {
 	PointerLeft,
 	Touch { phase: TouchPhase, x: f32, y: f32 },
 	Wheel { x: f32, y: f32, delta_y: f32 },
-	Key { key: KeyInput, ctrl: bool, shift: bool, repeat: bool },
+	Key { key: KeyInput, ctrl: bool, shift: bool, alt: bool, repeat: bool },
 	Text(String),
 	Paste(String),
 	TextFieldChanged {
@@ -164,6 +167,21 @@ pub(crate) enum MainView {
 	Queue,
 	Sources,
 	Explorer,
+	Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusZone {
+	Main,
+	Sidebar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarItem {
+	Queue,
+	Local(String),
+	Saf(String),
+	Remote(String),
 	Settings,
 }
 
@@ -259,6 +277,7 @@ pub(crate) struct ContextMenu {
 	pub x: f32,
 	pub y: f32,
 	pub track: Track,
+	pub selected: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +291,7 @@ pub(crate) struct QueueMenu {
 	pub x: f32,
 	pub y: f32,
 	pub queue_id: u64,
+	pub selected: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +384,7 @@ pub(crate) enum Action {
 	CacheDirApply,
 	CacheDirReset,
 	DismissNotice(u64),
+	DismissShortcuts,
 	WelcomeAddFolder,
 	WelcomeConnections,
 }
@@ -549,6 +570,61 @@ fn first_visible_explorer_index(scroll: f32) -> usize {
 	(scroll.max(0.0) / views::EXPLORER_ROW_HEIGHT).floor() as usize
 }
 
+fn sidebar_items(snapshot: &AppSnapshot) -> Vec<SidebarItem> {
+	let mut items = vec![SidebarItem::Queue];
+	items.extend(snapshot.settings.local_roots.iter().map(|root| SidebarItem::Local(root.id.clone())));
+	items.extend(snapshot.settings.saf_roots.iter().map(|root| SidebarItem::Saf(root.id.clone())));
+	items.extend(
+		snapshot
+		. settings
+		. remotes
+		. iter()
+		. map(|remote| SidebarItem::Remote(remote.id.clone())),
+	);
+	items.push(SidebarItem::Settings);
+	items
+}
+
+fn source_items(snapshot: &AppSnapshot) -> Vec<SidebarItem> {
+	let mut items: Vec<SidebarItem> = Vec::new();
+	items.extend(snapshot.settings.local_roots.iter().map(|root| SidebarItem::Local(root.id.clone())));
+	items.extend(snapshot.settings.saf_roots.iter().map(|root| SidebarItem::Saf(root.id.clone())));
+	items.extend(
+		snapshot
+		. settings
+		. remotes
+		. iter()
+		. map(|remote| SidebarItem::Remote(remote.id.clone())),
+	);
+	items
+}
+
+fn list_navigation(
+	current: Option<usize>,
+	len: usize,
+	key: &KeyInput,
+	page: usize,
+) -> Option<usize> {
+	if len == 0 {
+		return None;
+	}
+	let last = len - 1;
+	let page = page.max(1);
+	match key {
+		KeyInput::Up => Some(current.map(|index| index.saturating_sub(1)).unwrap_or(last)),
+		KeyInput::Down => Some(current.map(|index| (index + 1).min(last)).unwrap_or(0)),
+		KeyInput::PageUp => {
+			Some(current.map(|index| index.saturating_sub(page)).unwrap_or(last))
+		}
+		KeyInput::PageDown => {
+			Some(current.map(|index| (index + page).min(last)).unwrap_or(0))
+		}
+		KeyInput::Home => Some(0),
+		KeyInput::End => Some(last),
+		_ => current,
+	}
+}
+
 pub struct Ui {
 	pub(crate) engine: EngineHandle,
 	pub(crate) snapshot: Arc<AppSnapshot>,
@@ -606,6 +682,15 @@ pub struct Ui {
 	settings_tabs_animation: Option<SettingsTabsScrollAnimation>,
 	overscroll: OverscrollState,
 
+	pub(crate) focus_zone: FocusZone,
+	pub(crate) sidebar_selected: Option<SidebarItem>,
+	pub(crate) sources_selected: Option<SidebarItem>,
+	pub(crate) sidebar_item_rects: Vec<(SidebarItem, Rect)>,
+	pub(crate) sidebar_viewport: Rect,
+	pub(crate) sidebar_max_scroll: f32,
+	pub(crate) sources_item_rects: Vec<(SidebarItem, Rect)>,
+	pub(crate) sources_viewport: Rect,
+	pub(crate) sources_max_scroll: f32,
 	pub(crate) explorer_location: Option<ExplorerLocation>,
 	pub(crate) explorer_selected: Option<usize>,
 	pub(crate) pending_explorer_reveal: Option<PendingExplorerReveal>,
@@ -622,6 +707,8 @@ pub struct Ui {
 	pub(crate) held_explorer_preview: Option<CachedExplorerView>,
 	pub(crate) back_exit_requested: bool,
 	pub(crate) clear_queue_confirm: bool,
+	pub(crate) clear_queue_confirm_confirm: bool,
+	pub(crate) shortcuts_open: bool,
 
 	pub(crate) seek_rect: Rect,
 	pub(crate) volume_rect: Rect,
@@ -811,6 +898,7 @@ impl Ui {
 			view: MainView::Queue,
 			settings_tab: SettingsTab::Folders,
 			layout: Layout::default(),
+			focus_zone: FocusZone::Main,
 			pointer: (-1.0, -1.0),
 			pointer_inside: false,
 			hovered_id: None,
@@ -857,6 +945,14 @@ impl Ui {
 			settings_tabs_max_scroll: 0.0,
 			settings_tabs_animation: None,
 			overscroll: OverscrollState::default(),
+			sidebar_selected: None,
+			sources_selected: None,
+			sidebar_item_rects: Vec::new(),
+			sidebar_viewport: Rect::default(),
+			sidebar_max_scroll: 0.0,
+			sources_item_rects: Vec::new(),
+			sources_viewport: Rect::default(),
+			sources_max_scroll: 0.0,
 			explorer_location,
 			explorer_selected: None,
 			pending_explorer_reveal: None,
@@ -873,6 +969,8 @@ impl Ui {
 			held_explorer_preview: None,
 			back_exit_requested: false,
 			clear_queue_confirm: false,
+			clear_queue_confirm_confirm: false,
+			shortcuts_open: false,
 			seek_rect: Rect::default(),
 			volume_rect: Rect::default(),
 			focused: None,
@@ -1031,6 +1129,14 @@ impl Ui {
 		if self.clear_queue_confirm && clear_queue_prompt(&self.snapshot).is_none() {
 			self.clear_queue_confirm = false;
 		}
+		let sidebar = sidebar_items(&self.snapshot);
+		if self.sidebar_selected.as_ref().is_some_and(|item| !sidebar.contains(item)) {
+			self.sidebar_selected = None;
+		}
+		let sources = source_items(&self.snapshot);
+		if self.sources_selected.as_ref().is_some_and(|item| !sources.contains(item)) {
+			self.sources_selected = None;
+		}
 		self.update_forward_navigation();
 	}
 
@@ -1125,6 +1231,7 @@ impl Ui {
 			|| self.active.is_some()
 			|| self.context_menu.is_some()
 			|| self.clear_queue_confirm
+			|| self.shortcuts_open
 		) {
 			return false;
 		}
@@ -1185,13 +1292,17 @@ impl Ui {
 			UiInput::Wheel { x, y, delta_y } => {
 				self.pointer = (x, y);
 				self.cancel_autoscroll();
-				if self.context_menu.is_some() || self.clear_queue_confirm {
+				if (
+					self.context_menu.is_some()
+					|| self.clear_queue_confirm
+					|| self.shortcuts_open
+				) {
 					return;
 				}
 				self.handle_wheel(x, y, delta_y);
 			}
-			UiInput::Key { key, ctrl, shift, repeat } => {
-				self.handle_key(key, ctrl, shift, repeat);
+			UiInput::Key { key, ctrl, shift, alt, repeat } => {
+				self.handle_key(key, ctrl, shift, alt, repeat);
 			}
 			UiInput::Text(text) => {
 				if self.focused.is_some() {
@@ -1792,8 +1903,23 @@ impl Ui {
 			self.cancel_autoscroll();
 			return;
 		}
+		if self.shortcuts_open {
+			if button == UiMouseButton::Left {
+				self.shortcuts_open = false;
+			}
+			return;
+		}
 		if self.clear_queue_confirm && button != UiMouseButton::Left {
 			return;
+		}
+		if !self.layout.mobile {
+			if self.layout.sidebar.contains(x, y) {
+				self.focus_zone = FocusZone::Sidebar;
+			} else if (
+				self.layout.main.contains(x, y) || self.layout.bottom.contains(x, y)
+			) {
+				self.focus_zone = FocusZone::Main;
+			}
 		}
 		if let Some(command) = mouse_navigation(button, self.view) {
 			if (
@@ -2274,7 +2400,7 @@ impl Ui {
 					return;
 				};
 				self.explorer_selected = Some(index);
-				self.context_menu = Some(ContextMenu { x, y, track });
+				self.context_menu = Some(ContextMenu { x, y, track, selected: 0 });
 				self.queue_menu = None;
 				self.last_click = None;
 			}
@@ -2283,7 +2409,7 @@ impl Ui {
 					self.queue_selected = Some(queue_id);
 					self.context_menu = None;
 					self.text_menu = None;
-					self.queue_menu = Some(QueueMenu { x, y, queue_id });
+					self.queue_menu = Some(QueueMenu { x, y, queue_id, selected: 0 });
 					self.last_click = None;
 				} else {
 					self.queue_menu = None;
@@ -2825,7 +2951,14 @@ impl Ui {
 		self.activate_text_field(order[next]);
 	}
 
-	fn handle_key(&mut self, key: KeyInput, ctrl: bool, shift: bool, repeat: bool) {
+	fn handle_key(
+		&mut self,
+		key: KeyInput,
+		ctrl: bool,
+		shift: bool,
+		alt: bool,
+		repeat: bool,
+	) {
 		if self.autoscroll.is_some() {
 			self.cancel_autoscroll();
 			if key == KeyInput::Escape {
@@ -2833,24 +2966,24 @@ impl Ui {
 			}
 		}
 		if let Some(field) = self.focused {
-			if ctrl && key == KeyInput::Character("a".to_string()) {
+			if ctrl && !alt && key == KeyInput::Character("a".to_string()) {
 				self.select_all_focused();
 				return;
 			}
 			match key {
-				KeyInput::Character(text) if !ctrl => {
+				KeyInput::Character(text) if !ctrl && !alt => {
 					self.append_focused_text(&text);
 				}
-				KeyInput::Space if !ctrl => {
+				KeyInput::Space if !ctrl && !alt => {
 					self.append_focused_text(" ");
 				}
-				KeyInput::Backspace => {
+				KeyInput::Backspace if !alt => {
 					self.delete_focused_text(true);
 				}
-				KeyInput::Delete => {
+				KeyInput::Delete if !alt => {
 					self.delete_focused_text(false);
 				}
-				KeyInput::Left | KeyInput::Right | KeyInput::Home | KeyInput::End => {
+				KeyInput::Left | KeyInput::Right | KeyInput::Home | KeyInput::End if !alt => {
 					self.move_focused_caret(key, shift);
 				}
 				KeyInput::Enter => {
@@ -2866,66 +2999,688 @@ impl Ui {
 			}
 			return;
 		}
-		if self.clear_queue_confirm {
-			if key == KeyInput::Escape {
-				self.begin_back_target(BackTarget::ClearQueueConfirm);
+		if self.shortcuts_open {
+			let closes = key == KeyInput::Escape
+				|| key == KeyInput::F1
+				|| matches!(&key, KeyInput::Character(text) if text == "?");
+			if closes && !repeat {
+				self.shortcuts_open = false;
 			}
+			return;
+		}
+		if self.clear_queue_confirm {
+			self.handle_clear_queue_confirm_key(&key);
+			return;
+		}
+		if self.context_menu.is_some() || self.queue_menu.is_some() {
+			self.handle_menu_key(&key);
 			return;
 		}
 		if repeat
 			&& !matches!(
 				key,
-				KeyInput::Down | KeyInput::Up | KeyInput::PageUp | KeyInput::PageDown
+				KeyInput::Down
+					| KeyInput::Up
+					| KeyInput::PageUp
+					| KeyInput::PageDown
+					| KeyInput::Left
+					| KeyInput::Right
 			)
 		{
 			return;
 		}
-		match key {
-			KeyInput::Space if !ctrl => {
-				self.engine.send(Command::PlayPause);
+		if key == KeyInput::Tab {
+			if !ctrl && !alt && !shift {
+				self.toggle_focus_zone();
 			}
-			KeyInput::Escape => {
-				if self.context_menu.is_some() {
-					self.begin_back_target(BackTarget::ContextMenu);
-				} else if self.remote_form.is_some() && self.view == MainView::Settings {
-					self.begin_back_target(BackTarget::RemoteForm);
+			return;
+		}
+		if self.handle_global_shortcut(&key, ctrl, shift, alt, repeat) {
+			return;
+		}
+		if key == KeyInput::Escape {
+			if self.remote_form.is_some() && self.view == MainView::Settings {
+				self.begin_back_target(BackTarget::RemoteForm);
+			}
+			return;
+		}
+		match self.focus_zone {
+			FocusZone::Sidebar => {
+				if matches!(
+					key,
+					KeyInput::Up
+						| KeyInput::Down
+						| KeyInput::PageUp
+						| KeyInput::PageDown
+						| KeyInput::Home
+						| KeyInput::End
+				) {
+					self.move_sidebar_selection(key);
+				} else if key == KeyInput::Enter {
+					if let Some(item) = self.sidebar_selected.clone() {
+						self.activate_sidebar_item(item);
+					}
 				}
 			}
-			KeyInput::Enter => {
-				match self.view {
-					MainView::Explorer => {
+			FocusZone::Main => {
+				self.handle_main_view_key(key, ctrl, shift, alt);
+			}
+		}
+	}
+
+	fn handle_global_shortcut(
+		&mut self,
+		key: &KeyInput,
+		ctrl: bool,
+		shift: bool,
+		alt: bool,
+		repeat: bool,
+	) -> bool {
+		if !ctrl && !alt {
+			if key == &KeyInput::F1 && !repeat {
+				self.shortcuts_open = true;
+				return true;
+			}
+			if let KeyInput::Character(text) = key {
+				if text == "?" && !repeat {
+					self.shortcuts_open = true;
+					return true;
+				}
+				if !repeat && text.eq_ignore_ascii_case("m") {
+					self.engine.send(Command::ToggleMute);
+					return true;
+				}
+				if !repeat && text.eq_ignore_ascii_case("s") {
+					self.engine.send(Command::ToggleShuffle);
+					return true;
+				}
+				if !repeat && text.eq_ignore_ascii_case("r") {
+					self.engine.send(Command::CycleRepeat);
+					return true;
+				}
+			}
+			if key == &KeyInput::Space && !shift && !repeat {
+				self.engine.send(Command::PlayPause);
+				return true;
+			}
+		}
+		if ctrl && !alt && !shift {
+			match key {
+				KeyInput::Left => {
+					self.engine.send(Command::Previous);
+					return true;
+				}
+				KeyInput::Right => {
+					self.engine.send(Command::Next);
+					return true;
+				}
+				KeyInput::Up => {
+					self.adjust_volume(0.05);
+					return true;
+				}
+				KeyInput::Down => {
+					self.adjust_volume(-0.05);
+					return true;
+				}
+				_ => {}
+			}
+		}
+		if shift && !ctrl && !alt {
+			match key {
+				KeyInput::Left => {
+					self.seek_relative(-5000);
+					return true;
+				}
+				KeyInput::Right => {
+					self.seek_relative(5000);
+					return true;
+				}
+				_ => {}
+			}
+		}
+		false
+	}
+
+	fn handle_main_view_key(
+		&mut self,
+		key: KeyInput,
+		ctrl: bool,
+		shift: bool,
+		alt: bool,
+	) {
+		match self.view {
+			MainView::Explorer => {
+				if !ctrl && !alt {
+					if matches!(
+						key,
+						KeyInput::Up
+							| KeyInput::Down
+							| KeyInput::PageUp
+							| KeyInput::PageDown
+							| KeyInput::Home
+							| KeyInput::End
+					) {
+						self.move_explorer_selection(key);
+						return;
+					}
+					if key == KeyInput::Enter && !shift {
 						if let Some(index) = self.explorer_selected {
 							self.activate_explorer(index);
 						}
+						return;
 					}
-					MainView::Queue => {
-						if let Some(queue_id) = self.queue_selected {
-							self.engine.send(Command::PlayQueueItem { queue_id });
+					if key == KeyInput::Backspace && !shift {
+						self.pending_explorer_reveal = None;
+						self.engine.send(Command::GoParent);
+						return;
+					}
+					if key == KeyInput::F5 && !shift {
+						self.perform_action(Action::Refresh);
+						return;
+					}
+					if key == KeyInput::ContextMenu {
+						self.open_keyboard_context_menu();
+						return;
+					}
+				}
+				if alt && !ctrl && !shift {
+					match key {
+						KeyInput::Left => self.perform_action(Action::Back),
+						KeyInput::Right => self.perform_action(Action::Forward),
+						_ => {}
+					}
+				}
+			}
+			MainView::Queue => {
+				if ctrl || alt {
+					return;
+				}
+				if shift && matches!(key, KeyInput::Up | KeyInput::Down) {
+					self.reorder_selected_queue(key == KeyInput::Up);
+					return;
+				}
+				if matches!(
+					key,
+					KeyInput::Up
+						| KeyInput::Down
+						| KeyInput::PageUp
+						| KeyInput::PageDown
+						| KeyInput::Home
+						| KeyInput::End
+				) {
+					self.move_queue_selection(key);
+					return;
+				}
+				if key == KeyInput::Enter && !shift {
+					if let Some(queue_id) = self.queue_selected {
+						self.perform_action(Action::QueueActivate(queue_id));
+					}
+					return;
+				}
+				if key == KeyInput::Delete && !shift {
+					if let Some(queue_id) = self.queue_selected {
+						self.perform_action(Action::QueueRemove(queue_id));
+					}
+					return;
+				}
+				if key == KeyInput::ContextMenu {
+					self.open_keyboard_context_menu();
+				}
+			}
+			MainView::Sources => {
+				if !ctrl && !alt {
+					if matches!(
+						key,
+						KeyInput::Up
+							| KeyInput::Down
+							| KeyInput::PageUp
+							| KeyInput::PageDown
+							| KeyInput::Home
+							| KeyInput::End
+					) {
+						self.move_sources_selection(key);
+						return;
+					}
+					if key == KeyInput::Enter && !shift {
+						if let Some(item) = self.sources_selected.clone() {
+							self.activate_source_item(item);
 						}
 					}
-					MainView::Sources | MainView::Settings => {}
 				}
 			}
-			KeyInput::Down | KeyInput::Up => {
-				if self.view == MainView::Explorer && !self.snapshot.explorer.entries.is_empty() {
-					let count = self.snapshot.explorer.entries.len();
-					let next = match self.explorer_selected {
-						Some(index) if key == KeyInput::Down => (index + 1).min(count - 1),
-						Some(index) => index.saturating_sub(1),
-						None => 0,
-					};
-					self.explorer_selected = Some(next);
-					self.ensure_explorer_visible(next);
+			MainView::Settings => {
+				if matches!(key, KeyInput::PageUp | KeyInput::PageDown) && !ctrl && !alt {
+					self.scroll_page(key == KeyInput::PageDown);
 				}
 			}
-			KeyInput::PageUp | KeyInput::PageDown => {
-				self.scroll_page(key == KeyInput::PageDown);
+		}
+	}
+
+	fn handle_clear_queue_confirm_key(&mut self, key: &KeyInput) {
+		match key {
+			KeyInput::Left | KeyInput::Right => {
+				self.clear_queue_confirm_confirm = !self.clear_queue_confirm_confirm;
 			}
-			KeyInput::Backspace if self.view == MainView::Explorer && !ctrl => {
-				self.pending_explorer_reveal = None;
-				self.engine.send(Command::GoBack);
+			KeyInput::Enter => {
+				if self.clear_queue_confirm_confirm {
+					self.perform_action(Action::ConfirmClearQueue);
+				} else {
+					self.perform_action(Action::DismissClearQueue);
+				}
+			}
+			KeyInput::Escape => {
+				self.begin_back_target(BackTarget::ClearQueueConfirm);
 			}
 			_ => {}
+		}
+	}
+
+	fn handle_menu_key(&mut self, key: &KeyInput) {
+		if self.context_menu.is_some() {
+			let mut action = None;
+			let mut dismiss = false;
+			if let Some(menu) = self.context_menu.as_mut() {
+				match key {
+					KeyInput::Up => menu.selected = (menu.selected + 2) % 3,
+					KeyInput::Down => menu.selected = (menu.selected + 1) % 3,
+					KeyInput::Enter => {
+						action = Some(match menu.selected {
+							0 => Action::ContextPlayNow,
+							1 => Action::ContextPlayNext,
+							_ => Action::ContextAddToQueue,
+						});
+					}
+					KeyInput::Escape => dismiss = true,
+					_ => {}
+				}
+			}
+			if let Some(action) = action {
+				self.perform_action(action);
+			} else if dismiss {
+				self.begin_back_target(BackTarget::ContextMenu);
+			}
+			return;
+		}
+		let Some(menu) = self.queue_menu.as_mut() else {
+			return;
+		};
+		let reveal_enabled = (
+			self
+			.snapshot
+			.queue
+			.items
+			.iter()
+			.find(|entry| entry.id == menu.queue_id)
+			.is_some_and(|entry| entry.track.explorer_location(&self.snapshot.settings).is_ok())
+		);
+		let mut action = None;
+		let mut dismiss = false;
+		match key {
+			KeyInput::Up | KeyInput::Down => menu.selected = 1 - menu.selected.min(1),
+			KeyInput::Enter => {
+				if menu.selected == 0 && reveal_enabled {
+					action = Some(Action::QueueReveal(menu.queue_id));
+				} else if menu.selected == 1 {
+					action = Some(Action::QueueRemove(menu.queue_id));
+				}
+			}
+			KeyInput::Escape => dismiss = true,
+			_ => {}
+		}
+		if let Some(action) = action {
+			self.perform_action(action);
+		} else if dismiss {
+			self.begin_back_target(BackTarget::QueueMenu);
+		}
+	}
+
+	fn adjust_volume(&mut self, delta: f32) {
+		let volume = (self.snapshot.playback.volume + delta).clamp(0.0, 1.0);
+		self.engine.send(Command::SetVolume { volume });
+	}
+
+	fn seek_relative(&mut self, delta_ms: i64) {
+		let duration = self.snapshot.playback.duration_ms;
+		if duration == 0 {
+			return;
+		}
+		let mut position = self.snapshot.playback.position_ms;
+		if self.snapshot.playback.status == PlaybackStatus::Playing {
+			let elapsed = (
+				Instant::now()
+				. duration_since(self.snapshot_received_at)
+				. as_millis() as u64
+			);
+			position = position.saturating_add(elapsed).min(duration);
+		}
+		let target = (
+			(position as i128 + delta_ms as i128).clamp(0, duration as i128) as u64
+		);
+		self.engine.send(Command::Seek { position_ms: target });
+	}
+
+	fn toggle_focus_zone(&mut self) {
+		match self.focus_zone {
+			FocusZone::Main => {
+				self.focus_zone = FocusZone::Sidebar;
+				self.ensure_sidebar_selection();
+			}
+			FocusZone::Sidebar => {
+				self.focus_zone = FocusZone::Main;
+			}
+		}
+	}
+
+	fn ensure_sidebar_selection(&mut self) {
+		let items = sidebar_items(&self.snapshot);
+		if self.sidebar_selected.as_ref().is_none_or(|item| !items.contains(item)) {
+			self.sidebar_selected = self.default_sidebar_selection(&items);
+		}
+		self.ensure_sidebar_selected_visible();
+	}
+
+	fn default_sidebar_selection(&self, items: &[SidebarItem]) -> Option<SidebarItem> {
+		let preferred = match self.view {
+			MainView::Queue => Some(SidebarItem::Queue),
+			MainView::Settings => Some(SidebarItem::Settings),
+			MainView::Sources => self.sources_selected.clone(),
+			MainView::Explorer => {
+				let location = self.snapshot.explorer.location.as_ref()?;
+				if let Some(id) = location.local_root_id() {
+					Some(SidebarItem::Local(id.to_string()))
+				} else if let Some(id) = location.saf_root_id() {
+					Some(SidebarItem::Saf(id.to_string()))
+				} else {
+					location.webdav_server_id().map(|id| SidebarItem::Remote(id.to_string()))
+				}
+			}
+		};
+		preferred
+		. filter(|item| items.contains(item))
+		. or_else(|| items.first().cloned())
+	}
+
+	fn ensure_sidebar_selected_visible(&mut self) {
+		let Some(selected) = self.sidebar_selected.as_ref() else {
+			return;
+		};
+		if !matches!(
+			selected,
+			SidebarItem::Local(_) | SidebarItem::Saf(_) | SidebarItem::Remote(_)
+		) {
+			return;
+		}
+		let Some(rect) = (
+			self
+			. sidebar_item_rects
+			. iter()
+			.find(|(item, _)| item == selected)
+			.map(|(_, rect)| *rect)
+		) else {
+			return;
+		};
+		let viewport = self.sidebar_viewport;
+		if viewport.h <= 0.0 {
+			return;
+		}
+		let delta = if rect.y < viewport.y {
+			rect.y - viewport.y
+		} else if rect.bottom() > viewport.bottom() {
+			rect.bottom() - viewport.bottom()
+		} else {
+			0.0
+		};
+		self.sidebar_scroll = (
+			self.sidebar_scroll + delta
+		).clamp(0.0, self.sidebar_max_scroll.max(0.0));
+	}
+
+	fn move_sidebar_selection(&mut self, key: KeyInput) {
+		let items = sidebar_items(&self.snapshot);
+		if items.is_empty() {
+			self.sidebar_selected = None;
+			return;
+		}
+		let current = self
+		. sidebar_selected
+		. as_ref()
+		. and_then(|selected| items.iter().position(|item| item == selected));
+		let page = ((self.sidebar_viewport.h / 36.0).floor() as usize).max(1);
+		let Some(next) = list_navigation(current, items.len(), &key, page) else {
+			return;
+		};
+		self.sidebar_selected = Some(items[next].clone());
+		self.ensure_sidebar_selected_visible();
+	}
+
+	fn activate_sidebar_item(&mut self, item: SidebarItem) {
+		let action = match item {
+			SidebarItem::Queue => Action::ShowQueue,
+			SidebarItem::Local(root_id) => Action::OpenLocalRoot { root_id },
+			SidebarItem::Saf(root_id) => Action::OpenSafRoot { root_id },
+			SidebarItem::Remote(server_id) => Action::OpenRemote { server_id },
+			SidebarItem::Settings => Action::ShowSettings { tab: self.settings_tab },
+		};
+		self.perform_action(action);
+	}
+
+	fn move_sources_selection(&mut self, key: KeyInput) {
+		let items = source_items(&self.snapshot);
+		if items.is_empty() {
+			self.sources_selected = None;
+			return;
+		}
+		let current = self
+		. sources_selected
+		. as_ref()
+		. and_then(|selected| items.iter().position(|item| item == selected));
+		let page = ((self.sources_viewport.h / 62.0).floor() as usize).max(1);
+		let Some(next) = list_navigation(current, items.len(), &key, page) else {
+			return;
+		};
+		self.sources_selected = Some(items[next].clone());
+		self.ensure_sources_selected_visible();
+	}
+
+	fn ensure_sources_selected_visible(&mut self) {
+		let Some(selected) = self.sources_selected.as_ref() else {
+			return;
+		};
+		let Some(rect) = (
+			self
+			. sources_item_rects
+			.iter()
+			.find(|(item, _)| item == selected)
+			.map(|(_, rect)| *rect)
+		) else {
+			return;
+		};
+		let viewport = self.sources_viewport;
+		if viewport.h <= 0.0 {
+			return;
+		}
+		let delta = if rect.y < viewport.y {
+			rect.y - viewport.y
+		} else if rect.bottom() > viewport.bottom() {
+			rect.bottom() - viewport.bottom()
+		} else {
+			0.0
+		};
+		self.sources_scroll = (
+			self.sources_scroll + delta
+		).clamp(0.0, self.sources_max_scroll.max(0.0));
+	}
+
+	fn activate_source_item(&mut self, item: SidebarItem) {
+		match item {
+			SidebarItem::Local(root_id) => {
+				self.perform_action(Action::OpenLocalRoot { root_id });
+			}
+			SidebarItem::Saf(root_id) => {
+				self.perform_action(Action::OpenSafRoot { root_id });
+			}
+			SidebarItem::Remote(server_id) => {
+				self.perform_action(Action::OpenRemote { server_id });
+			}
+			SidebarItem::Queue | SidebarItem::Settings => {}
+		}
+	}
+
+	fn move_explorer_selection(&mut self, key: KeyInput) {
+		let len = self.snapshot.explorer.entries.len();
+		if len == 0 {
+			self.explorer_selected = None;
+			return;
+		}
+		let page = (
+			(self.explorer_list_rect.h / views::EXPLORER_ROW_HEIGHT).floor() as usize
+		).max(1);
+		let Some(next) = list_navigation(self.explorer_selected, len, &key, page) else {
+			return;
+		};
+		self.explorer_selected = Some(next);
+		self.ensure_explorer_visible(next);
+	}
+
+	fn move_queue_selection(&mut self, key: KeyInput) {
+		let len = self.snapshot.queue.items.len();
+		if len == 0 {
+			self.queue_selected = None;
+			return;
+		}
+		let current = self
+		. queue_selected
+		. and_then(|selected| {
+			self.snapshot.queue.items.iter().position(|entry| entry.id == selected)
+		});
+		let viewport_height = (
+			self
+			.scroll_area_for_target(ScrollTarget::Queue)
+			.map_or(0.0, |area| area.rect.h)
+		);
+		let page = ((viewport_height / views::QUEUE_ROW_HEIGHT).floor() as usize).max(1);
+		let Some(next) = list_navigation(current, len, &key, page) else {
+			return;
+		};
+		self.queue_selected = Some(self.snapshot.queue.items[next].id);
+		self.ensure_queue_visible(next);
+	}
+
+	fn ensure_queue_visible(&mut self, index: usize) {
+		let Some(area) = self.scroll_area_for_target(ScrollTarget::Queue) else {
+			return;
+		};
+		let top = index as f32 * views::QUEUE_ROW_HEIGHT;
+		let bottom = top + views::QUEUE_ROW_HEIGHT;
+		if top < self.queue_scroll {
+			self.queue_scroll = top;
+		} else if bottom > self.queue_scroll + area.rect.h {
+			self.queue_scroll = bottom - area.rect.h;
+		}
+		self.queue_scroll = self.queue_scroll.clamp(0.0, area.max_scroll.max(0.0));
+	}
+
+	fn reorder_selected_queue(&mut self, up: bool) {
+		let Some(queue_id) = self.queue_selected else {
+			return;
+		};
+		let Some(index) = (
+			self
+			.snapshot
+			.queue
+			.items
+			.iter()
+			.position(|entry| entry.id == queue_id)
+		) else {
+			return;
+		};
+		let target = if up {
+			index.checked_sub(1)
+		} else if index + 1 < self.snapshot.queue.items.len() {
+			Some(index + 1)
+		} else {
+			None
+		};
+		let Some(to_index) = target else {
+			return;
+		};
+		self.engine.send(Command::MoveQueueItem { queue_id, to_index });
+	}
+
+	fn open_keyboard_context_menu(&mut self) {
+		if self.focus_zone != FocusZone::Main {
+			return;
+		}
+		match self.view {
+			MainView::Explorer => {
+				let len = self.snapshot.explorer.entries.len();
+				if len == 0 {
+					return;
+				}
+				let index = self.explorer_selected.unwrap_or(0).min(len - 1);
+				self.explorer_selected = Some(index);
+				self.ensure_explorer_visible(index);
+				let Some(track) = (
+					self
+					.snapshot
+					.explorer
+					.entries
+					.get(index)
+					.and_then(|entry| entry.track.clone())
+				) else {
+					return;
+				};
+				let x = self.layout.main.x + 64.0;
+				let y = (
+					self.explorer_list_rect.y - self.explorer_scroll
+					+ index as f32 * views::EXPLORER_ROW_HEIGHT + 8.0
+				).clamp(8.0, self.layout.height - 200.0);
+				self.context_menu = Some(ContextMenu { x, y, track, selected: 0 });
+				self.queue_menu = None;
+			}
+			MainView::Queue => {
+				let len = self.snapshot.queue.items.len();
+				if len == 0 {
+					return;
+				}
+				let selected = self
+				. queue_selected
+				. and_then(|id| {
+					self.snapshot.queue.items.iter().position(|entry| entry.id == id)
+				})
+				.unwrap_or_else(|| {
+					self.snapshot.queue.current_index.unwrap_or(0).min(len - 1)
+				});
+				let (queue_id, menu_selected) = {
+					let entry = &self.snapshot.queue.items[selected];
+					let menu_selected = if (
+						entry.track.explorer_location(&self.snapshot.settings).is_ok()
+					) {
+						0
+					} else {
+						1
+					};
+					(entry.id, menu_selected)
+				};
+				self.queue_selected = Some(queue_id);
+				self.ensure_queue_visible(selected);
+				let Some(geometry) = self.queue_geometry else {
+					return;
+				};
+				let x = self.layout.main.x + 64.0;
+				let y = (
+					geometry.rows_top - self.queue_scroll
+					+ selected as f32 * geometry.row_height + 8.0
+				).clamp(8.0, self.layout.height - 160.0);
+				self.queue_menu = Some(QueueMenu {
+					x,
+					y,
+					queue_id,
+					selected: menu_selected,
+				});
+				self.context_menu = None;
+			}
+			MainView::Sources | MainView::Settings => {}
 		}
 	}
 
@@ -3178,9 +3933,14 @@ impl Ui {
 
 	fn perform_action(&mut self, action: Action) {
 		match action {
-			Action::ShowQueue => self.navigate_main_tab(MainView::Queue, None),
+			Action::ShowQueue => {
+				self.sidebar_selected = Some(SidebarItem::Queue);
+				self.navigate_main_tab(MainView::Queue, None);
+			}
 			Action::ShowSources => self.navigate_main_tab(MainView::Sources, None),
 			Action::OpenSafRoot { root_id } => {
+				self.sidebar_selected = Some(SidebarItem::Saf(root_id.clone()));
+				self.sources_selected = Some(SidebarItem::Saf(root_id.clone()));
 				self.begin_forward_navigation(
 					Some(Command::OpenSource(ExplorerLocation::Saf {
 						root_id,
@@ -3201,6 +3961,8 @@ impl Ui {
 				self.engine.send(Command::RemoveSafRoot { id });
 			}
 			Action::OpenLocalRoot { root_id } => {
+				self.sidebar_selected = Some(SidebarItem::Local(root_id.clone()));
+				self.sources_selected = Some(SidebarItem::Local(root_id.clone()));
 				self.begin_forward_navigation(
 					Some(Command::OpenSource(ExplorerLocation::Local {
 						root_id,
@@ -3212,6 +3974,8 @@ impl Ui {
 				);
 			}
 			Action::OpenRemote { server_id } => {
+				self.sidebar_selected = Some(SidebarItem::Remote(server_id.clone()));
+				self.sources_selected = Some(SidebarItem::Remote(server_id.clone()));
 				let Some(remote) = (
 					self
 					. snapshot
@@ -3239,6 +4003,7 @@ impl Ui {
 				);
 			}
 			Action::ShowSettings { tab } => {
+				self.sidebar_selected = Some(SidebarItem::Settings);
 				self.navigate_main_tab(MainView::Settings, Some(tab));
 			}
 			Action::SidebarAddLocal => {
@@ -3316,6 +4081,7 @@ impl Ui {
 						x: self.pointer.0,
 						y: self.pointer.1,
 						track,
+						selected: 0,
 					});
 				}
 			}
@@ -3426,6 +4192,7 @@ impl Ui {
 						x: self.pointer.0,
 						y: self.pointer.1,
 						queue_id,
+						selected: 0,
 					});
 					self.last_click = None;
 				}
@@ -3444,6 +4211,7 @@ impl Ui {
 			Action::ClearQueue => {
 				if clear_queue_prompt(&self.snapshot).is_some() {
 					self.clear_queue_confirm = true;
+					self.clear_queue_confirm_confirm = false;
 					self.context_menu = None;
 					self.queue_menu = None;
 					self.focused = None;
@@ -3452,11 +4220,13 @@ impl Ui {
 			Action::ConfirmClearQueue => {
 				if self.clear_queue_confirm {
 					self.clear_queue_confirm = false;
+					self.clear_queue_confirm_confirm = false;
 					self.engine.send(Command::ClearQueue);
 				}
 			}
 			Action::DismissClearQueue => {
 				self.clear_queue_confirm = false;
+				self.clear_queue_confirm_confirm = false;
 			}
 			Action::TransportPlayPause => {
 				self.engine.send(Command::PlayPause);
@@ -3574,6 +4344,9 @@ impl Ui {
 			}
 			Action::DismissNotice(id) => {
 				self.engine.send(Command::DismissNotice { id });
+			}
+			Action::DismissShortcuts => {
+				self.shortcuts_open = false;
 			}
 			Action::WelcomeAddFolder => {
 				self.open_settings(SettingsTab::Folders);
@@ -4085,6 +4858,23 @@ mod tests {
 		assert_eq!(byte_to_utf16(text, 7), 5);
 		assert_eq!(byte_to_utf16(text, text.len()), 5);
 		assert_eq!(utf16_to_byte(text, 99), text.len());
+	}
+
+	#[test]
+	fn list_navigation_is_shared_by_sidebar_sources_explorer_and_queue() {
+		assert_eq!(list_navigation(None, 6, &KeyInput::Down, 3), Some(0));
+		assert_eq!(list_navigation(None, 6, &KeyInput::Up, 3), Some(5));
+		assert_eq!(list_navigation(None, 6, &KeyInput::PageDown, 3), Some(0));
+		assert_eq!(list_navigation(None, 6, &KeyInput::PageUp, 3), Some(5));
+		assert_eq!(list_navigation(Some(1), 6, &KeyInput::Down, 3), Some(2));
+		assert_eq!(list_navigation(Some(1), 6, &KeyInput::Up, 3), Some(0));
+		assert_eq!(list_navigation(Some(1), 6, &KeyInput::PageDown, 3), Some(4));
+		assert_eq!(list_navigation(Some(4), 6, &KeyInput::PageUp, 3), Some(1));
+		assert_eq!(list_navigation(Some(4), 6, &KeyInput::PageDown, 3), Some(5));
+		assert_eq!(list_navigation(Some(1), 6, &KeyInput::PageUp, 3), Some(0));
+		assert_eq!(list_navigation(Some(3), 6, &KeyInput::Home, 3), Some(0));
+		assert_eq!(list_navigation(Some(1), 6, &KeyInput::End, 3), Some(5));
+		assert_eq!(list_navigation(Some(0), 0, &KeyInput::Down, 3), None);
 	}
 
 	#[test]

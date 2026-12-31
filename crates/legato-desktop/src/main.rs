@@ -565,6 +565,9 @@ impl App {
 			Key::Named(NamedKey::End) => Some(KeyInput::End),
 			Key::Named(NamedKey::PageUp) => Some(KeyInput::PageUp),
 			Key::Named(NamedKey::PageDown) => Some(KeyInput::PageDown),
+			Key::Named(NamedKey::F1) => Some(KeyInput::F1),
+			Key::Named(NamedKey::F5) => Some(KeyInput::F5),
+			Key::Named(NamedKey::ContextMenu) => Some(KeyInput::ContextMenu),
 			Key::Character(text) if text == " " => Some(KeyInput::Space),
 			Key::Character(text) => Some(KeyInput::Character(text.to_string())),
 			_ => None,
@@ -576,6 +579,7 @@ impl App {
 			key,
 			ctrl: self.modifiers.control_key(),
 			shift: self.modifiers.shift_key(),
+			alt: self.modifiers.alt_key(),
 			repeat: event.repeat,
 		});
 	}

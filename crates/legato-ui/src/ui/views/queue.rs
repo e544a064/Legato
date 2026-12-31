@@ -10,6 +10,7 @@ use crate::ui::{
 	ActiveInteraction,
 	BackTarget,
 	CursorKind,
+	FocusZone,
 	Layout,
 	QueueGeometry,
 	ScrollTarget,
@@ -149,6 +150,9 @@ impl Ui {
 				self.painter.rounded_rect(row, 11.0, theme::HOVER_STRONG);
 			} else if row_hovered {
 				self.painter.rounded_rect(row, 11.0, theme::HOVER);
+			}
+			if selected && self.focus_zone == FocusZone::Main {
+				self.draw_rounded_border(row, 11.0, theme::ACCENT);
 			}
 
 			let drag_id = self.reserve_id();
@@ -474,17 +478,29 @@ impl Ui {
 		let button_y = card.bottom() - padding - button_height;
 		let confirm_x = card.right() - padding - confirm_width;
 		let cancel_x = confirm_x - button_gap - cancel_width;
+		let cancel_rect = Rect::new(cancel_x, button_y, cancel_width, button_height);
+		let confirm_rect = Rect::new(confirm_x, button_y, confirm_width, button_height);
 		self.draw_secondary_button(
-			Rect::new(cancel_x, button_y, cancel_width, button_height),
+			cancel_rect,
 			cancel_label,
 			None,
 			Some(Action::DismissClearQueue),
 		);
 		self.draw_primary_button(
-			Rect::new(confirm_x, button_y, confirm_width, button_height),
+			confirm_rect,
 			confirm_label,
 			None,
 			Action::ConfirmClearQueue,
+		);
+		let focused = if self.clear_queue_confirm_confirm {
+			confirm_rect
+		} else {
+			cancel_rect
+		};
+		self.draw_rounded_border(
+			Rect::new(focused.x - 2.0, focused.y - 2.0, focused.w + 4.0, focused.h + 4.0),
+			12.0,
+			theme::ACCENT_BRIGHT,
 		);
 		if progress > 0.0 {
 			self.painter.pop_layer();

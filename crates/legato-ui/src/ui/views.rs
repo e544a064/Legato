@@ -21,6 +21,7 @@ use super::{
 	CachedExplorerView,
 	ContextMenu,
 	CursorKind,
+	FocusZone,
 	Hotspot,
 	Layout,
 	MainView,
@@ -30,6 +31,7 @@ use super::{
 	ScrollArea,
 	ScrollTarget,
 	ScrollbarGeometry,
+	SidebarItem,
 	TextFieldMenu,
 	TooltipTarget,
 	Ui,
@@ -970,6 +972,7 @@ impl Ui {
 
 	fn draw_sidebar(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
 		let sidebar = layout.sidebar;
+		self.sidebar_item_rects.clear();
 		self.painter.rect(sidebar, theme::SIDEBAR_BG);
 		self.painter.rect(
 			Rect::new(sidebar.right() - 1.0, 0.0, 1.0, sidebar.h),
@@ -989,6 +992,11 @@ impl Ui {
 		{
 			let rect = Rect::new(row_x, nav_y, row_w, 42.0);
 			let selected = self.view == MainView::Queue;
+			let item = SidebarItem::Queue;
+			let focused = (
+				self.focus_zone == FocusZone::Sidebar
+				&& self.sidebar_selected.as_ref() == Some(&item)
+			);
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id);
 			if selected {
@@ -998,8 +1006,13 @@ impl Ui {
 					1.5,
 					theme::ACCENT,
 				);
+			} else if focused {
+				self.painter.rounded_rect(rect, 10.0, theme::HOVER_STRONG);
 			} else if hovered {
 				self.painter.rounded_rect(rect, 10.0, theme::HOVER);
+			}
+			if focused {
+				self.draw_rounded_border(rect, 10.0, theme::ACCENT);
 			}
 			let color = if selected { theme::TEXT } else { theme::TEXT_SECONDARY };
 			icons::draw(
@@ -1071,6 +1084,7 @@ impl Ui {
 					Align::Center,
 				);
 			}
+			self.sidebar_item_rects.push((item, rect));
 			self.push_hotspot(id, rect, Action::ShowQueue, CursorKind::PointingHand);
 		}
 		nav_y += 46.0;
@@ -1120,6 +1134,8 @@ impl Ui {
 		let content_height = local_height + 18.0 + remote_height + 18.0;
 		let max_scroll = (content_height - viewport.h).max(0.0);
 		self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_scroll);
+		self.sidebar_viewport = viewport;
+		self.sidebar_max_scroll = max_scroll;
 		self.add_scroll_area(viewport, ScrollTarget::Sidebar, max_scroll);
 
 		self.painter.push_clip(viewport);
@@ -1192,13 +1208,23 @@ impl Ui {
 		} else {
 			for root in roots {
 				let selected = active_local.as_deref() == Some(root.id.as_str());
+				let item = SidebarItem::Local(root.id.clone());
+				let focused = (
+					self.focus_zone == FocusZone::Sidebar
+					&& self.sidebar_selected.as_ref() == Some(&item)
+				);
 				let rect = Rect::new(12.0, y, row_w, 34.0);
 				let id = self.reserve_id();
 				let hovered = self.is_hovered(id);
 				if selected {
 					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
+				} else if focused {
+					self.painter.rounded_rect(rect, 9.0, theme::HOVER_STRONG);
 				} else if hovered {
 					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
+				}
+				if focused {
+					self.draw_rounded_border(rect, 9.0, theme::ACCENT);
 				}
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
 				icons::draw(
@@ -1219,6 +1245,7 @@ impl Ui {
 					),
 					Align::Left,
 				);
+				self.sidebar_item_rects.push((item, rect));
 				self.push_hotspot(
 					id,
 					rect,
@@ -1229,13 +1256,23 @@ impl Ui {
 			}
 			for root in saf_roots {
 				let selected = active_saf.as_deref() == Some(root.id.as_str());
+				let item = SidebarItem::Saf(root.id.clone());
+				let focused = (
+					self.focus_zone == FocusZone::Sidebar
+					&& self.sidebar_selected.as_ref() == Some(&item)
+				);
 				let rect = Rect::new(12.0, y, row_w, 34.0);
 				let id = self.reserve_id();
 				let hovered = self.is_hovered(id);
 				if selected {
 					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
+				} else if focused {
+					self.painter.rounded_rect(rect, 9.0, theme::HOVER_STRONG);
 				} else if hovered {
 					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
+				}
+				if focused {
+					self.draw_rounded_border(rect, 9.0, theme::ACCENT);
 				}
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
 				icons::draw(
@@ -1256,6 +1293,7 @@ impl Ui {
 					),
 					Align::Left,
 				);
+				self.sidebar_item_rects.push((item, rect));
 				self.push_hotspot(
 					id,
 					rect,
@@ -1302,13 +1340,23 @@ impl Ui {
 		} else {
 			for remote in remotes {
 				let selected = active_remote.as_deref() == Some(remote.id.as_str());
+				let item = SidebarItem::Remote(remote.id.clone());
+				let focused = (
+					self.focus_zone == FocusZone::Sidebar
+					&& self.sidebar_selected.as_ref() == Some(&item)
+				);
 				let rect = Rect::new(12.0, y, row_w, 34.0);
 				let id = self.reserve_id();
 				let hovered = self.is_hovered(id);
 				if selected {
 					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
+				} else if focused {
+					self.painter.rounded_rect(rect, 9.0, theme::HOVER_STRONG);
 				} else if hovered {
 					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
+				}
+				if focused {
+					self.draw_rounded_border(rect, 9.0, theme::ACCENT);
 				}
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
 				icons::draw(
@@ -1329,6 +1377,7 @@ impl Ui {
 					),
 					Align::Left,
 				);
+				self.sidebar_item_rects.push((item, rect));
 				self.push_hotspot(
 					id,
 					rect,
@@ -1360,12 +1409,22 @@ impl Ui {
 		{
 			let rect = Rect::new(row_x, settings_separator_y + 8.0, row_w, 36.0);
 			let selected = self.view == MainView::Settings;
+			let item = SidebarItem::Settings;
+			let focused = (
+				self.focus_zone == FocusZone::Sidebar
+				&& self.sidebar_selected.as_ref() == Some(&item)
+			);
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id);
 			if selected {
 				self.painter.rounded_rect(rect, 10.0, theme::ACCENT_SOFT);
+			} else if focused {
+				self.painter.rounded_rect(rect, 10.0, theme::HOVER_STRONG);
 			} else if hovered {
 				self.painter.rounded_rect(rect, 10.0, theme::HOVER);
+			}
+			if focused {
+				self.draw_rounded_border(rect, 10.0, theme::ACCENT);
 			}
 			let color = if selected { theme::TEXT } else { theme::TEXT_SECONDARY };
 			icons::draw(
@@ -1382,6 +1441,7 @@ impl Ui {
 				style(14.0, if selected { w600() } else { w500() }, color),
 				Align::Left,
 			);
+			self.sidebar_item_rects.push((item, rect));
 			self.push_hotspot(
 				id,
 				rect,
@@ -1462,7 +1522,7 @@ impl Ui {
 		snapshot: &Arc<AppSnapshot>,
 		now: Instant,
 	) -> Vec<Rect> {
-		if self.clear_queue_confirm {
+		if self.shortcuts_open || self.clear_queue_confirm {
 			return vec![Rect::new(0.0, 0.0, layout.width, layout.height)];
 		}
 		let mut occluders = Vec::new();
@@ -1505,6 +1565,7 @@ impl Ui {
 			|| self.context_menu.is_some()
 			|| self.queue_menu.is_some()
 			|| self.clear_queue_confirm
+			|| self.shortcuts_open
 			|| !self.tooltip_visible(now)
 		) {
 			return None;
@@ -1605,10 +1666,12 @@ impl Ui {
 		action: Action,
 		tone: MenuRowTone,
 		enabled: bool,
+		selected: bool,
 	) {
 		let id = self.reserve_id();
 		let hovered = enabled && self.is_hovered(id);
-		if hovered {
+		let highlighted = enabled && (hovered || selected);
+		if highlighted {
 			let fill = if tone == MenuRowTone::Danger {
 				theme::DANGER_SOFT
 			} else {
@@ -1622,7 +1685,7 @@ impl Ui {
 			theme::DANGER
 		} else if tone == MenuRowTone::Accent {
 			theme::ACCENT_BRIGHT
-		} else if hovered {
+		} else if highlighted {
 			theme::TEXT
 		} else {
 			theme::TEXT_SECONDARY
@@ -1652,7 +1715,112 @@ impl Ui {
 		}
 	}
 
+	fn draw_shortcuts_overlay(&mut self, layout: &Layout) {
+		self.add_hotspot(
+			Rect::new(0.0, 0.0, layout.width, layout.height),
+			Action::DismissShortcuts,
+			CursorKind::Default,
+		);
+		self.painter.rect(
+			Rect::new(0.0, 0.0, layout.width, layout.height),
+			Color::alpha(0x000000, 0.62),
+		);
+		let left: &[(&str, &str)] = &[
+			("Playback", ""),
+			("Space", "Play / pause"),
+			("Ctrl+← / Ctrl+→", "Previous / next track"),
+			("Shift+← / Shift+→", "Seek 5 seconds"),
+			("Ctrl+↑ / Ctrl+↓", "Volume"),
+			("M / S / R", "Mute / shuffle / repeat"),
+			("", ""),
+			("Navigation", ""),
+			("Tab", "Switch sidebar / main content"),
+			("↑ / ↓", "Select item"),
+			("Page Up / Page Down", "Move one visible page"),
+			("Home / End", "First / last item"),
+			("Enter", "Activate selected item"),
+			("Esc", "Close menu, dialog or help"),
+		];
+		let right: &[(&str, &str)] = &[
+			("Explorer", ""),
+			("Backspace", "Parent folder"),
+			("Alt+← / Alt+→", "Back / forward history"),
+			("F5", "Refresh"),
+			("Menu", "Item actions"),
+			("", ""),
+			("Queue", ""),
+			("Delete", "Remove selected item"),
+			("Shift+↑ / Shift+↓", "Reorder selected item"),
+			("Menu", "Item actions"),
+			("", ""),
+			("Help", ""),
+			("? or F1", "Show or close this help"),
+		];
+		let columns = [left, right];
+		let width = 780.0_f32.min(layout.width - 48.0).max(520.0);
+		let padding = 28.0;
+		let title_height = 32.0;
+		let row_height = 23.0;
+		let max_rows = columns
+		. iter()
+		.map(|column| column.len())
+		.max()
+		.unwrap_or(0) as f32;
+		let height = padding * 2.0 + title_height + max_rows * row_height;
+		let panel = Rect::new(
+			(layout.width - width) * 0.5,
+			((layout.height - height) * 0.5).max(12.0),
+			width,
+			height,
+		);
+		self.painter.shadow(panel, 18.0);
+		self.painter.rounded_rect(panel, 16.0, theme::ELEVATED);
+		self.draw_rounded_border(panel, 16.0, theme::BORDER);
+		self.painter.text_in(
+			Rect::new(panel.x + padding, panel.y + 20.0, panel.w - padding * 2.0, 28.0),
+			"Keyboard shortcuts",
+			style(19.0, w700(), theme::TEXT),
+			Align::Left,
+		);
+		let column_gap = 28.0;
+		let column_width = (width - padding * 2.0 - column_gap) * 0.5;
+		for (column_index, column) in columns.iter().enumerate() {
+			let x = panel.x + padding + column_index as f32 * (column_width + column_gap);
+			let mut y = panel.y + padding + title_height;
+			for (key, description) in column.iter() {
+				if description.is_empty() {
+					if !key.is_empty() {
+						self.painter.text_in(
+							Rect::new(x, y + 3.0, column_width, 18.0),
+							key,
+							style(10.5, w600(), theme::TEXT_MUTED),
+							Align::Left,
+						);
+					}
+				} else {
+					self.painter.text_in(
+						Rect::new(x, y, 150.0, 20.0),
+						key,
+						style(11.5, w600(), theme::TEXT),
+						Align::Left,
+					);
+					self.painter.text_in(
+						Rect::new(x + 150.0, y, column_width - 150.0, 20.0),
+						description,
+						style(12.0, w400(), theme::TEXT_SECONDARY),
+						Align::Left,
+					);
+				}
+				y += row_height;
+			}
+		}
+	}
+
 	fn draw_overlays(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>, now: Instant) {
+		if self.shortcuts_open {
+			self.draw_shortcuts_overlay(layout);
+			return;
+		}
 		if self.clear_queue_confirm {
 			self.draw_clear_queue_dialog(layout, snapshot);
 			return;
@@ -1821,7 +1989,15 @@ impl Ui {
 				rect.w - 12.0,
 				item_height - 2.0,
 			);
-			self.draw_popup_row(item_rect, label, Some(icon), action, tone, true);
+			self.draw_popup_row(
+				item_rect,
+				label,
+				Some(icon),
+				action,
+				tone,
+				true,
+				menu.selected == index,
+			);
 		}
 	}
 
@@ -1873,7 +2049,15 @@ impl Ui {
 				rect.w - 12.0,
 				item_height - 2.0,
 			);
-			self.draw_popup_row(item_rect, label, Some(icon), action, tone, enabled);
+			self.draw_popup_row(
+				item_rect,
+				label,
+				Some(icon),
+				action,
+				tone,
+				enabled,
+				menu.selected == index,
+			);
 		}
 	}
 
@@ -1896,7 +2080,7 @@ impl Ui {
 				item_height - 2.0,
 			);
 			let tone = if is_primary { MenuRowTone::Accent } else { MenuRowTone::Normal };
-			self.draw_popup_row(item_rect, label, None, action, tone, true);
+			self.draw_popup_row(item_rect, label, None, action, tone, true, false);
 		}
 	}
 }
