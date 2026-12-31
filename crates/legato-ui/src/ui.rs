@@ -599,6 +599,18 @@ fn source_items(snapshot: &AppSnapshot) -> Vec<SidebarItem> {
 	items
 }
 
+fn action_focuses_main_content(action: &Action) -> bool {
+	matches!(
+		action,
+		Action::ShowQueue
+			| Action::ShowSources
+			| Action::OpenLocalRoot { .. }
+			| Action::OpenSafRoot { .. }
+			| Action::OpenRemote { .. }
+			| Action::ShowSettings { .. }
+	)
+}
+
 fn list_navigation(
 	current: Option<usize>,
 	len: usize,
@@ -3932,6 +3944,9 @@ impl Ui {
 	}
 
 	fn perform_action(&mut self, action: Action) {
+		if action_focuses_main_content(&action) {
+			self.focus_zone = FocusZone::Main;
+		}
 		match action {
 			Action::ShowQueue => {
 				self.sidebar_selected = Some(SidebarItem::Queue);
@@ -4858,6 +4873,29 @@ mod tests {
 		assert_eq!(byte_to_utf16(text, 7), 5);
 		assert_eq!(byte_to_utf16(text, text.len()), 5);
 		assert_eq!(utf16_to_byte(text, 99), text.len());
+	}
+
+	#[test]
+	fn primary_sidebar_actions_focus_main_content() {
+		assert!(action_focuses_main_content(&Action::ShowQueue));
+		assert!(action_focuses_main_content(&Action::ShowSources));
+		assert!(action_focuses_main_content(&Action::OpenLocalRoot {
+			root_id: "local".to_string(),
+		}));
+		assert!(action_focuses_main_content(&Action::OpenSafRoot {
+			root_id: "saf".to_string(),
+		}));
+		assert!(action_focuses_main_content(&Action::OpenRemote {
+			server_id: "remote".to_string(),
+		}));
+		assert!(action_focuses_main_content(&Action::ShowSettings {
+			tab: SettingsTab::Folders,
+		}));
+		assert!(!action_focuses_main_content(&Action::SidebarAddLocal));
+		assert!(!action_focuses_main_content(&Action::SidebarAddRemote));
+		assert!(!action_focuses_main_content(&Action::SettingsTab(
+			SettingsTab::Audio,
+		)));
 	}
 
 	#[test]
