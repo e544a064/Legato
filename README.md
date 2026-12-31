@@ -189,6 +189,14 @@ packaging/linux/build-appimage.sh \
 
 The script downloads pinned `linuxdeploy`, `appimagetool` and GTK plugin copies into `target/appimage-tools` and verifies their checksums. Override that location with `LEGATO_APPIMAGE_TOOLS_DIR` if needed.
 
+### PortMaster POC (RG34XX)
+
+The manual **PortMaster POC** workflow builds an experimental aarch64 package without tray, GTK, or desktop dialog dependencies. It produces the `legato-portmaster-poc` artifact containing `Legato.zip` for manual testing.
+
+Extract the archive into `/roms/ports/` so that `/roms/ports/Legato.sh` and `/roms/ports/legato/` exist, then launch **Legato** from the Ports menu. The launcher seeds a persistent data folder under `/roms/ports/legato/data/`, presets `/roms/music` as the Music source on first launch, starts `gptokeyb`, and writes logs to `/roms/ports/legato/data/legato.log`.
+
+Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), X = Menu key, Y = cycle repeat, Start = play/pause, Select = Tab, L = Ctrl, R = Shift, and L+R+Start exits Legato.
+
 ### Android build
 
 The Android project lives in `android/` and builds the `legato-android` Rust library through Gradle. It needs JDK 17, Android SDK 35, NDK 27, Rust Android targets and `cargo-ndk`.

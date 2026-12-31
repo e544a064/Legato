@@ -1,0 +1,15 @@
+{
+  "local_roots": [
+    {
+      "id": "roms-music",
+      "name": "Music",
+      "path": "/roms/music"
+    }
+  ],
+  "remotes": [],
+  "output_device": null,
+  "cache_limit_mb": 1024,
+  "cache_dir": null,
+  "loudness_normalization": true,
+  "saf_roots": []
+}

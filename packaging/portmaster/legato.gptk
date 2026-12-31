@@ -1,0 +1,27 @@
+deadzone_mode = axial
+deadzone = 1000
+deadzone_scale = 7
+deadzone_delay = 16
+
+a = enter
+b = backspace
+x = menu
+y = r
+start = space
+select = tab
+l1 = leftctrl
+r1 = leftshift
+
+up = up
+down = down
+left = left
+right = right
+
+left_analog_up = up
+left_analog_up = repeat
+left_analog_down = down
+left_analog_down = repeat
+left_analog_left = left
+left_analog_left = repeat
+left_analog_right = right
+left_analog_right = repeat

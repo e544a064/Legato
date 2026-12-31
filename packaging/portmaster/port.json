@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "name": "Legato.zip",
+  "items": [
+    "Legato.sh",
+    "legato/"
+  ],
+  "items_opt": null,
+  "attr": {
+    "title": "Legato",
+    "desc": "A cross-platform music player",
+    "inst": "Put music in /roms/music before launching. Controls: A Enter, B Backspace, X Menu, Y Repeat, Start Play/Pause, Select Tab, L Ctrl, R Shift, L+R+Start Exit.",
+    "genres": [
+      "music"
+    ],
+    "porter": [
+      "Legato contributors"
+    ],
+    "image": {},
+    "rtr": true,
+    "runtime": null,
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ]
+  }
+}

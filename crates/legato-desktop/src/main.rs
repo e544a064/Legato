@@ -1,6 +1,7 @@
 #![allow(unused_parens)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "desktop")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,16 +12,20 @@ use legato_engine::{EngineConfig, EngineHandle};
 use legato_ui::{
 	CursorKind,
 	KeyInput,
-	PlatformRequest,
 	Ui,
 	UiInput,
 	UiLayout,
 	UiMouseButton,
+	WINDOW_TITLE,
+};
+#[cfg(feature = "desktop")]
+use legato_ui::PlatformRequest;
+#[cfg(not(feature = "portmaster"))]
+use legato_ui::{
 	DEFAULT_WINDOW_HEIGHT,
 	DEFAULT_WINDOW_WIDTH,
 	MIN_WINDOW_HEIGHT,
 	MIN_WINDOW_WIDTH,
-	WINDOW_TITLE,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -29,7 +34,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
+#[cfg(feature = "desktop")]
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+#[cfg(feature = "desktop")]
 use tray_icon::{
 	Icon as TrayIconGlyph,
 	MouseButton as TrayMouseButton,
@@ -41,9 +48,13 @@ use tray_icon::{
 
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../resources/icon-256.rgba");
 const WINDOW_ICON_SIZE: u32 = 256;
+#[cfg(feature = "desktop")]
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../resources/icon-tray.rgba");
+#[cfg(feature = "desktop")]
 const TRAY_ICON_SIZE: u32 = 32;
+#[cfg(feature = "desktop")]
 const TRAY_SHOW_ID: &str = "legato.show";
+#[cfg(feature = "desktop")]
 const TRAY_QUIT_ID: &str = "legato.quit";
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -61,12 +72,18 @@ fn window_icon() -> Option<Icon> {
 
 enum UserEvent {
 	Snapshot(Arc<AppSnapshot>),
+	#[cfg(feature = "desktop")]
 	Tray(TrayIconEvent),
+	#[cfg(feature = "desktop")]
 	Menu(MenuEvent),
+	#[cfg(feature = "desktop")]
 	FolderPicked(Option<PathBuf>),
+	#[cfg(feature = "portmaster")]
+	Quit,
 	ShowWindow,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrayMenuAction {
 	Show,
@@ -74,6 +91,7 @@ enum TrayMenuAction {
 	Ignore,
 }
 
+#[cfg(feature = "desktop")]
 fn tray_click_opens_window(
 	button: TrayMouseButton,
 	button_state: TrayMouseButtonState,
@@ -82,10 +100,12 @@ fn tray_click_opens_window(
 	&& matches!(button_state, TrayMouseButtonState::Up)
 }
 
+#[cfg(feature = "desktop")]
 fn tray_double_click_opens_window(button: TrayMouseButton) -> bool {
 	matches!(button, TrayMouseButton::Left)
 }
 
+#[cfg(feature = "desktop")]
 fn tray_menu_action(
 	event: &MenuEvent,
 	show_id: Option<&MenuId>,
@@ -117,10 +137,14 @@ struct App {
 	modifiers: ModifiersState,
 	last_cursor_icon: Option<CursorIcon>,
 	clipboard: Option<arboard::Clipboard>,
+	#[cfg(feature = "desktop")]
 	tray_icon: Option<TrayIcon>,
+	#[cfg(feature = "desktop")]
 	tray_show_id: Option<MenuId>,
+	#[cfg(feature = "desktop")]
 	tray_quit_id: Option<MenuId>,
 	proxy: EventLoopProxy<UserEvent>,
+	#[cfg(feature = "desktop")]
 	pick_folder_open: bool,
 	show_requested: bool,
 }
@@ -138,15 +162,20 @@ impl App {
 			modifiers: ModifiersState::empty(),
 			last_cursor_icon: None,
 			clipboard: None,
+			#[cfg(feature = "desktop")]
 			tray_icon: None,
+			#[cfg(feature = "desktop")]
 			tray_show_id: None,
+			#[cfg(feature = "desktop")]
 			tray_quit_id: None,
 			proxy,
+			#[cfg(feature = "desktop")]
 			pick_folder_open: false,
 			show_requested: false,
 		}
 	}
 
+	#[cfg(feature = "desktop")]
 	fn install_tray(&mut self) -> Result<()> {
 		if self.tray_icon.is_some() {
 			return Ok(());
@@ -202,6 +231,7 @@ impl App {
 		}
 	}
 
+	#[cfg(feature = "desktop")]
 	fn hide_window(&self) {
 		if let Some(window) = &self.window {
 			window.set_visible(false);
@@ -209,11 +239,13 @@ impl App {
 	}
 
 	fn quit(&mut self, event_loop: &ActiveEventLoop) {
+		#[cfg(feature = "desktop")]
 		self.tray_icon.take();
 		self.engine.shutdown();
 		event_loop.exit();
 	}
 
+	#[cfg(feature = "desktop")]
 	fn handle_tray_event(&mut self, event: TrayIconEvent) {
 		match event {
 			TrayIconEvent::Click { button, button_state, .. } => {
@@ -230,6 +262,7 @@ impl App {
 		}
 	}
 
+	#[cfg(feature = "desktop")]
 	fn handle_menu_event(&mut self, event_loop: &ActiveEventLoop, event: MenuEvent) {
 		let action = tray_menu_action(
 			&event,
@@ -285,6 +318,13 @@ impl App {
 			last_error = format!("no suitable GPU adapter was found with {backends:?}");
 		}
 		let (surface, adapter) = selected.ok_or_else(|| anyhow!("{last_error}"))?;
+		let adapter_info = adapter.get_info();
+		log::info!(
+			"using wgpu backend {:?}, adapter {:?} ({:?})",
+			adapter_info.backend,
+			adapter_info.name,
+			adapter_info.device_type,
+		);
 		let (device, queue) = (
 			pollster::block_on(adapter.request_device(
 				&wgpu::DeviceDescriptor {
@@ -344,22 +384,39 @@ impl App {
 			std::env::var("LEGATO_MOBILE_PREVIEW")
 			. is_ok_and(|value| !value.is_empty() && value != "0")
 		);
-		let (default_width, default_height, min_width, min_height) = if mobile_preview {
-			(412.0_f64, 915.0_f64, 320.0_f64, 480.0_f64)
-		} else {
-			(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
-		};
-		let attributes = (
+		#[cfg(not(feature = "portmaster"))]
+		let attributes = {
+			let (default_width, default_height, min_width, min_height) = if mobile_preview {
+				(412.0_f64, 915.0_f64, 320.0_f64, 480.0_f64)
+			} else {
+				(
+					DEFAULT_WINDOW_WIDTH,
+					DEFAULT_WINDOW_HEIGHT,
+					MIN_WINDOW_WIDTH,
+					MIN_WINDOW_HEIGHT,
+				)
+			};
 			Window::default_attributes()
 			. with_title(WINDOW_TITLE)
 			. with_inner_size(LogicalSize::new(default_width, default_height))
 			. with_min_inner_size(LogicalSize::new(min_width, min_height))
+			. with_window_icon(window_icon())
+		};
+		#[cfg(feature = "portmaster")]
+		let attributes = (
+			Window::default_attributes()
+			. with_title(WINDOW_TITLE)
+			. with_inner_size(LogicalSize::new(720.0_f64, 480.0_f64))
+			. with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
+			. with_decorations(false)
 			. with_window_icon(window_icon())
 		);
 		let window = Arc::new(
 			event_loop.create_window(attributes).context("could not create the Legato window")?,
 		);
 		let _ = window.set_theme(Some(winit::window::Theme::Dark));
+		#[cfg(feature = "portmaster")]
+		let _ = window.set_cursor_visible(false);
 		let gpu = Self::create_gpu(window.clone())?;
 		let scale = window.scale_factor();
 		let snapshot = self.engine.latest();
@@ -379,6 +436,7 @@ impl App {
 		self.window = Some(window.clone());
 		self.gpu = Some(gpu);
 		self.ui = Some(ui);
+		#[cfg(feature = "desktop")]
 		if let Err(error) = self.install_tray() {
 			log::warn!("{error:#}");
 		}
@@ -465,6 +523,7 @@ impl App {
 		);
 		for request in requests {
 			match request {
+				#[cfg(feature = "desktop")]
 				PlatformRequest::PickLocalFolder => {
 					if self.pick_folder_open {
 						continue;
@@ -546,6 +605,11 @@ impl App {
 	}
 
 	fn handle_key(&mut self, event: &winit::event::KeyEvent) {
+		#[cfg(feature = "portmaster")]
+		if !event.repeat && is_portmaster_exit_chord(&event.logical_key, self.modifiers) {
+			let _ = self.proxy.send_event(UserEvent::Quit);
+			return;
+		}
 		if !event.repeat && is_paste_shortcut(event.physical_key, self.modifiers) {
 			self.paste_from_clipboard();
 			return;
@@ -609,8 +673,11 @@ impl ApplicationHandler<UserEvent> for App {
 					}
 				}
 			}
+			#[cfg(feature = "desktop")]
 			UserEvent::Tray(event) => self.handle_tray_event(event),
+			#[cfg(feature = "desktop")]
 			UserEvent::Menu(event) => self.handle_menu_event(event_loop, event),
+			#[cfg(feature = "desktop")]
 			UserEvent::FolderPicked(path) => {
 				self.pick_folder_open = false;
 				if let Some(path) = path {
@@ -620,6 +687,8 @@ impl ApplicationHandler<UserEvent> for App {
 					}
 				}
 			}
+			#[cfg(feature = "portmaster")]
+			UserEvent::Quit => self.quit(event_loop),
 			UserEvent::ShowWindow => self.request_show_window(),
 		}
 	}
@@ -632,11 +701,14 @@ impl ApplicationHandler<UserEvent> for App {
 	) {
 		match event {
 			WindowEvent::CloseRequested => {
+				#[cfg(feature = "desktop")]
 				if self.tray_icon.is_some() {
 					self.hide_window();
 				} else {
 					self.quit(event_loop);
 				}
+				#[cfg(not(feature = "desktop"))]
+				self.quit(event_loop);
 			}
 			WindowEvent::Resized(PhysicalSize { width, height }) => {
 				self.resize(width, height);
@@ -719,7 +791,7 @@ impl ApplicationHandler<UserEvent> for App {
 	}
 
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-		#[cfg(target_os = "linux")]
+		#[cfg(all(feature = "desktop", target_os = "linux"))]
 		while gtk::events_pending() {
 			gtk::main_iteration_do(false);
 		}
@@ -764,6 +836,15 @@ fn ui_mouse_button(button: MouseButton) -> Option<UiMouseButton> {
 	}
 }
 
+#[cfg(feature = "portmaster")]
+fn is_portmaster_exit_chord(logical_key: &Key, modifiers: ModifiersState) -> bool {
+	let is_space = (
+		matches!(logical_key, Key::Named(NamedKey::Space))
+		|| matches!(logical_key, Key::Character(text) if text == " ")
+	);
+	is_space && modifiers.control_key() && modifiers.shift_key() && !modifiers.alt_key()
+}
+
 fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bool {
 	let no_alt = !modifiers.alt_key();
 	let primary_modifier = if cfg!(target_os = "macos") {
@@ -786,14 +867,14 @@ fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bo
 	false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn init_tray_backend() {
 	if let Err(error) = gtk::init() {
 		log::warn!("could not initialize GTK for the tray icon: {error}");
 	}
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(feature = "desktop", target_os = "linux")))]
 fn init_tray_backend() {}
 
 fn main() -> Result<()> {
@@ -811,9 +892,15 @@ fn main() -> Result<()> {
 		single_instance::InstanceClaim::Activated => return Ok(()),
 	};
 	init_tray_backend();
-	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context(
-		"could not create the event loop",
-	)?;
+	let mut event_loop_builder = EventLoop::<UserEvent>::with_user_event();
+	#[cfg(all(feature = "portmaster", target_os = "linux"))]
+	{
+		use winit::platform::x11::EventLoopBuilderExtX11;
+		event_loop_builder.with_x11();
+	}
+	let event_loop = event_loop_builder
+	. build()
+	. context("could not create the event loop")?;
 	event_loop.set_control_flow(ControlFlow::Wait);
 	#[cfg(any(target_os = "windows", target_os = "linux"))]
 	if let Some(listener) = (
@@ -834,14 +921,17 @@ fn main() -> Result<()> {
 	let engine = legato_engine::spawn(config, move |snapshot| {
 		let _ = engine_proxy.send_event(UserEvent::Snapshot(snapshot));
 	});
-	let tray_proxy = event_loop.create_proxy();
-	TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-		let _ = tray_proxy.send_event(UserEvent::Tray(event));
-	}));
-	let menu_proxy = event_loop.create_proxy();
-	MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-		let _ = menu_proxy.send_event(UserEvent::Menu(event));
-	}));
+	#[cfg(feature = "desktop")]
+	{
+		let tray_proxy = event_loop.create_proxy();
+		TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+			let _ = tray_proxy.send_event(UserEvent::Tray(event));
+		}));
+		let menu_proxy = event_loop.create_proxy();
+		MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+			let _ = menu_proxy.send_event(UserEvent::Menu(event));
+		}));
+	}
 	let app_proxy = event_loop.create_proxy();
 	let mut app = App::new(engine, app_proxy);
 	event_loop.run_app(&mut app).context("the event loop stopped unexpectedly")?;
@@ -852,6 +942,20 @@ fn main() -> Result<()> {
 mod tests {
 	use super::*;
 
+	#[cfg(feature = "portmaster")]
+	#[test]
+	fn portmaster_exit_chord_requires_ctrl_shift_and_space() {
+		let space = Key::Named(NamedKey::Space);
+		let combo = ModifiersState::CONTROL | ModifiersState::SHIFT;
+		assert!(is_portmaster_exit_chord(&space, combo));
+		assert!(is_portmaster_exit_chord(&Key::Character(" ".into()), combo));
+		assert!(!is_portmaster_exit_chord(&space, ModifiersState::CONTROL));
+		assert!(!is_portmaster_exit_chord(&space, ModifiersState::SHIFT));
+		assert!(!is_portmaster_exit_chord(&space, combo | ModifiersState::ALT));
+		assert!(!is_portmaster_exit_chord(&Key::Named(NamedKey::Enter), combo));
+	}
+
+	#[cfg(feature = "desktop")]
 	#[test]
 	fn tray_clicks_open_the_window_only_on_left_click() {
 		assert!(tray_click_opens_window(
@@ -870,6 +974,7 @@ mod tests {
 		assert!(!tray_double_click_opens_window(TrayMouseButton::Right));
 	}
 
+	#[cfg(feature = "desktop")]
 	#[test]
 	fn tray_menu_actions_map_show_and_quit() {
 		let show_id = MenuId::new(TRAY_SHOW_ID);
