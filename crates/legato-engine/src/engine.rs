@@ -83,12 +83,15 @@ impl EngineConfig {
 			. ok()
 			. and_then(|path| path.parent().map(Path::to_path_buf))
 		);
+		#[cfg(target_os = "linux")]
 		let appimage_path = (
 			std::env::var_os("APPIMAGE")
 			. filter(|value| !value.is_empty())
 			. map(PathBuf::from)
 			. filter(|path| path.is_absolute())
 		);
+		#[cfg(not(target_os = "linux"))]
+		let appimage_path: Option<PathBuf> = None;
 		let portable_base = portable_base_dir(
 			executable_dir.as_deref(),
 			appimage_path.as_deref(),
