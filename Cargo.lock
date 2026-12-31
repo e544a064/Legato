@@ -2356,6 +2356,7 @@ dependencies = [
  "gtk",
  "legato-engine",
  "legato-ui",
+ "libc",
  "log",
  "pollster 0.3.0",
  "rfd",

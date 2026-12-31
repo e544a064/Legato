@@ -46,7 +46,7 @@ const TRAY_ICON_SIZE: u32 = 32;
 const TRAY_SHOW_ID: &str = "legato.show";
 const TRAY_QUIT_ID: &str = "legato.quit";
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod single_instance;
 
 fn window_icon() -> Option<Icon> {
@@ -795,28 +795,25 @@ fn main() -> Result<()> {
 	. format_timestamp_millis()
 	. init();
 	let config = EngineConfig::native();
-	#[cfg(target_os = "windows")]
-	let instance_lock = match single_instance::acquire(&config.data_dir) {
-		single_instance::InstanceLock::Acquired(lock) => Some(lock),
-		single_instance::InstanceLock::AlreadyRunning => {
-			single_instance::activate_existing(&config.data_dir);
-			return Ok(());
-		}
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	let instance_lock = match single_instance::claim(&config.data_dir)? {
+		single_instance::InstanceClaim::Owner(lock) => Some(lock),
+		single_instance::InstanceClaim::Activated => return Ok(()),
 	};
 	init_tray_backend();
 	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context(
 		"could not create the event loop",
 	)?;
 	event_loop.set_control_flow(ControlFlow::Wait);
-	#[cfg(target_os = "windows")]
-	if let Some(event) = (
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	if let Some(listener) = (
 		instance_lock
 		. as_ref()
-		. and_then(|lock| lock.activation_event())
+		. and_then(|lock| lock.activation_listener())
 	) {
 		let show_proxy = event_loop.create_proxy();
 		std::thread::spawn(move || {
-			while event.wait() {
+			while listener.wait() {
 				if show_proxy.send_event(UserEvent::ShowWindow).is_err() {
 					break;
 				}

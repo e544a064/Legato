@@ -1,4 +1,4 @@
-use std::fs;
+use std::io;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
@@ -22,61 +22,41 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 	AllowSetForegroundWindow,
 };
 
-pub(crate) enum InstanceLock {
-	Acquired(SingleInstance),
-	AlreadyRunning,
+use super::fnv1a64;
+
+pub(super) struct SingleInstance {
+	mutex: HANDLE,
+	activation_event: HANDLE,
 }
 
-pub(crate) struct SingleInstance {
-	mutex: Option<HANDLE>,
-	activation_event: Option<HANDLE>,
-}
+pub(super) struct ActivationListener(HANDLE);
 
-pub(crate) struct ActivationEvent(HANDLE);
+unsafe impl Send for ActivationListener {}
 
-unsafe impl Send for ActivationEvent {}
-
-impl ActivationEvent {
-	pub(crate) fn wait(&self) -> bool {
+impl ActivationListener {
+	pub(super) fn wait(&self) -> bool {
 		unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
 	}
 }
 
 impl SingleInstance {
-	pub(crate) fn activation_event(&self) -> Option<ActivationEvent> {
-		self.activation_event.map(ActivationEvent)
+	pub(super) fn activation_listener(&self) -> Option<ActivationListener> {
+		Some(ActivationListener(self.activation_event))
 	}
 }
 
 impl Drop for SingleInstance {
 	fn drop(&mut self) {
-		if let Some(mutex) = self.mutex.take() {
-			unsafe {
-				CloseHandle(mutex);
-			}
-		}
-		if let Some(event) = self.activation_event.take() {
-			unsafe {
-				CloseHandle(event);
-			}
+		unsafe {
+			CloseHandle(self.mutex);
+			CloseHandle(self.activation_event);
 		}
 	}
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-	let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-	for byte in bytes {
-		hash ^= *byte as u64;
-		hash = hash.wrapping_mul(0x0100_0000_01b3);
-	}
-	hash
 }
 
 fn data_folder_key(data_dir: &Path) -> u64 {
-	let _ = fs::create_dir_all(data_dir);
-	let canonical = (fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()));
 	let normalized = (
-		canonical
+		data_dir
 		. to_string_lossy()
 		. replace('/', "\\")
 		. to_lowercase()
@@ -96,7 +76,7 @@ fn instance_object_names(data_dir: &Path) -> (String, String) {
 	)
 }
 
-pub(crate) fn acquire(data_dir: &Path) -> InstanceLock {
+pub(super) fn try_acquire(data_dir: &Path) -> io::Result<Option<SingleInstance>> {
 	let (mutex_name, event_name) = instance_object_names(data_dir);
 	let mutex_name = wide(&mutex_name);
 	let event_name = wide(&event_name);
@@ -104,35 +84,32 @@ pub(crate) fn acquire(data_dir: &Path) -> InstanceLock {
 		CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr())
 	};
 	if mutex.is_null() {
-		log::warn!("could not create single-instance mutex");
-		return InstanceLock::Acquired(SingleInstance {
-			mutex: None,
-			activation_event: None,
-		});
+		return Err(io::Error::last_os_error());
 	}
 	let already_running = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
 	if already_running {
 		unsafe {
 			CloseHandle(mutex);
 		}
-		return InstanceLock::AlreadyRunning;
+		return Ok(None);
 	}
 	let activation_event = unsafe {
 		CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr())
 	};
-	let activation_event = if activation_event.is_null() {
-		log::warn!("could not create single-instance activation event");
-		None
-	} else {
-		Some(activation_event)
-	};
-	InstanceLock::Acquired(SingleInstance {
-		mutex: Some(mutex),
+	if activation_event.is_null() {
+		let error = io::Error::last_os_error();
+		unsafe {
+			CloseHandle(mutex);
+		}
+		return Err(error);
+	}
+	Ok(Some(SingleInstance {
+		mutex,
 		activation_event,
-	})
+	}))
 }
 
-pub(crate) fn activate_existing(data_dir: &Path) {
+pub(super) fn activate_existing(data_dir: &Path) -> io::Result<()> {
 	let (_, event_name) = instance_object_names(data_dir);
 	let event_name = wide(&event_name);
 	unsafe {
@@ -142,17 +119,25 @@ pub(crate) fn activate_existing(data_dir: &Path) {
 		OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr())
 	};
 	if event.is_null() {
-		return;
+		return Err(io::Error::last_os_error());
 	}
+	let result = unsafe {
+		if SetEvent(event) == 0 {
+			Err(io::Error::last_os_error())
+		} else {
+			Ok(())
+		}
+	};
 	unsafe {
-		SetEvent(event);
 		CloseHandle(event);
 	}
+	result
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::fs;
 	use std::time::{SystemTime, UNIX_EPOCH};
 
 	fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -170,6 +155,10 @@ mod tests {
 		path
 	}
 
+	fn canonical(path: &Path) -> std::path::PathBuf {
+		fs::canonicalize(path).unwrap()
+	}
+
 	#[test]
 	fn instance_lock_is_per_data_folder() {
 		let root = temp_dir("lock");
@@ -177,16 +166,21 @@ mod tests {
 		let second_dir = root.join("second");
 		fs::create_dir_all(&first_dir).unwrap();
 		fs::create_dir_all(&second_dir).unwrap();
+		let first_dir = canonical(&first_dir);
+		let second_dir = canonical(&second_dir);
 
-		let first = acquire(&first_dir);
-		assert!(matches!(first, InstanceLock::Acquired(_)));
-		let duplicate = acquire(&first_dir);
-		assert!(matches!(duplicate, InstanceLock::AlreadyRunning));
-		let other = acquire(&second_dir);
-		assert!(matches!(other, InstanceLock::Acquired(_)));
+		let first = try_acquire(&first_dir).unwrap();
+		assert!(first.is_some());
+		let duplicate = try_acquire(&first_dir).unwrap();
+		assert!(duplicate.is_none());
+		let other = try_acquire(&second_dir).unwrap();
+		assert!(other.is_some());
 
 		drop(first);
 		drop(other);
+		let reacquired = try_acquire(&first_dir).unwrap();
+		assert!(reacquired.is_some());
+		drop(reacquired);
 		let _ = fs::remove_dir_all(root);
 	}
 }
