@@ -88,7 +88,6 @@ export ARCH=x86_64
 export PATH="$tools:$PATH"
 "$linuxdeploy" \
 	--appdir "$appdir" \
-	--executable "$appdir/usr/bin/legato" \
 	--desktop-file "$appdir/usr/share/applications/$desktop_id.desktop" \
 	--icon-file "$appdir/usr/share/icons/hicolor/256x256/apps/$desktop_id.png" \
 	--library "$appindicator" \
