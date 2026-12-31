@@ -46,6 +46,9 @@ const TRAY_ICON_SIZE: u32 = 32;
 const TRAY_SHOW_ID: &str = "legato.show";
 const TRAY_QUIT_ID: &str = "legato.quit";
 
+#[cfg(target_os = "windows")]
+mod single_instance;
+
 fn window_icon() -> Option<Icon> {
 	match Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE) {
 		Ok(icon) => Some(icon),
@@ -61,6 +64,7 @@ enum UserEvent {
 	Tray(TrayIconEvent),
 	Menu(MenuEvent),
 	FolderPicked(Option<PathBuf>),
+	ShowWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +122,7 @@ struct App {
 	tray_quit_id: Option<MenuId>,
 	proxy: EventLoopProxy<UserEvent>,
 	pick_folder_open: bool,
+	show_requested: bool,
 }
 
 impl App {
@@ -138,6 +143,7 @@ impl App {
 			tray_quit_id: None,
 			proxy,
 			pick_folder_open: false,
+			show_requested: false,
 		}
 	}
 
@@ -186,6 +192,14 @@ impl App {
 		window.set_minimized(false);
 		window.focus_window();
 		window.request_redraw();
+	}
+
+	fn request_show_window(&mut self) {
+		if self.window.is_some() {
+			self.show_window();
+		} else {
+			self.show_requested = true;
+		}
 	}
 
 	fn hide_window(&self) {
@@ -367,6 +381,10 @@ impl App {
 		self.ui = Some(ui);
 		if let Err(error) = self.install_tray() {
 			log::warn!("{error:#}");
+		}
+		if self.show_requested {
+			self.show_requested = false;
+			self.show_window();
 		}
 		window.request_redraw();
 		Ok(())
@@ -598,6 +616,7 @@ impl ApplicationHandler<UserEvent> for App {
 					}
 				}
 			}
+			UserEvent::ShowWindow => self.request_show_window(),
 		}
 	}
 
@@ -775,13 +794,37 @@ fn main() -> Result<()> {
 	)
 	. format_timestamp_millis()
 	. init();
+	let config = EngineConfig::native();
+	#[cfg(target_os = "windows")]
+	let instance_lock = match single_instance::acquire(&config.data_dir) {
+		single_instance::InstanceLock::Acquired(lock) => Some(lock),
+		single_instance::InstanceLock::AlreadyRunning => {
+			single_instance::activate_existing(&config.data_dir);
+			return Ok(());
+		}
+	};
 	init_tray_backend();
 	let event_loop = EventLoop::<UserEvent>::with_user_event().build().context(
 		"could not create the event loop",
 	)?;
 	event_loop.set_control_flow(ControlFlow::Wait);
+	#[cfg(target_os = "windows")]
+	if let Some(event) = (
+		instance_lock
+		. as_ref()
+		. and_then(|lock| lock.activation_event())
+	) {
+		let show_proxy = event_loop.create_proxy();
+		std::thread::spawn(move || {
+			while event.wait() {
+				if show_proxy.send_event(UserEvent::ShowWindow).is_err() {
+					break;
+				}
+			}
+		});
+	}
 	let engine_proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
-	let engine = legato_engine::spawn(EngineConfig::native(), move |snapshot| {
+	let engine = legato_engine::spawn(config, move |snapshot| {
 		let _ = engine_proxy.send_event(UserEvent::Snapshot(snapshot));
 	});
 	let tray_proxy = event_loop.create_proxy();

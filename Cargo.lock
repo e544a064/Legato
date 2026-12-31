@@ -2361,6 +2361,7 @@ dependencies = [
  "rfd",
  "tray-icon",
  "wgpu",
+ "windows-sys 0.59.0",
  "winit",
  "winresource",
 ]
