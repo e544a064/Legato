@@ -137,7 +137,6 @@ impl Queue {
 		self.shuffle
 	}
 
-	#[cfg(test)]
 	pub fn repeat_mode(&self) -> RepeatMode {
 		self.repeat
 	}
@@ -393,7 +392,7 @@ impl Queue {
 			return (Vec::new(), false);
 		};
 		match self.repeat {
-			RepeatMode::Off => (
+			RepeatMode::Off | RepeatMode::PauseAfterCurrent => (
 				self.items[current + 1..].iter().map(QueueRecord::entry).collect(),
 				false,
 			),
@@ -409,6 +408,16 @@ impl Queue {
 				(entries, true)
 			}
 		}
+	}
+
+	/// Items the audio runtime may start automatically after the current track.
+	/// Pause-after-current keeps the next item queued for prefetching but does
+	/// not hand it to the audio runtime, so playback stops at the boundary.
+	pub fn audio_upcoming_plan(&self) -> (Vec<QueueEntry>, bool) {
+		if self.repeat == RepeatMode::PauseAfterCurrent {
+			return (Vec::new(), false);
+		}
+		self.upcoming_plan()
 	}
 }
 
@@ -611,6 +620,21 @@ mod tests {
 		assert_eq!(upcoming.len(), 1);
 		assert_eq!(upcoming[0].track.name, "1.wav");
 		assert!(cycle);
+
+		queue.cycle_repeat();
+		assert_eq!(queue.repeat_mode(), RepeatMode::PauseAfterCurrent);
+		let (upcoming, cycle) = queue.upcoming_plan();
+		assert_eq!(
+			upcoming.iter().map(|entry| entry.track.name.as_str()).collect::<Vec<_>>(),
+			vec!["2.wav"],
+		);
+		assert!(!cycle);
+		let (upcoming, cycle) = queue.audio_upcoming_plan();
+		assert!(upcoming.is_empty());
+		assert!(!cycle);
+
+		queue.cycle_repeat();
+		assert_eq!(queue.repeat_mode(), RepeatMode::Off);
 	}
 
 	#[test]
@@ -644,6 +668,9 @@ mod tests {
 		queue.add_to_queue(&tracks);
 		queue.jump_to(queue.snapshot().items[1].id);
 		queue.cycle_repeat();
+		queue.cycle_repeat();
+		queue.cycle_repeat();
+		assert_eq!(queue.repeat_mode(), RepeatMode::PauseAfterCurrent);
 		let restored = Queue::from_persisted(queue.to_persisted());
 		assert_eq!(restored.snapshot(), queue.snapshot());
 		assert_eq!(restored.current_id(), queue.current_id());

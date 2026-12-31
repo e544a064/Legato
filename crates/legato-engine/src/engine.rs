@@ -931,7 +931,7 @@ impl Engine {
 
 	fn build_plan(&self, session: u64, start_ms: u64) -> Option<AudioPlan> {
 		let current = self.queue.current()?;
-		let (upcoming, cycle) = self.queue.upcoming_plan();
+		let (upcoming, cycle) = self.queue.audio_upcoming_plan();
 		Some(AudioPlan {
 			session,
 			current: self.resolve_plan_item(&current),
@@ -1074,7 +1074,7 @@ impl Engine {
 		let Some(current) = self.queue.current() else {
 			return false;
 		};
-		let (upcoming, _) = self.queue.upcoming_plan();
+		let (upcoming, _) = self.queue.audio_upcoming_plan();
 		upcoming.iter().any(|entry| entry.id == current.id)
 	}
 
@@ -2330,6 +2330,15 @@ impl Engine {
 					return;
 				}
 				self.active_audio_session = None;
+				if self.queue.repeat_mode() == RepeatMode::PauseAfterCurrent {
+					if let Some(next_id) = self.queue.next_id() {
+						self.queue.jump_to(next_id);
+						self.save_queue();
+						self.load_current(0, PlaybackStatus::Paused);
+						self.emit();
+						return;
+					}
+				}
 				self.playback.status = PlaybackStatus::Stopped;
 				self.playback.position_ms = 0;
 				self.position_base_ms = 0;

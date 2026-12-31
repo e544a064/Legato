@@ -231,6 +231,7 @@ pub enum RepeatMode {
 	Off,
 	All,
 	One,
+	PauseAfterCurrent,
 }
 
 impl RepeatMode {
@@ -238,7 +239,8 @@ impl RepeatMode {
 		match self {
 			Self::Off => Self::All,
 			Self::All => Self::One,
-			Self::One => Self::Off,
+			Self::One => Self::PauseAfterCurrent,
+			Self::PauseAfterCurrent => Self::Off,
 		}
 	}
 }

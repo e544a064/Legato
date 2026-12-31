@@ -23,6 +23,7 @@ pub enum Icon {
 	Shuffle,
 	Repeat,
 	RepeatOne,
+	PauseAfterCurrent,
 	Volume,
 	VolumeMute,
 	Close,
@@ -318,6 +319,27 @@ pub fn draw(painter: &mut Painter, cx: f32, cy: f32, icon: Icon, s: f32, color: 
 			painter.line(cx - 0.02 * s, cy - 0.13 * s, cx + 0.0 * s, cy - 0.16 * s, w, color);
 			painter.line(cx, cy - 0.16 * s, cx, cy + 0.15 * s, w, color);
 			painter.line(cx - 0.06 * s, cy + 0.15 * s, cx + 0.07 * s, cy + 0.15 * s, w, color);
+		}
+		Icon::PauseAfterCurrent => {
+			draw(painter, cx, cy, Icon::Repeat, s, color);
+			painter.rounded_rect(
+				Rect::new(cx - 0.16 * s, cy - 0.17 * s, 0.32 * s, 0.34 * s),
+				0.08 * s,
+				Color::hex(0x1c1c1f),
+			);
+			let bar_width = 0.075 * s;
+			let bar_height = 0.24 * s;
+			let gap = 0.07 * s;
+			painter.rounded_rect(
+				Rect::new(cx - gap * 0.5 - bar_width, cy - bar_height * 0.5, bar_width, bar_height),
+				0.03 * s,
+				color,
+			);
+			painter.rounded_rect(
+				Rect::new(cx + gap * 0.5, cy - bar_height * 0.5, bar_width, bar_height),
+				0.03 * s,
+				color,
+			);
 		}
 		Icon::Volume | Icon::VolumeMute => {
 			painter.triangle(at(-0.44, -0.14), at(-0.44, 0.14), at(-0.26, 0.14), color);

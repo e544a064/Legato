@@ -15,7 +15,18 @@ fn repeat_tooltip(mode: RepeatMode) -> &'static str {
 	match mode {
 		RepeatMode::Off => "Repeat is off — click to repeat all tracks",
 		RepeatMode::All => "Repeating all tracks — click to repeat only the current track",
-		RepeatMode::One => "Repeating the current track — click to turn repeat off",
+		RepeatMode::One => "Repeating the current track — click to pause after the current track",
+		RepeatMode::PauseAfterCurrent => {
+			"Pausing after the current track — click to turn repeat off"
+		}
+	}
+}
+
+fn repeat_icon(mode: RepeatMode) -> Icon {
+	match mode {
+		RepeatMode::One => Icon::RepeatOne,
+		RepeatMode::PauseAfterCurrent => Icon::PauseAfterCurrent,
+		RepeatMode::Off | RepeatMode::All => Icon::Repeat,
 	}
 }
 
@@ -167,15 +178,10 @@ impl Ui {
 			has_next.then_some(Action::TransportNext),
 			None,
 		);
-		let repeat_icon = if repeat_mode == RepeatMode::One {
-			Icon::RepeatOne
-		} else {
-			Icon::Repeat
-		};
 		self.transport_button(
 			center_x + 86.0,
 			controls_y,
-			repeat_icon,
+			repeat_icon(repeat_mode),
 			repeat_active,
 			true,
 			Some(Action::CycleRepeat),
@@ -419,21 +425,31 @@ mod tests {
 			(
 				RepeatMode::Off,
 				RepeatMode::All,
+				Icon::Repeat,
 				"Repeat is off — click to repeat all tracks",
 			),
 			(
 				RepeatMode::All,
 				RepeatMode::One,
+				Icon::Repeat,
 				"Repeating all tracks — click to repeat only the current track",
 			),
 			(
 				RepeatMode::One,
+				RepeatMode::PauseAfterCurrent,
+				Icon::RepeatOne,
+				"Repeating the current track — click to pause after the current track",
+			),
+			(
+				RepeatMode::PauseAfterCurrent,
 				RepeatMode::Off,
-				"Repeating the current track — click to turn repeat off",
+				Icon::PauseAfterCurrent,
+				"Pausing after the current track — click to turn repeat off",
 			),
 		];
-		for (mode, next, label) in cases {
+		for (mode, next, icon, label) in cases {
 			assert_eq!(mode.next(), next);
+			assert_eq!(repeat_icon(mode), icon);
 			assert_eq!(repeat_tooltip(mode), label);
 		}
 	}

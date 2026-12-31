@@ -593,6 +593,15 @@ fn local_folders_queue_transport_and_settings_flow() {
 	assert_eq!(plan.upcoming[0].track.name, "a.wav");
 	engine.send(Command::CycleRepeat);
 	engine.wait_for(
+		"pause after current",
+		|snapshot| snapshot.queue.repeat == crate::model::RepeatMode::PauseAfterCurrent,
+	);
+	let plan = engine.audio.last_plan();
+	assert!(!plan.cycle);
+	assert!(plan.upcoming.is_empty());
+	assert_eq!(plan.session, session_before);
+	engine.send(Command::CycleRepeat);
+	engine.wait_for(
 		"repeat off",
 		|snapshot| snapshot.queue.repeat == crate::model::RepeatMode::Off,
 	);
@@ -848,6 +857,78 @@ fn audio_signals_advance_tracks_update_progress_and_report_errors() {
 		)
 	});
 	assert!(snapshot.notice.as_ref().unwrap().message.contains("b.wav"));
+}
+
+#[test]
+fn pause_after_current_advances_to_next_track_paused() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("music");
+	let a = Track::local(&music.join("a.wav"));
+	let b = Track::local(&music.join("b.wav"));
+	write_wav(&music.join("a.wav"), 48_000, 4800, 0.25);
+	write_wav(&music.join("b.wav"), 48_000, 4800, 0.25);
+	let engine = TestEngine::start(&temp);
+
+	engine.send(Command::AddToQueue { track: a });
+	engine.send(Command::AddToQueue { track: b });
+	let snapshot = engine.wait_for("queue filled", |snapshot| snapshot.queue.items.len() == 2);
+	let a_id = snapshot.queue.items[0].id;
+	let b_id = snapshot.queue.items[1].id;
+	for _ in 0..3 {
+		engine.send(Command::CycleRepeat);
+	}
+	engine.wait_for(
+		"pause after current",
+		|snapshot| snapshot.queue.repeat == crate::model::RepeatMode::PauseAfterCurrent,
+	);
+
+	engine.send(Command::PlayPause);
+	engine.wait_for("playing", |snapshot| snapshot.playback.status == PlaybackStatus::Playing);
+	let first_plan = engine.audio.last_plan();
+	assert_eq!(first_plan.current.queue_id, a_id);
+	assert!(!first_plan.cycle);
+	assert!(first_plan.upcoming.is_empty());
+
+	engine.inject(AudioSignal::Ended { session: first_plan.session });
+	let snapshot = engine.wait_for("next track paused", |snapshot| {
+		snapshot.queue.current_index == Some(1)
+		&& snapshot.playback.status == PlaybackStatus::Paused
+		&& snapshot.playback.position_ms == 0
+	});
+	assert_eq!(snapshot.queue.current().unwrap().id, b_id);
+	assert_eq!(
+		snapshot.queue.repeat,
+		crate::model::RepeatMode::PauseAfterCurrent,
+	);
+	assert!(engine.audio.paused());
+	let next_plan = engine.audio.last_plan();
+	assert_ne!(next_plan.session, first_plan.session);
+	assert_eq!(next_plan.current.queue_id, b_id);
+	assert_eq!(next_plan.start_ms, 0);
+	assert!(!next_plan.cycle);
+	assert!(next_plan.upcoming.is_empty());
+
+	let loads_before = engine.audio.loads().len();
+	engine.send(Command::PlayPause);
+	engine.wait_for("next track resumed", |snapshot| {
+		snapshot.queue.current_index == Some(1)
+		&& snapshot.playback.status == PlaybackStatus::Playing
+	});
+	assert_eq!(engine.audio.loads().len(), loads_before);
+	assert!(!engine.audio.paused());
+	let resumed_session = next_plan.session;
+
+	engine.inject(AudioSignal::Ended { session: resumed_session });
+	let snapshot = engine.wait_for("queue ended", |snapshot| {
+		snapshot.queue.current_index == Some(1)
+		&& snapshot.playback.status == PlaybackStatus::Stopped
+	});
+	assert_eq!(snapshot.playback.position_ms, 0);
+	assert_eq!(
+		snapshot.queue.repeat,
+		crate::model::RepeatMode::PauseAfterCurrent,
+	);
+	engine.shutdown();
 }
 
 #[test]
