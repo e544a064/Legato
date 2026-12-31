@@ -27,6 +27,7 @@ The current release is **v0.1.0**, a Windows-first vertical slice that also comp
 - **Queue view.** Current track highlight, next-track display, remove, **Show in explorer** (opens the track's containing folder in its configured Local or WebDAV source, selects it, and scrolls it into view; dimmed when the source is no longer configured), clear with a confirmation dialog (clearing while a track is playing or paused keeps that track and continues playback), Page Up/Page Down full-page scrolling on desktop, elastic overscroll with row stretching at both ends, a scrollbar that widens near the pointer or under touch and can be dragged directly with mouse or touch, and drag-to-reorder using the handle on the left of each row. Double-clicking a queue row jumps to that track. On Android, rows are compact: no index column, the current track's playing bars sit in the drag-handle slot, and the duration shares the subtitle line; a thin vertical-ellipsis button (or long-pressing the row) opens a menu with **Show in explorer** and **Remove from queue**, giving long filenames most of the row width.
 - **Autoscroll.** On desktop, middle-clicking inside a scrollable Explorer or Queue list places a circular up/down marker above the row text at that point. Moving the pointer vertically beyond a small dead zone scrolls continuously, accelerating with distance up to a speed cap while highlighting the active direction; during Explorer autoscroll the scrollbar stretches into its A–Z/# letter rail, and the current-letter bubble squashes from a flat sliver into a bouncy circle to the left of the rail (never overlapping it) at the active marker; cancelling reverses the squash/stretch. Moving the pointer outside the window keeps autoscroll running at its last pointer offset until the pointer returns; pressing any mouse button, Escape or another key, the mouse wheel, touch, focus loss or changing views cancels it.
 - **System tray.** Closing the window hides Legato while playback continues in the background; left-clicking the tray icon or choosing **Show Legato** restores the window, and **Quit Legato** exits the app. On Windows and Linux, only one Legato instance runs per data folder: launching the executable or AppImage again restores the existing window instead of opening a second copy, while different data folders or portable copies can run side by side. On Wayland the compositor may keep the restored window behind another window.
+- **Desktop keyboard navigation.** The main views and transport are usable without a mouse using direct playback shortcuts, arrow-driven lists, `Tab` between the sidebar and main content, the Menu key for item actions, and `?`/`F1` for an in-app shortcut overlay. Settings remain mostly mouse-driven. See [Keyboard shortcuts](#keyboard-shortcuts-desktop).
 - **Playback.** WAV, FLAC, MP3 and Ogg Vorbis through Symphonia and CPAL; play/pause, previous/next, click-and-drag seeking, volume, mute, shuffle, and repeat off, all, one, or pause after the current track. Pause-after-current lets the track finish, selects the next queued track at position zero in a paused state, and keeps the mode active for subsequent tracks; the end of the queue stops normally.
 - **Gapless playback.** The next queued track is prepared off the audio thread while the current one plays and appended to the same continuous output stream at an exact frame marker; seeks prime the current seek position and next track atomically before publishing audio. MP3 and Ogg Vorbis encoder delay/padding and boundary silence are trimmed, same-rate tracks pass through without resampling, mixed sample rates use a streaming cubic resampler, and boundary-silence trimming keeps queued transitions seamless on files with silent intros or tails.
 - **Loudness normalization.** Tracks are matched to −14 LUFS with a −1 dBTP true-peak ceiling and a +12 dB maximum boost cap using EBU R128 K-weighted integrated loudness. Local files are analyzed as soon as they enter the queue, cached WebDAV files as soon as their cache download completes, and results are stored in `loudness.json`. Uncached WebDAV streams start immediately at unity gain; once caching and analysis finish while the track is playing, its gain is applied with frame-accurate volume-bar compensation so the audible level does not jump. The **Normalize track loudness** toggle in Settings → Audio is on by default.
@@ -88,6 +89,69 @@ Android release builds in GitHub Actions require these repository secrets:
 A tagged release fails if these secrets are missing rather than publishing an unsigned APK. `workflow_dispatch` dry runs without them build an unsigned artifact for validation only.
 
 For the first track: open **Settings → Music folders**, enter or paste a folder path and press Enter or click **Add folder** (or click **Browse…** to pick one with the system folder dialog), then click the new folder in the sidebar and hover a track.
+
+### Keyboard shortcuts (desktop)
+
+Press `?` or `F1` in the app to show the shortcut overlay; `Esc`, `?`, `F1`, or a click closes it. The overlay is available from every desktop view.
+
+**Playback** — active unless a text field, menu, dialog, or the help overlay owns the keyboard:
+
+| Key | Action |
+| --- | --- |
+| `Space` | Play / pause |
+| `Ctrl+Left` / `Ctrl+Right` | Previous / next track |
+| `Shift+Left` / `Shift+Right` | Seek back / forward 5 seconds |
+| `Ctrl+Up` / `Ctrl+Down` | Volume up / down |
+| `M` | Toggle mute |
+| `S` | Toggle shuffle |
+| `R` | Cycle repeat mode |
+
+**Focus and lists**
+
+| Key | Action |
+| --- | --- |
+| `Tab` | Switch between the sidebar and main content when not editing text |
+| `Tab` / `Shift+Tab` in a text field | Move between form fields |
+| `Esc` in a text field | Leave the field |
+| `Up` / `Down` | Select the previous / next item |
+| `Page Up` / `Page Down` | Move the selection by one visible page |
+| `Home` / `End` | Select the first / last item |
+| `Enter` | Open, play, or activate the selected item |
+| `Esc` | Close a menu, dialog, or overlay |
+
+Explorer, Queue, Sources, and the sidebar share the same list movement: the keyboard selection always moves and scrolls into view. Clicking a sidebar or main-content area makes that area the active keyboard zone. There is no `Shift+Tab` zone cycling and no `F6` binding.
+
+**Explorer**
+
+| Key | Action |
+| --- | --- |
+| `Backspace` | Go to the parent folder within the current source |
+| `Alt+Left` / `Alt+Right` | History Back / Forward |
+| `F5` | Refresh |
+| Menu key | Open actions for the selected track |
+
+Parent-folder and history navigation are separate. `Backspace` moves one level up and stops at a local, SAF, or scoped WebDAV source root; it never exposes folders above a configured WebDAV root. Parent navigation is added to history, so `Alt+Left` can return to the folder you left. The on-screen Back/Forward buttons and mouse side buttons also perform history navigation.
+
+**Queue**
+
+| Key | Action |
+| --- | --- |
+| `Delete` | Remove the selected queue item |
+| `Shift+Up` / `Shift+Down` | Reorder the selected queue item |
+| Menu key | Open actions for the selected item |
+
+**Menus and confirmations**
+
+| Key | Action |
+| --- | --- |
+| Menu key | Open a context menu for the selected item; `Shift+F10` is not bound |
+| `Up` / `Down` | Highlight a menu item |
+| `Enter` | Activate the highlighted menu item |
+| `Esc` | Close the menu |
+| `Left` / `Right` | Move between confirmation buttons |
+| `Enter` / `Esc` | Confirm / cancel the focused dialog action |
+
+Key handling is layered: text-field editing takes priority, then an open dialog, menu, or help overlay, then global playback shortcuts, then sidebar/main-view navigation. Settings remain primarily mouse-driven, with the existing `Tab`/`Shift+Tab` text-field behavior.
 
 ### Koofr over WebDAV
 
@@ -221,10 +285,11 @@ The suite is headless and hardware-independent; some tests are platform-specific
 - **Explorer scroll memory (2 tests):** first-visible-item anchors are remembered independently per source, restored only for the matching folder, and pruned when a source is removed.
 - **Per-source navigation memory (2 tests):** local and WebDAV sources restore their last visited folder when reopened, explicit root navigation updates that memory, and changing a remote configuration resets its remembered path to the new root.
 - **WebDAV parsing and folder helpers (6 tests):** namespaced multistatus parsing with failed-propstat handling, URL normalization, percent-decoded names, folder-path normalization (slashes, spaces, Unicode, `.`/`..` rejection), effective root URL composition (including encoded base paths), and legacy settings without a folder field.
-- **Engine integration (9 tests):** local folder validation, explorer navigation, the complete queue/transport/settings flow with a fake audio backend, clearing the queue while playing or paused while preserving the current track and keeping playback state, clearing an inactive queue completely, a no-op clear with only the active track, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, pause-after-current advancing to the next track paused at zero and resuming without a reload, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
+- **Engine integration (10 tests):** local folder validation, explorer navigation and go-to-parent history within a source root, the complete queue/transport/settings flow with a fake audio backend, clearing the queue while playing or paused while preserving the current track and keeping playback state, clearing an inactive queue completely, a no-op clear with only the active track, queue/settings persistence without autoplay, injected audio signals exercising progress, auto-advance, ended state, replay and errors, pause-after-current advancing to the next track paused at zero and resuming without a reload, optional WebDAV folder defaults/normalization/persistence, and an end-to-end WebDAV test using a local PROPFIND + range server. That test configures a `Music` folder root and validates the scoped root listing and breadcrumbs, that the server's parent listing is never exposed, missing-folder rejection in **Test connection**, auth failure messages, non-audio filtering, streamed WAV decoding, cache download and cached replay, password storage outside `settings.json`, and remote removal.
 - **Clear queue prompt (1 test):** the confirmation message reflects playback state and track count, and the action is unavailable when nothing would be removed.
 - **Queue action feedback (4 tests):** queue-count increases trigger pulse feedback, empty counts and removals do not, rapid additions stack up to three pulses, track confirmations and pulses expire after their animations, and the latest track action owns the confirmation.
 - **Tooltips (3 tests):** tooltips wait for the hover delay before showing, stay pending through the settle grace window, appear above the hovered button with a below fallback near the top edge, and clamp horizontally inside the window; the repeat button's tooltip names both the current mode and the mode clicking will switch to.
+- **Keyboard navigation (1 test):** sidebar, Sources, Explorer, and Queue share the same list movement rules for arrows, Page Up/Page Down, Home/End, clamping, and first selection.
 - **Loudness analysis (5 tests):** K-weighting coefficients match the 48 kHz reference; integrated loudness tracks level and gates silence; true-peak detection finds inter-sample peaks; gain respects target, peak ceiling and boost cap; WAV analysis and cache fingerprints round-trip.
 - **Loudness normalization (6 tests):** gain events apply at exact output frames; late gain overrides compensate the volume bar once and expire at the track end; compensation clamps at full volume; the audio runtime schedules overrides and emits applied-volume signals; local queue analysis applies cached gain and persists the settings toggle; late local analysis emits a gain command and compensates the volume bar.
 - **Track reveal (6 tests):** local tracks resolve to their containing folder with nested roots preferred; removed or outside roots are unavailable; WebDAV tracks resolve within a scoped root with decoded folder crumbs; missing or outside WebDAV sources are unavailable; reveal matching finds the track row; reveal scroll centers the row and clamps at list bounds.
