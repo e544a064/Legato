@@ -83,6 +83,16 @@ impl EngineConfig {
 			. ok()
 			. and_then(|path| path.parent().map(Path::to_path_buf))
 		);
+		let appimage_path = (
+			std::env::var_os("APPIMAGE")
+			. filter(|value| !value.is_empty())
+			. map(PathBuf::from)
+			. filter(|path| path.is_absolute())
+		);
+		let portable_base = portable_base_dir(
+			executable_dir.as_deref(),
+			appimage_path.as_deref(),
+		);
 		// Optional overrides make isolated test profiles and development
 		// launches possible without touching the user's real Legato data.
 		let data_override = (
@@ -96,7 +106,7 @@ impl EngineConfig {
 			. map(PathBuf::from)
 		);
 		let (data_dir, cache_dir) = resolve_native_paths(
-			executable_dir.as_deref(),
+			portable_base.as_deref(),
 			data_override,
 			cache_override,
 			base.as_ref().map(|dirs| dirs.data_dir().to_path_buf()),
@@ -127,6 +137,20 @@ impl EngineConfig {
 		self.documents = documents;
 		self
 	}
+}
+
+// AppImages mount the executable under a fresh temporary directory on every
+// launch. Portable markers must be looked up beside the outer .AppImage file
+// so the resolved data folder stays stable between runs.
+pub(crate) fn portable_base_dir(
+	executable_dir: Option<&Path>,
+	appimage_path: Option<&Path>,
+) -> Option<PathBuf> {
+	appimage_path
+	. filter(|path| path.is_absolute())
+	. and_then(Path::parent)
+	. map(Path::to_path_buf)
+	. or_else(|| executable_dir.map(Path::to_path_buf))
 }
 
 fn portable_data_dir(executable_dir: Option<&Path>) -> Option<PathBuf> {

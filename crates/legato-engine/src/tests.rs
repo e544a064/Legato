@@ -14,6 +14,7 @@ use crate::engine::{
 	EngineConfig,
 	EngineHandle,
 	Signal,
+	portable_base_dir,
 	resolve_native_paths,
 	spawn_with_signals_for_tests,
 };
@@ -1985,6 +1986,38 @@ fn portable_paths_use_executable_data_folder() {
 	);
 	assert_eq!(data_dir, exe_dir.join("data"));
 	assert_eq!(cache_dir, exe_dir.join("data").join("cache"));
+}
+
+#[test]
+fn appimage_portable_marker_is_resolved_beside_the_outer_file() {
+	let temp = tempfile::tempdir().unwrap();
+	let app_dir = temp.path().join("downloads");
+	let mount_dir = temp.path().join("mount").join("usr").join("bin");
+	std::fs::create_dir_all(&app_dir).unwrap();
+	std::fs::create_dir_all(&mount_dir).unwrap();
+	std::fs::write(app_dir.join("portable.txt"), "").unwrap();
+	let appimage = app_dir.join("Legato.AppImage");
+
+	let base = portable_base_dir(Some(&mount_dir), Some(&appimage));
+	assert_eq!(base.as_deref(), Some(app_dir.as_path()));
+	let (data_dir, cache_dir) = resolve_native_paths(
+		base.as_deref(),
+		None,
+		None,
+		Some(temp.path().join("platform-data")),
+		Some(temp.path().join("platform-cache")),
+	);
+	assert_eq!(data_dir, app_dir.join("data"));
+	assert_eq!(cache_dir, app_dir.join("data").join("cache"));
+}
+
+#[test]
+fn non_absolute_appimage_paths_do_not_change_portable_resolution() {
+	let temp = tempfile::tempdir().unwrap();
+	let exe_dir = temp.path().join("app");
+	std::fs::create_dir_all(&exe_dir).unwrap();
+	let relative = portable_base_dir(Some(&exe_dir), Some(std::path::Path::new("Legato.AppImage")));
+	assert_eq!(relative.as_deref(), Some(exe_dir.as_path()));
 }
 
 #[test]
