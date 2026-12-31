@@ -652,6 +652,65 @@ fn local_folders_queue_transport_and_settings_flow() {
 }
 
 #[test]
+fn go_parent_moves_up_within_the_source_and_keeps_history() {
+	let temp = tempfile::tempdir().unwrap();
+	let music = temp.path().join("music");
+	std::fs::create_dir_all(music.join("Album").join("Sub")).unwrap();
+	let engine = TestEngine::start(&temp);
+	engine.send(Command::AddLocalRoot { path: music.to_string_lossy().into_owned() });
+	let snapshot = engine.wait_for(
+		"root added",
+		|snapshot| snapshot.settings.local_roots.len() == 1,
+	);
+	let root_id = snapshot.settings.local_roots[0].id.clone();
+	engine.send(Command::OpenLocation(ExplorerLocation::Local {
+		root_id: root_id.clone(),
+		relative: "Album/Sub".to_string(),
+	}));
+	let snapshot = engine.wait_for(
+		"nested folder opened",
+		|snapshot| snapshot.explorer.title == "Sub" && !snapshot.explorer.loading,
+	);
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 3);
+
+	engine.send(Command::GoParent);
+	let snapshot = engine.wait_for(
+		"parent album",
+		|snapshot| snapshot.explorer.title == "Album" && !snapshot.explorer.loading,
+	);
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 2);
+	assert!(snapshot.explorer.can_go_back);
+	assert!(!snapshot.explorer.can_go_forward);
+	assert_eq!(
+		snapshot.explorer.back_location,
+		Some(ExplorerLocation::Local {
+			root_id: root_id.clone(),
+			relative: "Album/Sub".to_string(),
+		}),
+	);
+
+	engine.send(Command::GoParent);
+	let snapshot = engine.wait_for(
+		"source root",
+		|snapshot| snapshot.explorer.title == "music" && !snapshot.explorer.loading,
+	);
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+	engine.send(Command::GoParent);
+	std::thread::sleep(Duration::from_millis(80));
+	let snapshot = engine.handle.latest();
+	assert_eq!(snapshot.explorer.title, "music");
+	assert_eq!(snapshot.explorer.breadcrumbs.len(), 1);
+
+	engine.send(Command::GoBack);
+	let snapshot = engine.wait_for(
+		"history back to album",
+		|snapshot| snapshot.explorer.title == "Album" && !snapshot.explorer.loading,
+	);
+	assert!(snapshot.explorer.can_go_forward);
+	engine.shutdown();
+}
+
+#[test]
 fn clear_queue_while_paused_keeps_current_track_and_paused_state() {
 	let temp = tempfile::tempdir().unwrap();
 	let music = temp.path().join("music");

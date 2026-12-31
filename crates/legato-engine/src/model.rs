@@ -603,6 +603,7 @@ pub enum Command {
 	OpenSource(ExplorerLocation),
 	GoBack,
 	GoForward,
+	GoParent,
 	RefreshExplorer,
 	PlayNow { track: Track },
 	PlayNext { track: Track },

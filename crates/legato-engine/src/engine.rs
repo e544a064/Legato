@@ -1235,6 +1235,18 @@ impl Engine {
 					self.load_explorer(next);
 				}
 			}
+			Command::GoParent => {
+				if let Some(parent) = (
+					self
+					.explorer_breadcrumbs
+					. iter()
+					.rev()
+					.nth(1)
+					.and_then(|crumb| crumb.location.clone())
+				) {
+					self.navigate(parent, true, true);
+				}
+			}
 			Command::RefreshExplorer => {
 				if let Some(location) = self.explorer_location.clone() {
 					self.load_explorer(location);
