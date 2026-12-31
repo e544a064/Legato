@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Legato
+Comment=Cross-platform music player
+Exec=legato
+Icon=io.github.e544a064.legato
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true

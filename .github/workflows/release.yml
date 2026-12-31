@@ -61,7 +61,7 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x86_64
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             name: linux-x86_64
           - os: macos-latest
             name: macos-universal
@@ -92,7 +92,14 @@ jobs:
             libxi-dev \
             libxrandr-dev \
             libxfixes-dev \
-            pkg-config
+            libvulkan1 \
+            libgl1-mesa-dri \
+            mesa-vulkan-drivers \
+            pkg-config \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            zsync
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -149,6 +156,38 @@ jobs:
           cp crates/legato-ui/assets/fonts/OFL.txt "$stage/OFL.txt"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "$stage"
+
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          packaging/linux/build-appimage.sh \
+            "$VERSION" \
+            target/release/legato \
+            "dist/legato-$VERSION-linux-x86_64.AppImage"
+
+      - name: Smoke test Linux AppImage
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          appimage="dist/legato-$VERSION-linux-x86_64.AppImage"
+          extract="$(mktemp -d)"
+          trap 'rm -rf "$extract"' EXIT
+          (
+            cd "$extract"
+            "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null
+          )
+          test -x "$extract/squashfs-root/AppRun"
+          missing="$(ldd "$extract/squashfs-root/usr/bin/legato" | grep 'not found' || true)"
+          if [ -n "$missing" ]; then
+            echo "$missing"
+            exit 1
+          fi
+          test -n "$(find "$extract/squashfs-root" -name 'libayatana-appindicator3.so*' -print -quit)"
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+            bash packaging/linux/smoke-test-appimage.sh "$GITHUB_WORKSPACE/$appimage"
 
       - name: Package macOS app
         if: runner.os == 'macOS'
