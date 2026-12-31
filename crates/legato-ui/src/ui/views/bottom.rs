@@ -6,10 +6,18 @@ use legato_engine::model::{format_duration, AppSnapshot, PlaybackStatus, RepeatM
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600};
-use crate::ui::{Action, ActiveInteraction, CursorKind, Layout, Ui};
+use crate::ui::{Action, ActiveInteraction, CursorKind, Layout, TooltipTarget, Ui};
 
 const TIME_LABEL_WIDTH: f32 = 38.0;
 const SEEK_INSET: f32 = 48.0;
+
+fn repeat_tooltip(mode: RepeatMode) -> &'static str {
+	match mode {
+		RepeatMode::Off => "Repeat is off — click to repeat all tracks",
+		RepeatMode::All => "Repeating all tracks — click to repeat only the current track",
+		RepeatMode::One => "Repeating the current track — click to turn repeat off",
+	}
+}
 
 impl Ui {
 	pub(super) fn draw_bottom_bar(&mut self, layout: &Layout, snapshot: &Arc<AppSnapshot>) {
@@ -102,6 +110,7 @@ impl Ui {
 			shuffle_active,
 			shuffle_active,
 			Some(Action::ToggleShuffle),
+			None,
 		);
 		let has_previous = current.is_some();
 		self.transport_button(
@@ -111,6 +120,7 @@ impl Ui {
 			false,
 			has_previous,
 			has_previous.then_some(Action::TransportPrevious),
+			None,
 		);
 
 		// Play / pause
@@ -155,6 +165,7 @@ impl Ui {
 			false,
 			has_next,
 			has_next.then_some(Action::TransportNext),
+			None,
 		);
 		let repeat_icon = if repeat_mode == RepeatMode::One {
 			Icon::RepeatOne
@@ -168,6 +179,7 @@ impl Ui {
 			repeat_active,
 			true,
 			Some(Action::CycleRepeat),
+			Some(repeat_tooltip(repeat_mode)),
 		);
 
 		// Seek row
@@ -366,6 +378,7 @@ impl Ui {
 		active: bool,
 		enabled: bool,
 		action: Option<Action>,
+		tooltip: Option<&'static str>,
 	) {
 		let id = self.reserve_id();
 		let hovered = enabled && self.is_hovered(id);
@@ -389,6 +402,39 @@ impl Ui {
 		if let Some(action) = action {
 			let hit = Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
 			self.push_hotspot(id, hit, action, CursorKind::PointingHand);
+			if let Some(label) = tooltip {
+				self.tooltip_targets.push(TooltipTarget { id, rect: hit, label });
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn repeat_tooltips_describe_current_and_next_modes() {
+		let cases = [
+			(
+				RepeatMode::Off,
+				RepeatMode::All,
+				"Repeat is off — click to repeat all tracks",
+			),
+			(
+				RepeatMode::All,
+				RepeatMode::One,
+				"Repeating all tracks — click to repeat only the current track",
+			),
+			(
+				RepeatMode::One,
+				RepeatMode::Off,
+				"Repeating the current track — click to turn repeat off",
+			),
+		];
+		for (mode, next, label) in cases {
+			assert_eq!(mode.next(), next);
+			assert_eq!(repeat_tooltip(mode), label);
 		}
 	}
 }
