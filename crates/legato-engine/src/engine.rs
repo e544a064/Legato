@@ -592,12 +592,14 @@ impl Engine {
 	}
 
 	fn notify(&mut self, kind: NoticeKind, message: impl Into<String>) {
+		let message = message.into();
+		log::info!("notice {kind:?}: {message}");
 		self.notice_id += 1;
 		self.notice = Some(NoticeState {
 			notice: Notice {
 				id: self.notice_id,
 				kind,
-				message: message.into(),
+				message,
 			},
 			created: Instant::now(),
 		});
@@ -2149,6 +2151,7 @@ impl Engine {
 				});
 			}
 			Err(error) => {
+				log::warn!("explorer error: {error}");
 				self.explorer_loading = false;
 				self.explorer_error = Some(error);
 			}
@@ -2169,6 +2172,7 @@ impl Engine {
 						self.explorer_error = None;
 					}
 					Err(error) => {
+						log::warn!("explorer error: {error}");
 						self.explorer_entries.clear();
 						if let Some(location) = &self.explorer_location {
 							let key = location.source_key();
