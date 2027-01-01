@@ -127,7 +127,7 @@ struct Gpu {
 	config: wgpu::SurfaceConfiguration,
 	// The GL backend's EGL display belongs to the instance. Keep it alive
 	// after surface and adapter creation and drop it last.
-	_instance: wgpu::Instance,
+	_instance: Option<wgpu::Instance>,
 }
 
 struct App {
@@ -429,7 +429,7 @@ impl App {
 			device,
 			queue,
 			config,
-			_instance: instance,
+			_instance: Some(instance),
 		})
 	}
 
@@ -893,6 +893,19 @@ impl ApplicationHandler<UserEvent> for App {
 	}
 
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+		#[cfg(feature = "portmaster")]
+		if let Some(instance) = (
+			self
+			. gpu
+			. as_mut()
+			. and_then(|gpu| gpu._instance.take())
+		) {
+			// wgpu-hal 22's GL backend calls eglTerminate while dropping the
+			// instance after the internal X11 display is closed, which panics
+			// inside khronos-egl. Keep the EGL display alive until process exit
+			// so the exit chord can shut down cleanly.
+			std::mem::forget(instance);
+		}
 		self.engine.shutdown();
 	}
 }
