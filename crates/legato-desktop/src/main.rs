@@ -283,16 +283,31 @@ impl App {
 		// Vulkan is tried first on Windows because wgpu 22's DX12 backend logs an
 		// initial swapchain state validation error on the first frame. DX12 is
 		// still available as a fallback for systems without a Vulkan driver.
-		let backend_candidates: &[wgpu::Backends] = if cfg!(target_os = "windows") {
-			&[wgpu::Backends::VULKAN, wgpu::Backends::DX12]
+		let backend_override = match std::env::var("LEGATO_WGPU_BACKEND") {
+			Ok(value) if matches!(value.as_str(), "gl" | "gles" | "opengl") => {
+				Some(wgpu::Backends::GL)
+			}
+			Ok(value) if matches!(value.as_str(), "vulkan" | "vk") => {
+				Some(wgpu::Backends::VULKAN)
+			}
+			Ok(value) if !value.is_empty() => {
+				log::warn!("ignoring unknown LEGATO_WGPU_BACKEND value {value:?}");
+				None
+			}
+			_ => None,
+		};
+		let backend_candidates: Vec<wgpu::Backends> = if let Some(backends) = backend_override {
+			vec![backends]
+		} else if cfg!(target_os = "windows") {
+			vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12]
 		} else if cfg!(target_os = "macos") {
-			&[wgpu::Backends::METAL]
+			vec![wgpu::Backends::METAL]
 		} else {
-			&[wgpu::Backends::VULKAN, wgpu::Backends::GL]
+			vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
 		};
 		let mut selected: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
 		let mut last_error = String::from("no graphics backend was available");
-		for backends in backend_candidates {
+		for backends in &backend_candidates {
 			let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
 				backends: *backends,
 				..Default::default()

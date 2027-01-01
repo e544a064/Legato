@@ -1,6 +1,7 @@
 #!/bin/bash
 
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+ESUDO=${ESUDO:-}
 
 if [ -d "/opt/system/Tools/PortMaster/" ]; then
 	controlfolder="/opt/system/Tools/PortMaster"
@@ -34,7 +35,6 @@ fi
 cd "$GAMEDIR" || exit 1
 
 chmod +x "$GAMEDIR/legato" 2>/dev/null
-export WINIT_X11_SCALE_FACTOR=1
 export LEGATO_DATA_DIR="$GAMEDIR/data"
 export LEGATO_CACHE_DIR="$GAMEDIR/data/cache"
 mkdir -p "$LEGATO_DATA_DIR" "$LEGATO_CACHE_DIR"
@@ -44,8 +44,12 @@ fi
 LOG="$LEGATO_DATA_DIR/legato.log"
 : > "$LOG"
 
+weston_dir="/tmp/legato-weston"
+weston_runtime="weston_pkg_0.2"
+weston_mounted="0"
 GPID=""
 APP_PID=""
+
 cleanup() {
 	if [ -n "$GPID" ]; then
 		kill "$GPID" 2>/dev/null
@@ -55,10 +59,60 @@ cleanup() {
 		kill "$APP_PID" 2>/dev/null
 		wait "$APP_PID" 2>/dev/null
 	fi
+	if [ "$weston_mounted" = "1" ]; then
+		$ESUDO "$weston_dir/westonwrap.sh" cleanup >/dev/null 2>&1
+		if [ "${PM_CAN_MOUNT:-Y}" != "N" ]; then
+			$ESUDO umount "$weston_dir" >/dev/null 2>&1
+		fi
+		weston_mounted="0"
+	fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [ -z "$controlfolder" ]; then
+	echo "PortMaster runtime folder was not found." >>"$LOG"
+	PM_ERROR="PortMaster runtime folder was not found."
+else
+	PM_ERROR=""
+fi
+
+if [ -z "$PM_ERROR" ] && [ ! -f "$controlfolder/libs/${weston_runtime}.squashfs" ]; then
+	harbourmaster="$controlfolder/harbourmaster"
+	if [ -x "$harbourmaster" ]; then
+		$ESUDO "$harbourmaster" --quiet --no-check runtime_check "${weston_runtime}.squashfs"
+	fi
+fi
+if [ -z "$PM_ERROR" ] && [ ! -f "$controlfolder/libs/${weston_runtime}.squashfs" ]; then
+	PM_ERROR="PortMaster Westonpack runtime ${weston_runtime} is missing."
+fi
+if [ -n "$PM_ERROR" ]; then
+	echo "$PM_ERROR" >>"$LOG"
+	type pm_message >/dev/null 2>&1 && pm_message "$PM_ERROR"
+	sleep 3
+	exit 1
+fi
+
+$ESUDO mkdir -p "$weston_dir"
+if [ "${PM_CAN_MOUNT:-Y}" != "N" ]; then
+	$ESUDO umount "$weston_dir" >/dev/null 2>&1
+fi
+if ! $ESUDO mount "$controlfolder/libs/${weston_runtime}.squashfs" "$weston_dir"; then
+	echo "Could not mount Westonpack runtime." >>"$LOG"
+	type pm_message >/dev/null 2>&1 && pm_message "Legato could not mount the Westonpack runtime."
+	sleep 3
+	exit 1
+fi
+weston_mounted="1"
+
+if [ ! -x "$weston_dir/westonwrap.sh" ]; then
+	echo "Westonpack launcher was not found after mounting." >>"$LOG"
+	exit 1
+fi
+
+SCREEN_WIDTH=${DISPLAY_WIDTH:-720}
+SCREEN_HEIGHT=${DISPLAY_HEIGHT:-480}
 
 if [ -n "${GPTOKEYB:-}" ]; then
 	"$GPTOKEYB" "legato" -c "$GAMEDIR/legato.gptk" >/dev/null 2>&1 &
@@ -68,7 +122,13 @@ elif command -v gptokeyb >/dev/null 2>&1; then
 	GPID=$!
 fi
 
-"$GAMEDIR/legato" >>"$LOG" 2>&1 &
+echo "Launching Legato through Westonpack (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, GLES)." >>"$LOG"
+$ESUDO env CRUSTY_RESOLUTION="${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
+	"$weston_dir/westonwrap.sh" headless noop kiosk crusty_x11egl \
+	XDG_DATA_HOME="$LEGATO_DATA_DIR" \
+	WINIT_X11_SCALE_FACTOR=1 \
+	LEGATO_WGPU_BACKEND=gl \
+	"$GAMEDIR/legato" >>"$LOG" 2>&1 &
 APP_PID=$!
 wait "$APP_PID"
 STATUS=$?
