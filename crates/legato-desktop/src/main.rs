@@ -125,6 +125,9 @@ struct Gpu {
 	device: wgpu::Device,
 	queue: wgpu::Queue,
 	config: wgpu::SurfaceConfiguration,
+	// The GL backend's EGL display belongs to the instance. Keep it alive
+	// after surface and adapter creation and drop it last.
+	_instance: wgpu::Instance,
 }
 
 struct App {
@@ -305,7 +308,11 @@ impl App {
 		} else {
 			vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
 		};
-		let mut selected: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
+		let mut selected: Option<(
+			wgpu::Instance,
+			wgpu::Surface<'static>,
+			wgpu::Adapter,
+		)> = None;
 		let mut last_error = String::from("no graphics backend was available");
 		for backends in &backend_candidates {
 			log::info!("initializing wgpu backend {backends:?}");
@@ -330,13 +337,13 @@ impl App {
 				force_fallback_adapter: false,
 			}));
 			if let Some(adapter) = adapter {
-				selected = Some((surface, adapter));
+				selected = Some((instance, surface, adapter));
 				break;
 			}
 			log::warn!("no suitable wgpu adapter found with {backends:?}");
 			last_error = format!("no suitable GPU adapter was found with {backends:?}");
 		}
-		let (surface, adapter) = selected.ok_or_else(|| anyhow!("{last_error}"))?;
+		let (instance, surface, adapter) = selected.ok_or_else(|| anyhow!("{last_error}"))?;
 		let adapter_info = adapter.get_info();
 		log::info!(
 			"using wgpu backend {:?}, adapter {:?} ({:?})",
@@ -395,6 +402,7 @@ impl App {
 			device,
 			queue,
 			config,
+			_instance: instance,
 		})
 	}
 
@@ -899,7 +907,7 @@ fn init_tray_backend() {}
 fn main() -> Result<()> {
 	env_logger::Builder::from_env(
 		env_logger::Env::default().default_filter_or(
-			"error,legato_engine=info,legato_desktop=info",
+			"error,legato_engine=info,legato=info",
 		),
 	)
 	. format_timestamp_millis()

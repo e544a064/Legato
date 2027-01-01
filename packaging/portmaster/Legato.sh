@@ -128,7 +128,7 @@ $ESUDO env CRUSTY_RESOLUTION="${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
 	XDG_DATA_HOME="$LEGATO_DATA_DIR" \
 	WINIT_X11_SCALE_FACTOR=1 \
 	LEGATO_WGPU_BACKEND=gl \
-	RUST_LOG=error,legato_engine=info,legato_desktop=info,wgpu_hal=debug,wgpu_core=debug \
+	RUST_LOG=error,legato_engine=info,legato=info,wgpu_hal=debug,wgpu_core=debug \
 	EGL_LOG_LEVEL=debug \
 	RUST_BACKTRACE=1 \
 	"$GAMEDIR/legato" >>"$LOG" 2>&1 &
