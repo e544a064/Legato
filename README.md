@@ -111,6 +111,8 @@ Press `?` or `F1` in the app to show the shortcut overlay; `Esc`, `?`, `F1`, or 
 | Key | Action |
 | --- | --- |
 | `Tab` | Switch between the sidebar and main content when not editing text |
+| `Left` from main content | Move focus to the sidebar |
+| `Right` from sidebar | Move focus back to main content |
 | `Tab` / `Shift+Tab` in a text field | Move between form fields |
 | `Esc` in a text field | Leave the field |
 | `Up` / `Down` | Select the previous / next item |
@@ -203,7 +205,7 @@ This downloads pinned Zig and pkgconf copies plus `cargo-zigbuild`, extracts a c
 
 Install the archive through PortMaster so that `Legato.sh` and `legato/` appear in the ports folder, then launch **Legato** from the Ports menu. The launcher seeds a persistent data folder under `<ports>/legato/data/`, presets `/roms/music` as the Music source on first launch, starts `gptokeyb`, mounts PortMaster’s `weston_pkg_0.2` Westonpack runtime to provide the X11/EGL display on stock-style firmwares, forces wgpu’s GLES backend, and writes logs (including Westonpack output) to `<ports>/legato/data/legato.log`.
 
-Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), X = Menu key, Y = cycle repeat, Start = play/pause, Select = Tab, L = Ctrl, R = Shift, and L+R+Start exits Legato.
+Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), X = Menu key, Y = cycle repeat, Start = play/pause, Select = Tab, L = Ctrl, R = Shift, and L+R+Start exits Legato. When the queue is empty on startup, focus starts in the sidebar; plain Left from main content moves focus to the sidebar and plain Right returns.
 
 ### Android build
 

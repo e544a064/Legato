@@ -668,6 +668,23 @@ fn action_focuses_main_content(action: &Action) -> bool {
 	)
 }
 
+fn focus_zone_shortcut(
+	focus_zone: FocusZone,
+	key: &KeyInput,
+	ctrl: bool,
+	shift: bool,
+	alt: bool,
+) -> Option<FocusZone> {
+	if ctrl || shift || alt {
+		return None;
+	}
+	match (focus_zone, key) {
+		(FocusZone::Main, KeyInput::Left) => Some(FocusZone::Sidebar),
+		(FocusZone::Sidebar, KeyInput::Right) => Some(FocusZone::Main),
+		_ => None,
+	}
+}
+
 fn list_navigation(
 	current: Option<usize>,
 	len: usize,
@@ -961,7 +978,8 @@ impl Ui {
 	) -> Self {
 		let painter = Painter::new(device, queue, format);
 		let explorer_location = snapshot.explorer.location.clone();
-		Self {
+		let start_in_sidebar = snapshot.queue.items.is_empty();
+		let mut ui = Self {
 			engine,
 			snapshot,
 			painter,
@@ -969,7 +987,11 @@ impl Ui {
 			view: MainView::Queue,
 			settings_tab: SettingsTab::Folders,
 			layout: Layout::default(),
-			focus_zone: FocusZone::Main,
+			focus_zone: if start_in_sidebar {
+				FocusZone::Sidebar
+			} else {
+				FocusZone::Main
+			},
 			modifiers: HeldModifiers::default(),
 			hint_geometry: ModifierHintGeometry::default(),
 			pointer: (-1.0, -1.0),
@@ -1054,7 +1076,11 @@ impl Ui {
 			last_caret_toggle: Instant::now(),
 			snapshot_received_at: Instant::now(),
 			queue_feedback: QueueFeedback::default(),
+		};
+		if start_in_sidebar {
+			ui.ensure_sidebar_selection();
 		}
+		ui
 	}
 
 	pub fn set_layout(&mut self, layout_mode: UiLayout) {
@@ -3122,6 +3148,13 @@ impl Ui {
 			}
 			return;
 		}
+		if let Some(zone) = focus_zone_shortcut(self.focus_zone, &key, ctrl, shift, alt) {
+			self.focus_zone = zone;
+			if zone == FocusZone::Sidebar {
+				self.ensure_sidebar_selection();
+			}
+			return;
+		}
 		match self.focus_zone {
 			FocusZone::Sidebar => {
 				if matches!(
@@ -5036,6 +5069,38 @@ mod tests {
 		assert!(!action_focuses_main_content(&Action::SettingsTab(
 			SettingsTab::Audio,
 		)));
+	}
+
+	#[test]
+	fn plain_left_and_right_switch_between_main_and_sidebar() {
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Main, &KeyInput::Left, false, false, false),
+			Some(FocusZone::Sidebar),
+		);
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Sidebar, &KeyInput::Right, false, false, false),
+			Some(FocusZone::Main),
+		);
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Main, &KeyInput::Right, false, false, false),
+			None,
+		);
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Sidebar, &KeyInput::Left, false, false, false),
+			None,
+		);
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Main, &KeyInput::Left, true, false, false),
+			None,
+		);
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Main, &KeyInput::Left, false, true, false),
+			None,
+		);
+		assert_eq!(
+			focus_zone_shortcut(FocusZone::Main, &KeyInput::Left, false, false, true),
+			None,
+		);
 	}
 
 	#[test]
