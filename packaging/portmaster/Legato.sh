@@ -52,12 +52,21 @@ APP_PID=""
 
 cleanup() {
 	if [ -n "$GPID" ]; then
-		kill "$GPID" 2>/dev/null
+		$ESUDO kill "$GPID" 2>/dev/null
 		wait "$GPID" 2>/dev/null
+		GPID=""
 	fi
 	if [ -n "$APP_PID" ]; then
 		kill "$APP_PID" 2>/dev/null
 		wait "$APP_PID" 2>/dev/null
+		APP_PID=""
+	fi
+	# GPTOKEYB is usually a sudo wrapper, so $! is not necessarily gptokeyb itself.
+	if command -v pidof >/dev/null 2>&1; then
+		gptokeyb_pids="$(pidof gptokeyb 2>/dev/null)"
+		if [ -n "$gptokeyb_pids" ]; then
+			$ESUDO kill -9 $gptokeyb_pids 2>/dev/null
+		fi
 	fi
 	if [ "$weston_mounted" = "1" ]; then
 		$ESUDO "$weston_dir/westonwrap.sh" cleanup >/dev/null 2>&1
@@ -115,11 +124,15 @@ SCREEN_WIDTH=${DISPLAY_WIDTH:-720}
 SCREEN_HEIGHT=${DISPLAY_HEIGHT:-480}
 
 if [ -n "${GPTOKEYB:-}" ]; then
-	"$GPTOKEYB" "legato" -c "$GAMEDIR/legato.gptk" >/dev/null 2>&1 &
+	echo "Starting gptokeyb: $GPTOKEYB" >>"$LOG"
+	$GPTOKEYB "legato" -c "$GAMEDIR/legato.gptk" >>"$LOG" 2>&1 &
 	GPID=$!
 elif command -v gptokeyb >/dev/null 2>&1; then
-	gptokeyb "legato" -c "$GAMEDIR/legato.gptk" >/dev/null 2>&1 &
+	echo "Starting gptokeyb from PATH." >>"$LOG"
+	gptokeyb "legato" -c "$GAMEDIR/legato.gptk" >>"$LOG" 2>&1 &
 	GPID=$!
+else
+	echo "gptokeyb was not found; controls will not be mapped." >>"$LOG"
 fi
 
 echo "Launching Legato through Westonpack (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, GLES diagnostics)." >>"$LOG"

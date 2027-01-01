@@ -470,7 +470,10 @@ impl App {
 		);
 		let _ = window.set_theme(Some(winit::window::Theme::Dark));
 		#[cfg(feature = "portmaster")]
-		let _ = window.set_cursor_visible(false);
+		{
+			let _ = window.set_cursor_visible(false);
+			window.focus_window();
+		}
 		let gpu = Self::create_gpu(window.clone())?;
 		let scale = window.scale_factor();
 		let snapshot = self.engine.latest();
@@ -660,7 +663,16 @@ impl App {
 
 	fn handle_key(&mut self, event: &winit::event::KeyEvent) {
 		#[cfg(feature = "portmaster")]
+		log::info!(
+			"key event: logical={:?} physical={:?} repeat={} modifiers={:?}",
+			event.logical_key,
+			event.physical_key,
+			event.repeat,
+			self.modifiers,
+		);
+		#[cfg(feature = "portmaster")]
 		if !event.repeat && is_portmaster_exit_chord(&event.logical_key, self.modifiers) {
+			log::info!("PortMaster exit chord pressed");
 			let _ = self.proxy.send_event(UserEvent::Quit);
 			return;
 		}
@@ -823,6 +835,8 @@ impl ApplicationHandler<UserEvent> for App {
 			WindowEvent::ModifiersChanged(modifiers) => {
 				let state = modifiers.state();
 				self.modifiers = state;
+				#[cfg(feature = "portmaster")]
+				log::info!("keyboard modifiers changed: {state:?}");
 				self.send_ui_input(UiInput::Modifiers {
 					ctrl: state.control_key(),
 					shift: state.shift_key(),
@@ -837,8 +851,12 @@ impl ApplicationHandler<UserEvent> for App {
 			WindowEvent::Ime(Ime::Commit(text)) => {
 				self.send_ui_input(UiInput::Text(text));
 			}
-			WindowEvent::Focused(false) => {
-				self.send_ui_input(UiInput::FocusLost);
+			WindowEvent::Focused(focused) => {
+				#[cfg(feature = "portmaster")]
+				log::info!("window focus changed: {focused}");
+				if !focused {
+					self.send_ui_input(UiInput::FocusLost);
+				}
 			}
 			_ => {}
 		}
