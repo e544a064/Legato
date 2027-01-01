@@ -351,19 +351,34 @@ impl App {
 			adapter_info.name,
 			adapter_info.device_type,
 		);
-		let (device, queue) = (
-			pollster::block_on(adapter.request_device(
-				&wgpu::DeviceDescriptor {
-					label: Some("legato device"),
-					required_features: wgpu::Features::empty(),
-					required_limits: wgpu::Limits::default(),
-					memory_hints: wgpu::MemoryHints::default(),
-				},
-				None,
-			))
-			. context("could not create the GPU device")?
-		);
+		// Request the limits the adapter actually supports. wgpu's default
+		// limits require 8 storage buffers per shader stage, while GLES 3.2
+		// devices such as Mali-G31 commonly expose only 4.
+		let limits = adapter.limits();
+		log::info!("requesting wgpu device with adapter limits");
+		let (device, queue) = match pollster::block_on(adapter.request_device(
+			&wgpu::DeviceDescriptor {
+				label: Some("legato device"),
+				required_features: wgpu::Features::empty(),
+				required_limits: limits,
+				memory_hints: wgpu::MemoryHints::default(),
+			},
+			None,
+		)) {
+			Ok(pair) => pair,
+			Err(error) => {
+				log::error!("could not create the GPU device: {error}");
+				return Err(anyhow!("could not create the GPU device: {error}"));
+			}
+		};
+		log::info!("wgpu device created; querying surface capabilities");
 		let capabilities = surface.get_capabilities(&adapter);
+		log::info!(
+			"surface capabilities: formats={:?}, alpha_modes={:?}, present_modes={:?}",
+			capabilities.formats,
+			capabilities.alpha_modes,
+			capabilities.present_modes,
+		);
 		// UI colors are authored in sRGB display values, so prefer a non-sRGB
 		// surface format to write them without an extra transfer function.
 		let format = capabilities
@@ -377,7 +392,10 @@ impl App {
 			),
 		)
 		. or_else(|| capabilities.formats.first().copied())
-		. ok_or_else(|| anyhow!("the rendering surface has no supported formats"))?;
+		. ok_or_else(|| {
+			log::error!("the rendering surface has no supported formats");
+			anyhow!("the rendering surface has no supported formats")
+		})?;
 		let alpha_mode = (
 			capabilities
 			. alpha_modes
@@ -396,7 +414,16 @@ impl App {
 			alpha_mode,
 			view_formats: vec![],
 		};
+		log::info!(
+			"configuring surface: {}x{} format={:?} alpha_mode={:?} present_mode={:?}",
+			config.width,
+			config.height,
+			config.format,
+			config.alpha_mode,
+			config.present_mode,
+		);
 		surface.configure(&device, &config);
+		log::info!("wgpu surface configured");
 		Ok(Gpu {
 			surface,
 			device,
