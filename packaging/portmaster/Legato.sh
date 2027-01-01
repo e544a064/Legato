@@ -122,12 +122,15 @@ elif command -v gptokeyb >/dev/null 2>&1; then
 	GPID=$!
 fi
 
-echo "Launching Legato through Westonpack (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, GLES)." >>"$LOG"
+echo "Launching Legato through Westonpack (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, GLES diagnostics)." >>"$LOG"
 $ESUDO env CRUSTY_RESOLUTION="${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
 	"$weston_dir/westonwrap.sh" headless noop kiosk crusty_x11egl \
 	XDG_DATA_HOME="$LEGATO_DATA_DIR" \
 	WINIT_X11_SCALE_FACTOR=1 \
 	LEGATO_WGPU_BACKEND=gl \
+	RUST_LOG=error,legato_engine=info,legato_desktop=info,wgpu_hal=debug,wgpu_core=debug \
+	EGL_LOG_LEVEL=debug \
+	RUST_BACKTRACE=1 \
 	"$GAMEDIR/legato" >>"$LOG" 2>&1 &
 APP_PID=$!
 wait "$APP_PID"

@@ -308,6 +308,7 @@ impl App {
 		let mut selected: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
 		let mut last_error = String::from("no graphics backend was available");
 		for backends in &backend_candidates {
+			log::info!("initializing wgpu backend {backends:?}");
 			let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
 				backends: *backends,
 				..Default::default()
@@ -315,12 +316,14 @@ impl App {
 			let surface = match instance.create_surface(window.clone()) {
 				Ok(surface) => surface,
 				Err(error) => {
+					log::warn!("could not create wgpu surface with {backends:?}: {error}");
 					last_error = format!(
 						"could not create the rendering surface with {backends:?}: {error}",
 					);
 					continue;
 				}
 			};
+			log::info!("wgpu surface created with {backends:?}; requesting adapter");
 			let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
 				power_preference: wgpu::PowerPreference::LowPower,
 				compatible_surface: Some(&surface),
@@ -330,6 +333,7 @@ impl App {
 				selected = Some((surface, adapter));
 				break;
 			}
+			log::warn!("no suitable wgpu adapter found with {backends:?}");
 			last_error = format!("no suitable GPU adapter was found with {backends:?}");
 		}
 		let (surface, adapter) = selected.ok_or_else(|| anyhow!("{last_error}"))?;
