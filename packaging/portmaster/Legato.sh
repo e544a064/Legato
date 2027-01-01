@@ -35,15 +35,25 @@ fi
 cd "$GAMEDIR" || exit 1
 
 chmod +x "$GAMEDIR/legato" 2>/dev/null
+ROMS_ROOT="$(cd "$GAMEDIR/../.." 2>/dev/null && pwd)"
+if [ -z "$ROMS_ROOT" ]; then
+	ROMS_ROOT="/roms"
+fi
+MUSIC_DIR="$ROMS_ROOT/music"
 export LEGATO_DATA_DIR="$GAMEDIR/data"
 export LEGATO_CACHE_DIR="$GAMEDIR/data/cache"
 mkdir -p "$LEGATO_DATA_DIR" "$LEGATO_CACHE_DIR"
 if [ ! -f "$LEGATO_DATA_DIR/settings.json" ]; then
-	cp "$GAMEDIR/default-settings.json" "$LEGATO_DATA_DIR/settings.json"
+	sed "s|\"/roms/music\"|\"$MUSIC_DIR\"|g" "$GAMEDIR/default-settings.json" >"$LEGATO_DATA_DIR/settings.json"
 fi
 LOG="$LEGATO_DATA_DIR/legato.log"
 : > "$LOG"
 echo "Data folder: $LEGATO_DATA_DIR" >>"$LOG"
+if [ -d "$MUSIC_DIR" ]; then
+	echo "Music folder: $MUSIC_DIR (found)" >>"$LOG"
+else
+	echo "Music folder: $MUSIC_DIR (not found)" >>"$LOG"
+fi
 if [ -f "$LEGATO_DATA_DIR/settings.json" ]; then
 	echo "Using settings file: $LEGATO_DATA_DIR/settings.json" >>"$LOG"
 else
