@@ -193,6 +193,14 @@ The script downloads pinned `linuxdeploy`, `appimagetool` and GTK plugin copies 
 
 The manual **PortMaster POC** workflow builds an experimental aarch64 package without tray, GTK, or desktop dialog dependencies. It produces the `legato-portmaster-poc` artifact containing `Legato.zip` for manual testing.
 
+To build the same package locally on Windows without WSL or Docker:
+
+```powershell
+.\packaging\portmaster\build-local.ps1
+```
+
+This downloads pinned Zig and pkgconf copies plus `cargo-zigbuild`, extracts a cached Debian Bullseye ARM64 sysroot under `target/portmaster-local/`, cross-compiles with a glibc 2.31 target, and writes `dist/Legato.zip` with Unix executable permissions preserved. The first run needs network access; later runs reuse the cached tools and sysroot. Python 3 is required.
+
 Extract the archive into `/roms/ports/` so that `/roms/ports/Legato.sh` and `/roms/ports/legato/` exist, then launch **Legato** from the Ports menu. The launcher seeds a persistent data folder under `/roms/ports/legato/data/`, presets `/roms/music` as the Music source on first launch, starts `gptokeyb`, and writes logs to `/roms/ports/legato/data/legato.log`.
 
 Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), X = Menu key, Y = cycle repeat, Start = play/pause, Select = Tab, L = Ctrl, R = Shift, and L+R+Start exits Legato.
