@@ -43,23 +43,22 @@ if [ ! -f "$LEGATO_DATA_DIR/settings.json" ]; then
 fi
 LOG="$LEGATO_DATA_DIR/legato.log"
 : > "$LOG"
+echo "Data folder: $LEGATO_DATA_DIR" >>"$LOG"
+if [ -f "$LEGATO_DATA_DIR/settings.json" ]; then
+	echo "Using settings file: $LEGATO_DATA_DIR/settings.json" >>"$LOG"
+else
+	echo "Settings file was not seeded." >>"$LOG"
+fi
 
 weston_dir="/tmp/legato-weston"
 weston_runtime="weston_pkg_0.2"
 weston_mounted="0"
 GPID=""
-APP_PID=""
 
 cleanup() {
 	if [ -n "$GPID" ]; then
 		$ESUDO kill "$GPID" 2>/dev/null
-		wait "$GPID" 2>/dev/null
 		GPID=""
-	fi
-	if [ -n "$APP_PID" ]; then
-		kill "$APP_PID" 2>/dev/null
-		wait "$APP_PID" 2>/dev/null
-		APP_PID=""
 	fi
 	# GPTOKEYB is usually a sudo wrapper, so $! is not necessarily gptokeyb itself.
 	if command -v pidof >/dev/null 2>&1; then
@@ -69,9 +68,11 @@ cleanup() {
 		fi
 	fi
 	if [ "$weston_mounted" = "1" ]; then
-		$ESUDO "$weston_dir/westonwrap.sh" cleanup >/dev/null 2>&1
+		echo "Stopping Westonpack runtime." >>"$LOG"
+		$ESUDO "$weston_dir/westonwrap.sh" cleanup >>"$LOG" 2>&1
 		if [ "${PM_CAN_MOUNT:-Y}" != "N" ]; then
-			$ESUDO umount "$weston_dir" >/dev/null 2>&1
+			echo "Unmounting Westonpack runtime." >>"$LOG"
+			$ESUDO umount "$weston_dir" >>"$LOG" 2>&1
 		fi
 		weston_mounted="0"
 	fi
@@ -135,21 +136,25 @@ else
 	echo "gptokeyb was not found; controls will not be mapped." >>"$LOG"
 fi
 
-echo "Launching Legato through Westonpack (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, GLES diagnostics)." >>"$LOG"
+echo "Launching Legato through Westonpack (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, GLES)." >>"$LOG"
 $ESUDO env CRUSTY_RESOLUTION="${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
 	"$weston_dir/westonwrap.sh" headless noop kiosk crusty_x11egl \
 	XDG_DATA_HOME="$LEGATO_DATA_DIR" \
+	LEGATO_DATA_DIR="$LEGATO_DATA_DIR" \
+	LEGATO_CACHE_DIR="$LEGATO_CACHE_DIR" \
 	WINIT_X11_SCALE_FACTOR=1 \
 	LEGATO_WGPU_BACKEND=gl \
 	RUST_LOG=error,legato_engine=info,legato=info,wgpu_hal=debug,wgpu_core=debug \
 	EGL_LOG_LEVEL=debug \
 	RUST_BACKTRACE=1 \
-	"$GAMEDIR/legato" >>"$LOG" 2>&1 &
-APP_PID=$!
-wait "$APP_PID"
+	"$GAMEDIR/legato" >>"$LOG" 2>&1
 STATUS=$?
-APP_PID=""
+echo "Legato exited with status $STATUS." >>"$LOG"
 cleanup
 trap - EXIT INT TERM
-type pm_finish >/dev/null 2>&1 && pm_finish
+if type pm_finish >/dev/null 2>&1; then
+	echo "Finishing PortMaster launch." >>"$LOG"
+	pm_finish
+	echo "PortMaster finish completed." >>"$LOG"
+fi
 exit "$STATUS"
