@@ -259,6 +259,12 @@ impl Ui {
 		self.hint_geometry = Default::default();
 
 		self.painter.begin_frame(queue, width, height, scale, width_px, height_px);
+		if self.lock_screen {
+			self.painter.set_text_occluders(Vec::new());
+			self.draw_lock_screen(&layout);
+			self.painter.paint(device, queue, encoder, target);
+			return;
+		}
 		let text_occluders = self.overlay_occluders(&layout, &snapshot, now);
 		self.tooltip_targets.clear();
 		self.text_fields.clear();
@@ -323,6 +329,67 @@ impl Ui {
 		};
 		self.set_hovered_id(hovered);
 		self.painter.paint(device, queue, encoder, target);
+	}
+
+	fn draw_lock_screen(&mut self, layout: &Layout) {
+		self.painter.rect(
+			Rect::new(0.0, 0.0, layout.width, layout.height),
+			Color::hex(0x000000),
+		);
+		let unit = (layout.width.min(layout.height) / 480.0).clamp(0.7, 1.4);
+		let tile_size = 96.0 * unit;
+		let title_size = 30.0 * unit;
+		let heading_size = 16.0 * unit;
+		let hint_size = 13.0 * unit;
+		let title_h = 38.0 * unit;
+		let heading_h = 24.0 * unit;
+		let hint_h = 20.0 * unit;
+		let gap_tile_title = 18.0 * unit;
+		let gap_title_heading = 14.0 * unit;
+		let gap_heading_hint = 8.0 * unit;
+		let total = (
+			tile_size + gap_tile_title + title_h + gap_title_heading
+				+ heading_h + gap_heading_hint + hint_h
+		);
+		let center_x = layout.width * 0.5;
+		let mut y = ((layout.height - total) * 0.5).max(12.0);
+		let tile = Rect::new(center_x - tile_size * 0.5, y, tile_size, tile_size);
+		self.painter.shadow(tile, 24.0 * unit);
+		self.painter.rounded_rect_gradient(
+			tile,
+			24.0 * unit,
+			theme::ACCENT_BRIGHT,
+			theme::ACCENT,
+		);
+		icons::draw(
+			&mut self.painter,
+			center_x,
+			y + tile_size * 0.5,
+			Icon::CClef,
+			tile_size * 0.72,
+			theme::ACCENT_DARK,
+		);
+		y += tile_size + gap_tile_title;
+		self.painter.text_in(
+			Rect::new(0.0, y, layout.width, title_h),
+			"Legato",
+			style(title_size, w700(), theme::TEXT),
+			Align::Center,
+		);
+		y += title_h + gap_title_heading;
+		self.painter.text_in(
+			Rect::new(0.0, y, layout.width, heading_h),
+			"Input locked",
+			style(heading_size, w600(), theme::TEXT),
+			Align::Center,
+		);
+		y += heading_h + gap_heading_hint;
+		self.painter.text_in(
+			Rect::new(0.0, y, layout.width, hint_h),
+			"Press L + R + A to unlock",
+			style(hint_size, w400(), theme::TEXT_SECONDARY),
+			Align::Center,
+		);
 	}
 
 	fn draw_keep_awake_toggle(&mut self, layout: &Layout) {

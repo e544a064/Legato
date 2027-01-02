@@ -881,6 +881,7 @@ pub struct Ui {
 	pub(crate) clear_queue_confirm: bool,
 	pub(crate) clear_queue_confirm_confirm: bool,
 	pub(crate) shortcuts_open: bool,
+	pub(crate) lock_screen: bool,
 
 	pub(crate) seek_rect: Rect,
 	pub(crate) volume_rect: Rect,
@@ -1151,6 +1152,7 @@ impl Ui {
 			clear_queue_confirm: false,
 			clear_queue_confirm_confirm: false,
 			shortcuts_open: false,
+			lock_screen: false,
 			seek_rect: Rect::default(),
 			volume_rect: Rect::default(),
 			focused: None,
@@ -1170,6 +1172,10 @@ impl Ui {
 
 	pub fn set_layout(&mut self, layout_mode: UiLayout) {
 		self.layout_mode = layout_mode;
+	}
+
+	pub fn set_lock_screen(&mut self, locked: bool) {
+		self.lock_screen = locked;
 	}
 
 	pub fn recreate_painter(

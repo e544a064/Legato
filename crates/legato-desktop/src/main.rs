@@ -436,6 +436,14 @@ impl App {
 		if locked {
 			self.suppress_input_until_modifiers_clear = false;
 			log::info!("PortMaster input lock: locked");
+			if let Some(ui) = self.ui.as_mut() {
+				ui.set_lock_screen(true);
+			}
+			self.reset_ui_input_state();
+			// Paint the lock screen before trying to turn off the panel, so a
+			// failed backlight write still leaves a clean lock screen instead of
+			// stale playback UI.
+			self.render();
 			if let Some(backlight) = self.backlight.as_mut() {
 				match backlight.turn_off() {
 					Ok(()) => {
@@ -448,14 +456,19 @@ impl App {
 			} else {
 				log::warn!("backlight control unavailable; screen stays on");
 			}
-			self.reset_ui_input_state();
 		} else {
 			log::info!("PortMaster input lock: unlocked");
+			self.suppress_input_until_modifiers_clear = true;
+			if let Some(ui) = self.ui.as_mut() {
+				ui.set_lock_screen(false);
+			}
+			self.reset_ui_input_state();
+			// Present the unlocked frame while the panel is still dark, then
+			// restore the backlight so the lock screen does not flash on wake.
+			self.render();
 			if let Some(backlight) = self.backlight.as_mut() {
 				backlight.restore();
 			}
-			self.suppress_input_until_modifiers_clear = true;
-			self.reset_ui_input_state();
 			if let Some(window) = &self.window {
 				window.request_redraw();
 			}
@@ -745,9 +758,6 @@ impl App {
 	}
 
 	fn render(&mut self) {
-		if self.input_locked() {
-			return;
-		}
 		let Some(window) = self.window.clone() else {
 			return;
 		};
