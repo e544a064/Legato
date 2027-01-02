@@ -12,6 +12,7 @@ use super::{
 	SettingsTab,
 	Ui,
 	UiLayout,
+	explorer_auto_select_location,
 	reveal_scroll_for_index,
 	reveal_track_index,
 	views,
@@ -259,12 +260,18 @@ impl Ui {
 		) {
 			return false;
 		}
+		let auto_select = explorer_auto_select_location(
+			command.as_ref(),
+			target_view,
+			reveal.is_some(),
+		);
 		let outgoing = self.capture_preview(self.view);
 		self.context_menu = None;
 		self.queue_menu = None;
 		self.text_menu = None;
 		self.focused = None;
 		self.pending_explorer_reveal = None;
+		self.pending_explorer_auto_select = auto_select;
 		self.held_explorer_preview = None;
 		self.explorer_selected = None;
 		self.last_click = None;
@@ -355,6 +362,7 @@ impl Ui {
 		let Some(pending) = self.forward_pending.take() else {
 			return;
 		};
+		self.pending_explorer_auto_select = None;
 		self.pending_back_gesture = None;
 		if pending.outgoing.view != MainView::Explorer || self.view != MainView::Explorer {
 			return;

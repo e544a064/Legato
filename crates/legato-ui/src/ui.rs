@@ -685,6 +685,21 @@ fn focus_zone_shortcut(
 	}
 }
 
+fn explorer_auto_select_location(
+	command: Option<&Command>,
+	target_view: MainView,
+	has_reveal: bool,
+) -> Option<ExplorerLocation> {
+	if target_view != MainView::Explorer || has_reveal {
+		return None;
+	}
+	match command {
+		Some(Command::OpenSource(location))
+		| Some(Command::OpenLocation(location)) => Some(location.clone()),
+		_ => None,
+	}
+}
+
 fn preferred_list_selection(
 	selected: Option<usize>,
 	preferred: Option<usize>,
@@ -796,6 +811,7 @@ pub struct Ui {
 	pub(crate) explorer_location: Option<ExplorerLocation>,
 	pub(crate) explorer_selected: Option<usize>,
 	pub(crate) pending_explorer_reveal: Option<PendingExplorerReveal>,
+	pub(crate) pending_explorer_auto_select: Option<ExplorerLocation>,
 	pub(crate) explorer_list_rect: Rect,
 	pub(crate) queue_selected: Option<u64>,
 	pub(crate) queue_geometry: Option<QueueGeometry>,
@@ -1065,6 +1081,7 @@ impl Ui {
 			explorer_location,
 			explorer_selected: None,
 			pending_explorer_reveal: None,
+			pending_explorer_auto_select: None,
 			explorer_list_rect: Rect::default(),
 			queue_selected: None,
 			queue_geometry: None,
@@ -1250,7 +1267,32 @@ impl Ui {
 		if self.sources_selected.as_ref().is_some_and(|item| !sources.contains(item)) {
 			self.sources_selected = None;
 		}
+		self.apply_pending_explorer_auto_select();
 		self.update_forward_navigation();
+	}
+
+	fn apply_pending_explorer_auto_select(&mut self) {
+		let Some(expected) = self.pending_explorer_auto_select.as_ref() else {
+			return;
+		};
+		if self.snapshot.explorer.location.as_ref() != Some(expected) {
+			return;
+		}
+		if self.snapshot.explorer.loading {
+			return;
+		}
+		let should_select = (
+			self.focus_zone == FocusZone::Main
+			&& self.snapshot.explorer.error.is_none()
+			&& !self.snapshot.explorer.entries.is_empty()
+			&& self.explorer_selected.is_none()
+		);
+		self.pending_explorer_auto_select = None;
+		if should_select {
+			self.explorer_selected = Some(0);
+			self.explorer_scroll = 0.0;
+			self.clear_overscroll_for(ScrollTarget::Explorer);
+		}
 	}
 
 	fn remember_explorer_scroll(&mut self) {
@@ -3169,6 +3211,16 @@ impl Ui {
 			} else if self.ensure_main_selection() {
 				self.focus_zone = FocusZone::Main;
 			}
+			return;
+		}
+		if (
+			self.focus_zone == FocusZone::Main
+			&& key == KeyInput::Right
+			&& !ctrl
+			&& !shift
+			&& !alt
+		) {
+			self.ensure_main_selection();
 			return;
 		}
 		match self.focus_zone {
@@ -5206,6 +5258,57 @@ mod tests {
 		assert_eq!(active_focused.fill, Some(crate::theme::ACCENT_SOFT));
 		assert!(active_focused.accent_bar);
 		assert!(active_focused.outline);
+	}
+
+	#[test]
+	fn forward_explorer_navigation_requests_first_row_selection() {
+		let location = ExplorerLocation::Local {
+			root_id: "root".to_string(),
+			relative: String::new(),
+		};
+		assert_eq!(
+			explorer_auto_select_location(
+				Some(&Command::OpenSource(location.clone())),
+				MainView::Explorer,
+				false,
+			),
+			Some(location.clone()),
+		);
+		assert_eq!(
+			explorer_auto_select_location(
+				Some(&Command::OpenLocation(location.clone())),
+				MainView::Explorer,
+				false,
+			),
+			Some(location.clone()),
+		);
+		assert_eq!(
+			explorer_auto_select_location(
+				Some(&Command::OpenSource(ExplorerLocation::Local {
+					root_id: "root".to_string(),
+					relative: String::new(),
+				})),
+				MainView::Explorer,
+				true,
+			),
+			None,
+		);
+		assert_eq!(
+			explorer_auto_select_location(
+				Some(&Command::RefreshExplorer),
+				MainView::Explorer,
+				false,
+			),
+			None,
+		);
+		assert_eq!(
+			explorer_auto_select_location(
+				Some(&Command::OpenSource(location)),
+				MainView::Queue,
+				false,
+			),
+			None,
+		);
 	}
 
 	#[test]
