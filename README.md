@@ -206,7 +206,7 @@ This downloads pinned Zig and pkgconf copies plus `cargo-zigbuild`, extracts a c
 
 Install the archive through PortMaster so that `Legato.sh` and `legato/` appear in the ports folder, then launch **Legato** from the Ports menu. The launcher seeds a persistent data folder under `<ports>/legato/data/`, presets `/roms/music` as the Music source on first launch, starts `gptokeyb`, mounts PortMaster’s `weston_pkg_0.2` Westonpack runtime to provide the X11/EGL display on stock-style firmwares, forces wgpu’s GLES backend, and writes logs (including Westonpack output) to `<ports>/legato/data/legato.log`.
 
-Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), Y = cycle repeat, Start = play/pause, Select = Tab, Right on a selected item = item actions, L = Ctrl, R = Shift, and L+R+Start exits Legato. When the queue is empty on startup, focus starts in the sidebar; plain Left from main content moves focus to the sidebar and plain Right returns and selects a row if needed.
+Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), Y = cycle repeat, Start = play/pause, Select = Tab, Right on a selected item = item actions, L = Ctrl, R = Shift, L+R+B locks input and turns off the backlight, L+R+A unlocks input and restores the backlight, and L+R+Start exits Legato. When the queue is empty on startup, focus starts in the sidebar; plain Left from main content moves focus to the sidebar and plain Right returns and selects a row if needed.
 
 ### Android build
 

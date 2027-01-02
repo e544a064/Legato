@@ -60,6 +60,24 @@ else
 	echo "Settings file was not seeded." >>"$LOG"
 fi
 
+BACKLIGHT_PATH=""
+BACKLIGHT_RESTORE=""
+for candidate in /sys/class/backlight/*/brightness /sys/class/disp/disp/attr/lcdbl /sys/devices/virtual/disp/disp/attr/lcdbl; do
+	if [ -r "$candidate" ]; then
+		value="$(cat "$candidate" 2>/dev/null | tr -d '[:space:]')"
+		if [ -n "$value" ]; then
+			BACKLIGHT_PATH="$candidate"
+			BACKLIGHT_RESTORE="$value"
+			break
+		fi
+	fi
+done
+if [ -n "$BACKLIGHT_PATH" ]; then
+	echo "Backlight control: $BACKLIGHT_PATH (initial $BACKLIGHT_RESTORE)" >>"$LOG"
+else
+	echo "Backlight control not found." >>"$LOG"
+fi
+
 weston_dir="/tmp/legato-weston"
 weston_runtime="weston_pkg_0.2"
 weston_mounted="0"
@@ -75,6 +93,13 @@ cleanup() {
 		gptokeyb_pids="$(pidof gptokeyb 2>/dev/null)"
 		if [ -n "$gptokeyb_pids" ]; then
 			$ESUDO kill -9 $gptokeyb_pids 2>/dev/null
+		fi
+	fi
+	if [ -n "$BACKLIGHT_PATH" ] && [ -n "$BACKLIGHT_RESTORE" ]; then
+		current="$(cat "$BACKLIGHT_PATH" 2>/dev/null | tr -d '[:space:]')"
+		if [ "$current" = "0" ] && [ "$BACKLIGHT_RESTORE" != "0" ]; then
+			echo "Restoring backlight control." >>"$LOG"
+			$ESUDO sh -c "printf '%s' '$BACKLIGHT_RESTORE' > '$BACKLIGHT_PATH'" 2>/dev/null
 		fi
 	fi
 	if [ "$weston_mounted" = "1" ]; then
@@ -152,6 +177,7 @@ $ESUDO env CRUSTY_RESOLUTION="${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
 	XDG_DATA_HOME="$LEGATO_DATA_DIR" \
 	LEGATO_DATA_DIR="$LEGATO_DATA_DIR" \
 	LEGATO_CACHE_DIR="$LEGATO_CACHE_DIR" \
+	LEGATO_BACKLIGHT_PATH="$BACKLIGHT_PATH" \
 	WINIT_X11_SCALE_FACTOR=1 \
 	LEGATO_WGPU_BACKEND=gl \
 	RUST_LOG=error,legato_engine=info,legato=info,wgpu_hal=debug,wgpu_core=debug \
