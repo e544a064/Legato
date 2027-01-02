@@ -8,7 +8,13 @@ use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
 use crate::ui::{Action, CursorKind, FocusZone, Layout, ScrollTarget, TrackMenuAction, Ui};
 
-use super::{EXPLORER_ROW_HEIGHT, KEEP_AWAKE_HEADER_RESERVE, row_highlight_style};
+use super::{
+	EXPLORER_ROW_HEIGHT,
+	KEEP_AWAKE_HEADER_RESERVE,
+	explorer_row_rect,
+	explorer_track_action_rects,
+	row_highlight_style,
+};
 
 const EXPLORER_ROW_STRETCH: f32 = 5.0;
 
@@ -210,12 +216,7 @@ impl Ui {
 			if row_y - overscroll_margin > list_rect.bottom() {
 				break;
 			}
-			let base_row = Rect::new(
-				list_rect.x + 4.0,
-				row_y + 1.0,
-				list_rect.w - 12.0,
-				EXPLORER_ROW_HEIGHT - 2.0,
-			);
+			let base_row = explorer_row_rect(list_rect, self.explorer_scroll, index);
 			let row = self.overscroll_deform_row(
 				ScrollTarget::Explorer,
 				list_rect,
@@ -369,12 +370,11 @@ impl Ui {
 								"More actions",
 							),
 						];
-						let button_size = if self.layout.mobile { 38.0 } else { 30.0 };
 						let icon_size = if self.layout.mobile { 18.0 } else { 15.0 };
-						let mut button_x = (
-							row.right() - 6.0 - button_size * actions.len() as f32
-						);
-						for (icon, action, color, tooltip) in actions {
+						let action_rects = explorer_track_action_rects(row, self.layout.mobile);
+						for ((icon, action, color, tooltip), rect) in (
+							actions.into_iter().zip(action_rects)
+						) {
 							let action_kind = match &action {
 								Action::TrackPlayNow(_) => Some(TrackMenuAction::PlayNow),
 								Action::TrackPlayNext(_) => Some(TrackMenuAction::PlayNext),
@@ -386,12 +386,6 @@ impl Ui {
 								. filter(|feedback| Some(feedback.action) == action_kind)
 								. map(|feedback| feedback.check_alpha)
 							);
-							let rect = Rect::new(
-								button_x,
-								row.y + (row.h - button_size) * 0.5,
-								button_size,
-								button_size,
-							);
 							self.quick_icon_button(
 								rect,
 								icon,
@@ -402,7 +396,6 @@ impl Ui {
 								tooltip,
 								true,
 							);
-							button_x += button_size;
 						}
 					}
 				}

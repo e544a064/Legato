@@ -77,6 +77,66 @@ pub(super) struct RowHighlightStyle {
 	pub outline: bool,
 }
 
+pub(super) fn explorer_row_rect(list_rect: Rect, scroll: f32, index: usize) -> Rect {
+	let row_y = list_rect.y - scroll + index as f32 * EXPLORER_ROW_HEIGHT;
+	Rect::new(
+		list_rect.x + 4.0,
+		row_y + 1.0,
+		list_rect.w - 12.0,
+		EXPLORER_ROW_HEIGHT - 2.0,
+	)
+}
+
+pub(super) fn explorer_track_action_rects(row: Rect, mobile: bool) -> [Rect; 4] {
+	let button_size = if mobile { 38.0 } else { 30.0 };
+	let mut button_x = row.right() - 6.0 - button_size * 4.0;
+	let y = row.y + (row.h - button_size) * 0.5;
+	std::array::from_fn(|_| {
+		let rect = Rect::new(button_x, y, button_size, button_size);
+		button_x += button_size;
+		rect
+	})
+}
+
+pub(super) fn explorer_more_button_rect(row: Rect, mobile: bool) -> Rect {
+	explorer_track_action_rects(row, mobile)[3]
+}
+
+pub(super) fn queue_row_rect(
+	main: Rect,
+	rows_top: f32,
+	row_height: f32,
+	scroll: f32,
+	index: usize,
+) -> Rect {
+	let list_x = main.x + 16.0;
+	let list_w = (main.w - 32.0).max(10.0);
+	let row_y = rows_top - scroll + index as f32 * row_height;
+	Rect::new(list_x + 4.0, row_y + 2.0, list_w - 14.0, row_height - 4.0)
+}
+
+pub(super) fn queue_more_button_rect(row: Rect) -> Rect {
+	Rect::new(
+		row.right() - 32.0,
+		row.y + (row.h - 34.0) * 0.5,
+		26.0,
+		34.0,
+	)
+}
+
+pub(super) fn queue_desktop_actions_rect(row: Rect) -> Rect {
+	Rect::new(
+		row.right() - 36.0,
+		row.y + (row.h - 30.0) * 0.5,
+		30.0,
+		30.0,
+	)
+}
+
+pub(super) fn popup_anchor_from_rect(rect: Rect) -> (f32, f32) {
+	(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
 pub(super) fn row_highlight_style(
 	hovered: bool,
 	selected: bool,

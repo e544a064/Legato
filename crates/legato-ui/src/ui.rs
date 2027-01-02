@@ -3935,6 +3935,32 @@ impl Ui {
 		self.engine.send(Command::MoveQueueItem { queue_id, to_index });
 	}
 
+	fn explorer_track_menu_anchor(&self, index: usize) -> Option<(f32, f32)> {
+		if self.explorer_list_rect.w <= 0.0 || self.explorer_list_rect.h <= 0.0 {
+			return None;
+		}
+		let row = views::explorer_row_rect(self.explorer_list_rect, self.explorer_scroll, index);
+		let more = views::explorer_more_button_rect(row, self.layout.mobile);
+		Some(views::popup_anchor_from_rect(more))
+	}
+
+	fn queue_menu_anchor(&self, index: usize) -> Option<(f32, f32)> {
+		let geometry = self.queue_geometry?;
+		let row = views::queue_row_rect(
+			self.layout.main,
+			geometry.rows_top,
+			geometry.row_height,
+			self.queue_scroll,
+			index,
+		);
+		let anchor = if self.layout.mobile {
+			views::queue_more_button_rect(row)
+		} else {
+			views::queue_desktop_actions_rect(row)
+		};
+		Some(views::popup_anchor_from_rect(anchor))
+	}
+
 	fn open_keyboard_context_menu(&mut self) {
 		if self.focus_zone != FocusZone::Main {
 			return;
@@ -3958,11 +3984,9 @@ impl Ui {
 				) else {
 					return;
 				};
-				let x = self.layout.main.x + 64.0;
-				let y = (
-					self.explorer_list_rect.y - self.explorer_scroll
-					+ index as f32 * views::EXPLORER_ROW_HEIGHT + 8.0
-				).clamp(8.0, self.layout.height - 200.0);
+				let Some((x, y)) = self.explorer_track_menu_anchor(index) else {
+					return;
+				};
 				self.context_menu = Some(ContextMenu { x, y, track, selected: 0 });
 				self.queue_menu = None;
 			}
@@ -3991,14 +4015,9 @@ impl Ui {
 				};
 				self.queue_selected = Some(queue_id);
 				self.ensure_queue_visible(selected);
-				let Some(geometry) = self.queue_geometry else {
+				let Some((x, y)) = self.queue_menu_anchor(selected) else {
 					return;
 				};
-				let x = self.layout.main.x + 64.0;
-				let y = (
-					geometry.rows_top - self.queue_scroll
-					+ selected as f32 * geometry.row_height + 8.0
-				).clamp(8.0, self.layout.height - 160.0);
 				self.queue_menu = Some(QueueMenu {
 					x,
 					y,
@@ -4403,13 +4422,18 @@ impl Ui {
 					. snapshot
 					. explorer
 					. entries
-					. get(index)
+					.get(index)
 					. and_then(|entry| entry.track.clone())
 				) {
 					self.explorer_selected = Some(index);
+					let (x, y) = (
+						self
+						. explorer_track_menu_anchor(index)
+						.unwrap_or((self.pointer.0, self.pointer.1))
+					);
 					self.context_menu = Some(ContextMenu {
-						x: self.pointer.0,
-						y: self.pointer.1,
+						x,
+						y,
 						track,
 						selected: 0,
 					});
@@ -4514,13 +4538,25 @@ impl Ui {
 				);
 			}
 			Action::ShowQueueMenu(queue_id) => {
-				if self.snapshot.queue.items.iter().any(|entry| entry.id == queue_id) {
+				if let Some(index) = (
+					self
+					. snapshot
+					. queue
+					. items
+					. iter()
+					.position(|entry| entry.id == queue_id)
+				) {
 					self.queue_selected = Some(queue_id);
 					self.context_menu = None;
 					self.text_menu = None;
+					let (x, y) = (
+						self
+						. queue_menu_anchor(index)
+						.unwrap_or((self.pointer.0, self.pointer.1))
+					);
 					self.queue_menu = Some(QueueMenu {
-						x: self.pointer.0,
-						y: self.pointer.1,
+						x,
+						y,
 						queue_id,
 						selected: 0,
 					});
@@ -5397,6 +5433,29 @@ mod tests {
 			),
 			None,
 		);
+	}
+
+	#[test]
+	fn item_menu_anchors_follow_the_right_side_row_actions() {
+		let list = Rect::new(224.0, 126.0, 480.0, 320.0);
+		let row = views::explorer_row_rect(list, 10.0, 2);
+		let rects = views::explorer_track_action_rects(row, false);
+		let more = views::explorer_more_button_rect(row, false);
+		assert_eq!(rects.len(), 4);
+		assert_eq!(rects[3], more);
+		assert!((more.right() - (row.right() - 6.0)).abs() < 0.01);
+		let anchor = views::popup_anchor_from_rect(more);
+		assert_eq!(anchor.0, more.x + more.w * 0.5);
+		assert_eq!(anchor.1, more.y + more.h * 0.5);
+		assert!(anchor.0 > row.x + row.w * 0.5);
+		assert!(views::explorer_more_button_rect(row, true).w > more.w);
+
+		let main = Rect::new(224.0, 0.0, 488.0, 480.0);
+		let queue_row = views::queue_row_rect(main, 100.0, 58.0, 10.0, 2);
+		let mobile_more = views::queue_more_button_rect(queue_row);
+		let desktop_actions = views::queue_desktop_actions_rect(queue_row);
+		assert!(views::popup_anchor_from_rect(mobile_more).0 > queue_row.x + queue_row.w * 0.5);
+		assert!(views::popup_anchor_from_rect(desktop_actions).0 > queue_row.x + queue_row.w * 0.5);
 	}
 
 	#[test]

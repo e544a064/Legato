@@ -18,7 +18,13 @@ use crate::ui::{
 	clear_queue_prompt,
 };
 
-use super::{KEEP_AWAKE_HEADER_RESERVE, QUEUE_ROW_HEIGHT, row_highlight_style};
+use super::{
+	KEEP_AWAKE_HEADER_RESERVE,
+	QUEUE_ROW_HEIGHT,
+	queue_more_button_rect,
+	queue_row_rect,
+	row_highlight_style,
+};
 
 const QUEUE_ROW_STRETCH: f32 = 6.5;
 
@@ -117,11 +123,12 @@ impl Ui {
 			if row_y - overscroll_margin > list_rect.bottom() {
 				break;
 			}
-			let base_row = Rect::new(
-				list_rect.x + 4.0,
-				row_y + 2.0,
-				list_rect.w - 14.0,
-				QUEUE_ROW_HEIGHT - 4.0,
+			let base_row = queue_row_rect(
+				area,
+				list_rect.y,
+				QUEUE_ROW_HEIGHT,
+				self.queue_scroll,
+				index,
 			);
 			let row = self.overscroll_deform_row(
 				ScrollTarget::Queue,
@@ -244,12 +251,7 @@ impl Ui {
 			}
 
 			if self.layout.mobile {
-				let more_rect = Rect::new(
-					row.right() - 32.0,
-					row.y + (row.h - 34.0) * 0.5,
-					26.0,
-					34.0,
-				);
+				let more_rect = queue_more_button_rect(row);
 				self.quick_icon_button(
 					more_rect,
 					Icon::MoreVertical,
@@ -281,12 +283,7 @@ impl Ui {
 
 				let remove_id = self.reserve_id();
 				let remove_hovered = self.is_hovered(remove_id);
-				let remove_rect = Rect::new(
-					row.right() - 36.0,
-					row.y + (row.h - 30.0) * 0.5,
-					30.0,
-					30.0,
-				);
+				let remove_rect = super::queue_desktop_actions_rect(row);
 				if remove_hovered {
 					self.painter.rounded_rect(remove_rect, 8.0, theme::DANGER_SOFT);
 				}
