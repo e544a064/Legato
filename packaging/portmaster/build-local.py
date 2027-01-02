@@ -2,7 +2,7 @@
 """Build the aarch64 PortMaster POC package directly on Windows.
 
 The script caches Zig, cargo-zigbuild, pkgconf, and a small Debian Bullseye
-ARM64 sysroot under target/portmaster-local, then produces dist/Legato.zip.
+ARM64 sysroot under target/portmaster-local, then produces dist/Legato-portmaster.zip.
 It uses only the Python standard library.
 """
 
@@ -415,7 +415,7 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "dist" / "Legato.zip",
+        default=ROOT / "dist" / "Legato-portmaster.zip",
         help="where to write the PortMaster package",
     )
     args = parser.parse_args()

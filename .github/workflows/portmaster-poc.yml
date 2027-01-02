@@ -45,12 +45,12 @@ jobs:
               cargo build --release --locked -p legato-desktop \
                 --no-default-features --features portmaster
               bash packaging/portmaster/build-portmaster.sh \
-                target/release/legato dist/Legato.zip
+                target/release/legato dist/Legato-portmaster.zip
             '
 
       - name: Upload PortMaster POC
         uses: actions/upload-artifact@v4
         with:
           name: legato-portmaster-poc
-          path: dist/Legato.zip
+          path: dist/Legato-portmaster.zip
           if-no-files-found: error

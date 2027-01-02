@@ -194,7 +194,7 @@ The script downloads pinned `linuxdeploy`, `appimagetool` and GTK plugin copies 
 
 ### PortMaster POC (RG34XX)
 
-The manual **PortMaster POC** workflow builds an experimental aarch64 package without tray, GTK, or desktop dialog dependencies. It produces the `legato-portmaster-poc` artifact containing `Legato.zip` for manual testing.
+The **PortMaster POC** build is an experimental aarch64 package without tray, GTK, or desktop dialog dependencies. The manual workflow (`portmaster-poc.yml`) produces the `legato-portmaster-poc` artifact containing `Legato-portmaster.zip` for testing, and tagged releases publish `Legato-portmaster.zip` as a release asset.
 
 To build the same package locally on Windows without WSL or Docker:
 
@@ -202,7 +202,7 @@ To build the same package locally on Windows without WSL or Docker:
 .\packaging\portmaster\build-local.ps1
 ```
 
-This downloads pinned Zig and pkgconf copies plus `cargo-zigbuild`, extracts a cached Debian Bullseye ARM64 sysroot under `target/portmaster-local/`, cross-compiles with a glibc 2.31 target, and writes `dist/Legato.zip` with Unix executable permissions preserved. The first run needs network access; later runs reuse the cached tools and sysroot. Python 3 is required.
+This downloads pinned Zig and pkgconf copies plus `cargo-zigbuild`, extracts a cached Debian Bullseye ARM64 sysroot under `target/portmaster-local/`, cross-compiles with a glibc 2.31 target, and writes `dist/Legato-portmaster.zip` with Unix executable permissions preserved. The first run needs network access; later runs reuse the cached tools and sysroot. Python 3 is required.
 
 Install the archive through PortMaster so that `Legato.sh` and `legato/` appear in the ports folder, then launch **Legato** from the Ports menu. The launcher seeds a persistent data folder under `<ports>/legato/data/`, presets `/roms/music` as the Music source on first launch, starts `gptokeyb`, mounts PortMaster’s `weston_pkg_0.2` Westonpack runtime to provide the X11/EGL display on stock-style firmwares, forces wgpu’s GLES backend, and writes logs (including Westonpack output) to `<ports>/legato/data/legato.log`.
 

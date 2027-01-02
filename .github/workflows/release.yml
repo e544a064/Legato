@@ -441,9 +441,58 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  portmaster:
+    name: Package portmaster-aarch64
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Build and package inside Debian Bullseye (aarch64)
+        run: |
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            -e DEBIAN_FRONTEND=noninteractive \
+            arm64v8/debian:bullseye \
+            bash -c '
+              set -e
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates \
+                curl \
+                build-essential \
+                pkg-config \
+                zip \
+                libasound2-dev \
+                libxkbcommon-dev \
+                libxkbcommon-x11-dev \
+                libwayland-dev \
+                libx11-dev \
+                libxcursor-dev \
+                libxi-dev \
+                libxrandr-dev \
+                libxfixes-dev
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal
+              . "$HOME/.cargo/env"
+              cargo build --release --locked -p legato-desktop \
+                --no-default-features --features portmaster
+              bash packaging/portmaster/build-portmaster.sh \
+                target/release/legato dist/Legato-portmaster.zip
+            '
+
+      - name: Upload PortMaster archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: portmaster
+          path: dist/Legato-portmaster.zip
+          if-no-files-found: error
+
   release:
     name: Publish GitHub release
-    needs: [prepare, build, android]
+    needs: [prepare, build, android, portmaster]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -460,8 +509,9 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cd dist
-          sha256sum legato-* > SHA256SUMS.txt
+          sha256sum legato-* Legato-portmaster.zip > SHA256SUMS.txt
           grep -F "legato-$VERSION-android.apk" SHA256SUMS.txt
+          grep -F "Legato-portmaster.zip" SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish release

@@ -8,7 +8,7 @@ fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 binary="$(realpath "$1")"
-output="$(realpath -m "${2:-$root/dist/Legato.zip}")"
+output="$(realpath -m "${2:-$root/dist/Legato-portmaster.zip}")"
 packaging="$root/packaging/portmaster"
 
 work="$(mktemp -d)"
