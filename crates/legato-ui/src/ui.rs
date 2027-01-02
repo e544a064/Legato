@@ -696,6 +696,13 @@ fn is_plain_right(key: &KeyInput, ctrl: bool, shift: bool, alt: bool) -> bool {
 	!ctrl && !shift && !alt && matches!(key, KeyInput::Right)
 }
 
+fn menu_dismiss_key(key: &KeyInput) -> bool {
+	matches!(
+		key,
+		KeyInput::Escape | KeyInput::Backspace | KeyInput::Left
+	)
+}
+
 fn main_right_action(
 	view: MainView,
 	has_selection: bool,
@@ -3512,18 +3519,21 @@ impl Ui {
 			let mut action = None;
 			let mut dismiss = false;
 			if let Some(menu) = self.context_menu.as_mut() {
-				match key {
-					KeyInput::Up => menu.selected = (menu.selected + 2) % 3,
-					KeyInput::Down => menu.selected = (menu.selected + 1) % 3,
-					KeyInput::Enter => {
-						action = Some(match menu.selected {
-							0 => Action::ContextPlayNow,
-							1 => Action::ContextPlayNext,
-							_ => Action::ContextAddToQueue,
-						});
+				if menu_dismiss_key(key) {
+					dismiss = true;
+				} else {
+					match key {
+						KeyInput::Up => menu.selected = (menu.selected + 2) % 3,
+						KeyInput::Down => menu.selected = (menu.selected + 1) % 3,
+						KeyInput::Enter => {
+							action = Some(match menu.selected {
+								0 => Action::ContextPlayNow,
+								1 => Action::ContextPlayNext,
+								_ => Action::ContextAddToQueue,
+							});
+						}
+						_ => {}
 					}
-					KeyInput::Escape => dismiss = true,
-					_ => {}
 				}
 			}
 			if let Some(action) = action {
@@ -3547,17 +3557,20 @@ impl Ui {
 		);
 		let mut action = None;
 		let mut dismiss = false;
-		match key {
-			KeyInput::Up | KeyInput::Down => menu.selected = 1 - menu.selected.min(1),
-			KeyInput::Enter => {
-				if menu.selected == 0 && reveal_enabled {
-					action = Some(Action::QueueReveal(menu.queue_id));
-				} else if menu.selected == 1 {
-					action = Some(Action::QueueRemove(menu.queue_id));
+		if menu_dismiss_key(key) {
+			dismiss = true;
+		} else {
+			match key {
+				KeyInput::Up | KeyInput::Down => menu.selected = 1 - menu.selected.min(1),
+				KeyInput::Enter => {
+					if menu.selected == 0 && reveal_enabled {
+						action = Some(Action::QueueReveal(menu.queue_id));
+					} else if menu.selected == 1 {
+						action = Some(Action::QueueRemove(menu.queue_id));
+					}
 				}
+				_ => {}
 			}
-			KeyInput::Escape => dismiss = true,
-			_ => {}
 		}
 		if let Some(action) = action {
 			self.perform_action(action);
@@ -5433,6 +5446,18 @@ mod tests {
 			),
 			None,
 		);
+	}
+
+	#[test]
+	fn menu_dismiss_keys_close_action_menus() {
+		assert!(menu_dismiss_key(&KeyInput::Escape));
+		assert!(menu_dismiss_key(&KeyInput::Backspace));
+		assert!(menu_dismiss_key(&KeyInput::Left));
+		assert!(!menu_dismiss_key(&KeyInput::Right));
+		assert!(!menu_dismiss_key(&KeyInput::Enter));
+		assert!(!menu_dismiss_key(&KeyInput::Up));
+		assert!(!menu_dismiss_key(&KeyInput::Down));
+		assert!(!menu_dismiss_key(&KeyInput::Tab));
 	}
 
 	#[test]
