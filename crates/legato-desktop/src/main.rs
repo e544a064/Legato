@@ -60,6 +60,145 @@ const TRAY_QUIT_ID: &str = "legato.quit";
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod single_instance;
 
+#[cfg(feature = "portmaster")]
+mod backlight {
+	use std::fs;
+	use std::path::{Path, PathBuf};
+
+	pub(super) struct Backlight {
+		path: PathBuf,
+		saved: Option<String>,
+	}
+
+	impl Backlight {
+		pub(super) fn discover() -> Option<Self> {
+			if let Ok(path) = std::env::var("LEGATO_BACKLIGHT_PATH") {
+				if !path.is_empty() && fs::read_to_string(&path).is_ok() {
+					return Some(Self {
+						path: PathBuf::from(path),
+						saved: None,
+					});
+				}
+			}
+			let path = discover_in(
+				Path::new("/sys/class/backlight"),
+				&[
+					Path::new("/sys/class/disp/disp/attr/lcdbl"),
+					Path::new("/sys/devices/virtual/disp/disp/attr/lcdbl"),
+				],
+			)?;
+			Some(Self { path, saved: None })
+		}
+
+		pub(super) fn path(&self) -> &Path {
+			&self.path
+		}
+
+		pub(super) fn turn_off(&mut self) -> Result<(), String> {
+			if self.saved.is_some() {
+				return Ok(());
+			}
+			let value = fs::read_to_string(&self.path)
+			. map_err(|error| format!("read {}: {error}", self.path.display()))?;
+			let value = value.trim().to_string();
+			if value.is_empty() {
+				return Err(format!("backlight file {} is empty", self.path.display()));
+			}
+			fs::write(&self.path, "0")
+			. map_err(|error| format!("write {}: {error}", self.path.display()))?;
+			self.saved = Some(value);
+			Ok(())
+		}
+
+		pub(super) fn restore(&mut self) {
+			let Some(value) = self.saved.take() else {
+				return;
+			};
+			if let Err(error) = fs::write(&self.path, value) {
+				log::warn!(
+					"could not restore backlight {}: {error}",
+					self.path.display(),
+				);
+			}
+		}
+	}
+
+	impl Drop for Backlight {
+		fn drop(&mut self) {
+			self.restore();
+		}
+	}
+
+	fn discover_in(backlight_root: &Path, fallbacks: &[&Path]) -> Option<PathBuf> {
+		let mut directories = (
+			fs::read_dir(backlight_root)
+			. ok()?
+			. filter_map(|entry| entry.ok().map(|entry| entry.path()))
+			. collect::<Vec<_>>()
+		);
+		directories.sort();
+		for directory in directories {
+			let brightness = directory.join("brightness");
+			if fs::read_to_string(&brightness).is_ok() {
+				return Some(brightness);
+			}
+		}
+		fallbacks
+		. iter()
+		. find(|path| fs::read_to_string(path).is_ok())
+		. map(|path| path.to_path_buf())
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use std::time::{SystemTime, UNIX_EPOCH};
+
+		fn temp_dir(label: &str) -> PathBuf {
+			let unique = SystemTime::now()
+			. duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+			let path = std::env::temp_dir().join(format!(
+				"legato-backlight-{label}-{}-{unique}",
+				std::process::id(),
+			));
+			fs::create_dir_all(&path).unwrap();
+			path
+		}
+
+		#[test]
+		fn discovers_backlight_brightness_and_restores_it() {
+			let root = temp_dir("restore");
+			let device = root.join("pwm-backlight");
+			fs::create_dir_all(&device).unwrap();
+			let brightness = device.join("brightness");
+			fs::write(&brightness, "42\n").unwrap();
+
+			let path = discover_in(&root, &[]).unwrap();
+			assert_eq!(path, brightness);
+			let mut backlight = Backlight {
+				path,
+				saved: None,
+			};
+			backlight.turn_off().unwrap();
+			assert_eq!(fs::read_to_string(&brightness).unwrap(), "0");
+			backlight.restore();
+			assert_eq!(fs::read_to_string(&brightness).unwrap().trim(), "42");
+			fs::remove_dir_all(root).unwrap();
+		}
+
+		#[test]
+		fn falls_back_to_allwinner_lcd_backlight() {
+			let root = temp_dir("fallback");
+			let lcdbl = root.join("lcdbl");
+			fs::write(&lcdbl, "128\n").unwrap();
+			assert_eq!(discover_in(&root, &[&lcdbl]).unwrap(), lcdbl);
+			fs::remove_dir_all(root).unwrap();
+		}
+	}
+}
+
 fn window_icon() -> Option<Icon> {
 	match Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE) {
 		Ok(icon) => Some(icon),
@@ -138,6 +277,12 @@ struct App {
 	ui: Option<Ui>,
 	cursor_position: (f32, f32),
 	modifiers: ModifiersState,
+	#[cfg(feature = "portmaster")]
+	locked: bool,
+	#[cfg(feature = "portmaster")]
+	suppress_input_until_modifiers_clear: bool,
+	#[cfg(feature = "portmaster")]
+	backlight: Option<backlight::Backlight>,
 	last_cursor_icon: Option<CursorIcon>,
 	clipboard: Option<arboard::Clipboard>,
 	#[cfg(feature = "desktop")]
@@ -155,6 +300,17 @@ struct App {
 impl App {
 	fn new(engine: EngineHandle, proxy: EventLoopProxy<UserEvent>) -> Self {
 		let snapshot = engine.latest();
+		#[cfg(feature = "portmaster")]
+		let backlight = backlight::Backlight::discover();
+		#[cfg(feature = "portmaster")]
+		match &backlight {
+			Some(backlight) => {
+				log::info!("backlight control: {}", backlight.path().display());
+			}
+			None => {
+				log::warn!("no backlight brightness control found; screen-off disabled");
+			}
+		}
 		Self {
 			engine,
 			snapshot,
@@ -163,6 +319,12 @@ impl App {
 			ui: None,
 			cursor_position: (0.0, 0.0),
 			modifiers: ModifiersState::empty(),
+			#[cfg(feature = "portmaster")]
+			locked: false,
+			#[cfg(feature = "portmaster")]
+			suppress_input_until_modifiers_clear: false,
+			#[cfg(feature = "portmaster")]
+			backlight,
 			last_cursor_icon: None,
 			clipboard: None,
 			#[cfg(feature = "desktop")]
@@ -241,9 +403,72 @@ impl App {
 		}
 	}
 
+	fn input_locked(&self) -> bool {
+		#[cfg(feature = "portmaster")]
+		{
+			self.locked
+		}
+		#[cfg(not(feature = "portmaster"))]
+		{
+			false
+		}
+	}
+
+	#[cfg(feature = "portmaster")]
+	fn reset_ui_input_state(&mut self) {
+		if let Some(ui) = self.ui.as_mut() {
+			ui.handle_input(UiInput::Modifiers {
+				ctrl: false,
+				shift: false,
+				alt: false,
+			});
+			ui.handle_input(UiInput::PointerLeft);
+			ui.handle_input(UiInput::FocusLost);
+		}
+	}
+
+	#[cfg(feature = "portmaster")]
+	fn set_input_locked(&mut self, locked: bool) {
+		if self.locked == locked {
+			return;
+		}
+		self.locked = locked;
+		if locked {
+			self.suppress_input_until_modifiers_clear = false;
+			log::info!("PortMaster input lock: locked");
+			if let Some(backlight) = self.backlight.as_mut() {
+				match backlight.turn_off() {
+					Ok(()) => {
+						log::info!("backlight turned off");
+					}
+					Err(error) => {
+						log::warn!("could not turn off backlight: {error}");
+					}
+				}
+			} else {
+				log::warn!("backlight control unavailable; screen stays on");
+			}
+			self.reset_ui_input_state();
+		} else {
+			log::info!("PortMaster input lock: unlocked");
+			if let Some(backlight) = self.backlight.as_mut() {
+				backlight.restore();
+			}
+			self.suppress_input_until_modifiers_clear = true;
+			self.reset_ui_input_state();
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+		}
+	}
+
 	fn quit(&mut self, event_loop: &ActiveEventLoop) {
 		#[cfg(feature = "desktop")]
 		self.tray_icon.take();
+		#[cfg(feature = "portmaster")]
+		if let Some(backlight) = self.backlight.as_mut() {
+			backlight.restore();
+		}
 		self.engine.shutdown();
 		event_loop.exit();
 	}
@@ -520,6 +745,9 @@ impl App {
 	}
 
 	fn render(&mut self) {
+		if self.input_locked() {
+			return;
+		}
 		let Some(window) = self.window.clone() else {
 			return;
 		};
@@ -560,6 +788,9 @@ impl App {
 	}
 
 	fn send_ui_input(&mut self, input: UiInput) {
+		if self.input_locked() {
+			return;
+		}
 		if let Some(ui) = self.ui.as_mut() {
 			ui.handle_input(input);
 		}
@@ -671,6 +902,26 @@ impl App {
 			self.modifiers,
 		);
 		#[cfg(feature = "portmaster")]
+		if self.locked {
+			if !event.repeat && is_portmaster_unlock_chord(&event.logical_key, self.modifiers) {
+				self.set_input_locked(false);
+			}
+			return;
+		}
+		#[cfg(feature = "portmaster")]
+		if self.suppress_input_until_modifiers_clear {
+			return;
+		}
+		#[cfg(feature = "portmaster")]
+		if !event.repeat && is_portmaster_lock_chord(&event.logical_key, self.modifiers) {
+			self.set_input_locked(true);
+			return;
+		}
+		#[cfg(feature = "portmaster")]
+		if !event.repeat && is_portmaster_unlock_chord(&event.logical_key, self.modifiers) {
+			return;
+		}
+		#[cfg(feature = "portmaster")]
 		if !event.repeat && is_portmaster_exit_chord(&event.logical_key, self.modifiers) {
 			log::info!("PortMaster exit chord pressed");
 			let _ = self.proxy.send_event(UserEvent::Quit);
@@ -734,7 +985,7 @@ impl ApplicationHandler<UserEvent> for App {
 					ui.set_snapshot(snapshot);
 				}
 				if let Some(window) = &self.window {
-					if window.is_visible().unwrap_or(true) {
+					if !self.input_locked() && window.is_visible().unwrap_or(true) {
 						window.request_redraw();
 					}
 				}
@@ -837,6 +1088,27 @@ impl ApplicationHandler<UserEvent> for App {
 				self.modifiers = state;
 				#[cfg(feature = "portmaster")]
 				log::info!("keyboard modifiers changed: {state:?}");
+				#[cfg(feature = "portmaster")]
+				if self.locked {
+					return;
+				}
+				#[cfg(feature = "portmaster")]
+				if self.suppress_input_until_modifiers_clear {
+					if (
+						!state.control_key()
+						&& !state.shift_key()
+						&& !state.alt_key()
+					) {
+						self.suppress_input_until_modifiers_clear = false;
+						log::info!("PortMaster input ready after unlock");
+						self.send_ui_input(UiInput::Modifiers {
+							ctrl: false,
+							shift: false,
+							alt: false,
+						});
+					}
+					return;
+				}
 				self.send_ui_input(UiInput::Modifiers {
 					ctrl: state.control_key(),
 					shift: state.shift_key(),
@@ -867,6 +1139,11 @@ impl ApplicationHandler<UserEvent> for App {
 		while gtk::events_pending() {
 			gtk::main_iteration_do(false);
 		}
+		#[cfg(feature = "portmaster")]
+		if self.locked {
+			event_loop.set_control_flow(ControlFlow::Wait);
+			return;
+		}
 		let visible = (
 			self
 			. window
@@ -893,6 +1170,10 @@ impl ApplicationHandler<UserEvent> for App {
 	}
 
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+		#[cfg(feature = "portmaster")]
+		if let Some(backlight) = self.backlight.as_mut() {
+			backlight.restore();
+		}
 		#[cfg(feature = "portmaster")]
 		if let Some(instance) = (
 			self
@@ -922,12 +1203,29 @@ fn ui_mouse_button(button: MouseButton) -> Option<UiMouseButton> {
 }
 
 #[cfg(feature = "portmaster")]
+fn is_portmaster_chord_modifiers(modifiers: ModifiersState) -> bool {
+	modifiers.control_key() && modifiers.shift_key() && !modifiers.alt_key()
+}
+
+#[cfg(feature = "portmaster")]
 fn is_portmaster_exit_chord(logical_key: &Key, modifiers: ModifiersState) -> bool {
 	let is_space = (
 		matches!(logical_key, Key::Named(NamedKey::Space))
 		|| matches!(logical_key, Key::Character(text) if text == " ")
 	);
-	is_space && modifiers.control_key() && modifiers.shift_key() && !modifiers.alt_key()
+	is_space && is_portmaster_chord_modifiers(modifiers)
+}
+
+#[cfg(feature = "portmaster")]
+fn is_portmaster_lock_chord(logical_key: &Key, modifiers: ModifiersState) -> bool {
+	is_portmaster_chord_modifiers(modifiers)
+	&& matches!(logical_key, Key::Named(NamedKey::Backspace))
+}
+
+#[cfg(feature = "portmaster")]
+fn is_portmaster_unlock_chord(logical_key: &Key, modifiers: ModifiersState) -> bool {
+	is_portmaster_chord_modifiers(modifiers)
+	&& matches!(logical_key, Key::Named(NamedKey::Enter))
 }
 
 fn is_paste_shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> bool {
@@ -1038,6 +1336,26 @@ mod tests {
 		assert!(!is_portmaster_exit_chord(&space, ModifiersState::SHIFT));
 		assert!(!is_portmaster_exit_chord(&space, combo | ModifiersState::ALT));
 		assert!(!is_portmaster_exit_chord(&Key::Named(NamedKey::Enter), combo));
+	}
+
+	#[cfg(feature = "portmaster")]
+	#[test]
+	fn portmaster_lock_chords_use_distinct_backspace_and_enter_keys() {
+		let combo = ModifiersState::CONTROL | ModifiersState::SHIFT;
+		let backspace = Key::Named(NamedKey::Backspace);
+		let enter = Key::Named(NamedKey::Enter);
+		assert!(is_portmaster_lock_chord(&backspace, combo));
+		assert!(is_portmaster_unlock_chord(&enter, combo));
+		assert!(!is_portmaster_lock_chord(&enter, combo));
+		assert!(!is_portmaster_unlock_chord(&backspace, combo));
+		assert!(!is_portmaster_lock_chord(&backspace, ModifiersState::CONTROL));
+		assert!(!is_portmaster_lock_chord(&backspace, ModifiersState::SHIFT));
+		assert!(!is_portmaster_lock_chord(&backspace, combo | ModifiersState::ALT));
+		assert!(!is_portmaster_unlock_chord(&enter, ModifiersState::CONTROL));
+		assert!(!is_portmaster_unlock_chord(&enter, ModifiersState::SHIFT));
+		assert!(!is_portmaster_unlock_chord(&enter, combo | ModifiersState::ALT));
+		assert!(!is_portmaster_lock_chord(&Key::Named(NamedKey::Space), combo));
+		assert!(!is_portmaster_unlock_chord(&Key::Named(NamedKey::Space), combo));
 	}
 
 	#[cfg(feature = "desktop")]
