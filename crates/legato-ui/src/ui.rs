@@ -685,6 +685,20 @@ fn focus_zone_shortcut(
 	}
 }
 
+fn preferred_list_selection(
+	selected: Option<usize>,
+	preferred: Option<usize>,
+	len: usize,
+) -> Option<usize> {
+	if len == 0 {
+		return None;
+	}
+	selected
+	. filter(|index| *index < len)
+	. or_else(|| preferred.filter(|index| *index < len))
+	. or(Some(0))
+}
+
 fn list_navigation(
 	current: Option<usize>,
 	len: usize,
@@ -3149,9 +3163,11 @@ impl Ui {
 			return;
 		}
 		if let Some(zone) = focus_zone_shortcut(self.focus_zone, &key, ctrl, shift, alt) {
-			self.focus_zone = zone;
 			if zone == FocusZone::Sidebar {
+				self.focus_zone = FocusZone::Sidebar;
 				self.ensure_sidebar_selection();
+			} else if self.ensure_main_selection() {
+				self.focus_zone = FocusZone::Main;
 			}
 			return;
 		}
@@ -3477,8 +3493,68 @@ impl Ui {
 				self.ensure_sidebar_selection();
 			}
 			FocusZone::Sidebar => {
-				self.focus_zone = FocusZone::Main;
+				if self.ensure_main_selection() {
+					self.focus_zone = FocusZone::Main;
+				}
 			}
+		}
+	}
+
+	fn ensure_main_selection(&mut self) -> bool {
+		match self.view {
+			MainView::Queue => {
+				let len = self.snapshot.queue.items.len();
+				let selected = self
+				. queue_selected
+				. and_then(|queue_id| {
+					self
+					. snapshot
+					. queue
+					. items
+					. iter()
+					. position(|entry| entry.id == queue_id)
+				});
+				let preferred = (
+					matches!(
+						self.snapshot.playback.status,
+						PlaybackStatus::Playing | PlaybackStatus::Paused
+					)
+					.then_some(self.snapshot.queue.current_index)
+					.flatten()
+				);
+				let Some(index) = preferred_list_selection(selected, preferred, len) else {
+					self.queue_selected = None;
+					return false;
+				};
+				self.queue_selected = Some(self.snapshot.queue.items[index].id);
+				self.ensure_queue_visible(index);
+				true
+			}
+			MainView::Explorer => {
+				let len = self.snapshot.explorer.entries.len();
+				let Some(index) = preferred_list_selection(self.explorer_selected, None, len) else {
+					self.explorer_selected = None;
+					return false;
+				};
+				self.explorer_selected = Some(index);
+				self.ensure_explorer_visible(index);
+				true
+			}
+			MainView::Sources => {
+				let items = source_items(&self.snapshot);
+				let selected = self
+				. sources_selected
+				. as_ref()
+				. and_then(|selected| items.iter().position(|item| item == selected));
+				let Some(index) = preferred_list_selection(selected, None, items.len()) else {
+					self.sources_selected = None;
+					return false;
+				};
+				self.sources_selected = Some(items[index].clone());
+				self.ensure_sources_selected_visible();
+				true
+			}
+			MainView::Settings => true,
 		}
 	}
 
@@ -5130,6 +5206,15 @@ mod tests {
 		assert_eq!(active_focused.fill, Some(crate::theme::ACCENT_SOFT));
 		assert!(active_focused.accent_bar);
 		assert!(active_focused.outline);
+	}
+
+	#[test]
+	fn entering_main_keeps_selection_then_prefers_current_track_then_first() {
+		assert_eq!(preferred_list_selection(None, None, 0), None);
+		assert_eq!(preferred_list_selection(Some(2), Some(1), 3), Some(2));
+		assert_eq!(preferred_list_selection(Some(9), Some(1), 3), Some(1));
+		assert_eq!(preferred_list_selection(Some(9), Some(8), 3), Some(0));
+		assert_eq!(preferred_list_selection(None, None, 3), Some(0));
 	}
 
 	#[test]
