@@ -113,6 +113,7 @@ Press `?` or `F1` in the app to show the shortcut overlay; `Esc`, `?`, `F1`, or 
 | `Tab` | Switch between the sidebar and main content when not editing text |
 | `Left` from main content | Move focus to the sidebar |
 | `Right` from sidebar | Move focus back to main content |
+| `Right` in main content | Select a row if none is selected; otherwise open the selected item's actions menu |
 | `Tab` / `Shift+Tab` in a text field | Move between form fields |
 | `Esc` in a text field | Leave the field |
 | `Up` / `Down` | Select the previous / next item |
@@ -132,7 +133,7 @@ Holding a modifier by itself reveals available actions before the second key is 
 | `Backspace` | Go to the parent folder within the current source |
 | `Alt+Left` / `Alt+Right` | History Back / Forward |
 | `F5` | Refresh |
-| Menu key | Open actions for the selected track |
+| Menu key / `Right` | Open actions for the selected track |
 
 Parent-folder and history navigation are separate. `Backspace` moves one level up and stops at a local, SAF, or scoped WebDAV source root; it never exposes folders above a configured WebDAV root. Parent navigation is added to history, so `Alt+Left` can return to the folder you left. The on-screen Back/Forward buttons and mouse side buttons also perform history navigation.
 
@@ -142,13 +143,13 @@ Parent-folder and history navigation are separate. `Backspace` moves one level u
 | --- | --- |
 | `Delete` | Remove the selected queue item |
 | `Shift+Up` / `Shift+Down` | Reorder the selected queue item |
-| Menu key | Open actions for the selected item |
+| Menu key / `Right` | Open actions for the selected item |
 
 **Menus and confirmations**
 
 | Key | Action |
 | --- | --- |
-| Menu key | Open a context menu for the selected item |
+| Menu key / `Right` in main content | Open a context menu for the selected item |
 | `Up` / `Down` | Highlight a menu item |
 | `Enter` | Activate the highlighted menu item |
 | `Esc` | Close the menu |
@@ -205,7 +206,7 @@ This downloads pinned Zig and pkgconf copies plus `cargo-zigbuild`, extracts a c
 
 Install the archive through PortMaster so that `Legato.sh` and `legato/` appear in the ports folder, then launch **Legato** from the Ports menu. The launcher seeds a persistent data folder under `<ports>/legato/data/`, presets `/roms/music` as the Music source on first launch, starts `gptokeyb`, mounts PortMaster’s `weston_pkg_0.2` Westonpack runtime to provide the X11/EGL display on stock-style firmwares, forces wgpu’s GLES backend, and writes logs (including Westonpack output) to `<ports>/legato/data/legato.log`.
 
-Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), X = Menu key, Y = cycle repeat, Start = play/pause, Select = Tab, L = Ctrl, R = Shift, and L+R+Start exits Legato. When the queue is empty on startup, focus starts in the sidebar; plain Left from main content moves focus to the sidebar and plain Right returns.
+Controls: D-pad/left stick = arrows, A = Enter, B = Backspace (parent folder), Y = cycle repeat, Start = play/pause, Select = Tab, Right on a selected item = item actions, L = Ctrl, R = Shift, and L+R+Start exits Legato. When the queue is empty on startup, focus starts in the sidebar; plain Left from main content moves focus to the sidebar and plain Right returns and selects a row if needed.
 
 ### Android build
 

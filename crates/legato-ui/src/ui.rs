@@ -685,6 +685,53 @@ fn focus_zone_shortcut(
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainRightAction {
+	None,
+	SelectFallback,
+	OpenItemMenu,
+}
+
+fn is_plain_right(key: &KeyInput, ctrl: bool, shift: bool, alt: bool) -> bool {
+	!ctrl && !shift && !alt && matches!(key, KeyInput::Right)
+}
+
+fn main_right_action(
+	view: MainView,
+	has_selection: bool,
+	menu_item_selected: bool,
+) -> MainRightAction {
+	match view {
+		MainView::Queue | MainView::Explorer | MainView::Sources => {
+			if !has_selection {
+				MainRightAction::SelectFallback
+			} else if view != MainView::Sources && menu_item_selected {
+				MainRightAction::OpenItemMenu
+			} else {
+				MainRightAction::None
+			}
+		}
+		MainView::Settings => MainRightAction::None,
+	}
+}
+
+fn queue_context_menu_index(
+	selected: Option<usize>,
+	current: Option<usize>,
+	len: usize,
+) -> Option<usize> {
+	if len == 0 {
+		return None;
+	}
+	Some(
+		selected
+		. filter(|index| *index < len)
+		. or(current)
+		.unwrap_or(0)
+		.min(len - 1),
+	)
+}
+
 fn explorer_auto_select_location(
 	command: Option<&Command>,
 	target_view: MainView,
@@ -3215,12 +3262,18 @@ impl Ui {
 		}
 		if (
 			self.focus_zone == FocusZone::Main
-			&& key == KeyInput::Right
-			&& !ctrl
-			&& !shift
-			&& !alt
+			&& is_plain_right(&key, ctrl, shift, alt)
 		) {
-			self.ensure_main_selection();
+			let (has_selection, menu_item_selected) = self.main_right_selection_state();
+			match main_right_action(self.view, has_selection, menu_item_selected) {
+				MainRightAction::SelectFallback => {
+					self.ensure_main_selection();
+				}
+				MainRightAction::OpenItemMenu => {
+					self.open_keyboard_context_menu();
+				}
+				MainRightAction::None => {}
+			}
 			return;
 		}
 		match self.focus_zone {
@@ -3552,6 +3605,42 @@ impl Ui {
 		}
 	}
 
+	fn main_right_selection_state(&self) -> (bool, bool) {
+		match self.view {
+			MainView::Queue => {
+				let selected = self
+				. queue_selected
+				. is_some_and(|selected| {
+					self
+					. snapshot
+					. queue
+					. items
+					.iter()
+					. any(|entry| entry.id == selected)
+				});
+				(selected, selected)
+			}
+			MainView::Explorer => {
+				let selected = self
+				. explorer_selected
+				. filter(|index| *index < self.snapshot.explorer.entries.len());
+				let track_selected = selected
+				. and_then(|index| self.snapshot.explorer.entries.get(index))
+				. is_some_and(|entry| entry.kind == ExplorerEntryKind::Track);
+				(selected.is_some(), track_selected)
+			}
+			MainView::Sources => {
+				let items = source_items(&self.snapshot);
+				let selected = self
+				. sources_selected
+				. as_ref()
+				. is_some_and(|selected| items.contains(selected));
+				(selected, false)
+			}
+			MainView::Settings => (true, false),
+		}
+	}
+
 	fn ensure_main_selection(&mut self) -> bool {
 		match self.view {
 			MainView::Queue => {
@@ -3879,17 +3968,16 @@ impl Ui {
 			}
 			MainView::Queue => {
 				let len = self.snapshot.queue.items.len();
-				if len == 0 {
-					return;
-				}
 				let selected = self
 				. queue_selected
 				. and_then(|id| {
 					self.snapshot.queue.items.iter().position(|entry| entry.id == id)
-				})
-				.unwrap_or_else(|| {
-					self.snapshot.queue.current_index.unwrap_or(0).min(len - 1)
 				});
+				let Some(selected) = (
+					queue_context_menu_index(selected, self.snapshot.queue.current_index, len)
+				) else {
+					return;
+				};
 				let (queue_id, menu_selected) = {
 					let entry = &self.snapshot.queue.items[selected];
 					let menu_selected = if (
@@ -5309,6 +5397,61 @@ mod tests {
 			),
 			None,
 		);
+	}
+
+	#[test]
+	fn plain_right_selects_a_row_then_opens_item_menus() {
+		assert!(is_plain_right(&KeyInput::Right, false, false, false));
+		assert!(!is_plain_right(&KeyInput::Right, true, false, false));
+		assert!(!is_plain_right(&KeyInput::Right, false, true, false));
+		assert!(!is_plain_right(&KeyInput::Right, false, false, true));
+		assert!(!is_plain_right(&KeyInput::Left, false, false, false));
+
+		assert_eq!(
+			main_right_action(MainView::Queue, false, false),
+			MainRightAction::SelectFallback,
+		);
+		assert_eq!(
+			main_right_action(MainView::Queue, true, true),
+			MainRightAction::OpenItemMenu,
+		);
+		assert_eq!(
+			main_right_action(MainView::Queue, true, false),
+			MainRightAction::None,
+		);
+		assert_eq!(
+			main_right_action(MainView::Explorer, false, false),
+			MainRightAction::SelectFallback,
+		);
+		assert_eq!(
+			main_right_action(MainView::Explorer, true, true),
+			MainRightAction::OpenItemMenu,
+		);
+		assert_eq!(
+			main_right_action(MainView::Explorer, true, false),
+			MainRightAction::None,
+		);
+		assert_eq!(
+			main_right_action(MainView::Sources, false, false),
+			MainRightAction::SelectFallback,
+		);
+		assert_eq!(
+			main_right_action(MainView::Sources, true, false),
+			MainRightAction::None,
+		);
+		assert_eq!(
+			main_right_action(MainView::Settings, true, false),
+			MainRightAction::None,
+		);
+	}
+
+	#[test]
+	fn queue_context_menu_prefers_selected_then_current_then_first() {
+		assert_eq!(queue_context_menu_index(None, None, 0), None);
+		assert_eq!(queue_context_menu_index(Some(2), Some(0), 3), Some(2));
+		assert_eq!(queue_context_menu_index(Some(9), Some(1), 3), Some(1));
+		assert_eq!(queue_context_menu_index(None, Some(8), 3), Some(2));
+		assert_eq!(queue_context_menu_index(None, None, 3), Some(0));
 	}
 
 	#[test]

@@ -9,7 +9,7 @@
   "attr": {
     "title": "Legato",
     "desc": "A cross-platform music player",
-    "inst": "Put music in /roms/music before launching. Controls: A Enter, B Backspace, X Menu, Y Repeat, Start Play/Pause, Select Tab, L Ctrl, R Shift, L+R+Start Exit.",
+    "inst": "Put music in /roms/music before launching. Controls: A Enter, B Backspace, Right Item actions, Y Repeat, Start Play/Pause, Select Tab, L Ctrl, R Shift, L+R+Start Exit.",
     "genres": [
       "music"
     ],
