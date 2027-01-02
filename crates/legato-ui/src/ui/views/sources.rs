@@ -16,7 +16,7 @@ use crate::ui::{
 	Ui,
 };
 
-use super::KEEP_AWAKE_HEADER_RESERVE;
+use super::{KEEP_AWAKE_HEADER_RESERVE, row_highlight_style};
 
 const SOURCE_ROW_HEIGHT: f32 = 62.0;
 
@@ -240,12 +240,8 @@ impl Ui {
 		);
 		let id = self.reserve_id();
 		let hovered = self.is_hovered(id);
-		if focused {
-			self.painter.rounded_rect(rect, 11.0, theme::HOVER_STRONG);
-			self.draw_rounded_border(rect, 11.0, theme::ACCENT);
-		} else if hovered {
-			self.painter.rounded_rect(rect, 11.0, theme::HOVER);
-		}
+		let highlight = row_highlight_style(hovered, false, false, focused, false);
+		self.draw_row_highlight(rect, 11.0, highlight);
 		self.sources_item_rects.push((item, rect));
 		self.painter.rounded_rect(
 			Rect::new(rect.x + 8.0, rect.y + 10.0, 36.0, 36.0),

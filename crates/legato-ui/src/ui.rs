@@ -5104,6 +5104,35 @@ mod tests {
 	}
 
 	#[test]
+	fn row_highlight_states_are_shared_across_sidebar_queue_and_explorer() {
+		let normal = views::row_highlight_style(false, false, false, false, false);
+		assert_eq!(normal.fill, None);
+		assert!(!normal.accent_bar);
+		assert!(!normal.outline);
+
+		let hover = views::row_highlight_style(true, false, false, false, false);
+		assert_eq!(hover.fill, Some(crate::theme::HOVER));
+		let selected = views::row_highlight_style(false, true, false, false, false);
+		assert_eq!(selected.fill, Some(crate::theme::HOVER_STRONG));
+		assert!(!selected.outline);
+
+		let keyboard = views::row_highlight_style(false, true, false, true, false);
+		assert_eq!(keyboard.fill, Some(crate::theme::HOVER_STRONG));
+		assert!(keyboard.outline);
+		assert!(!keyboard.accent_bar);
+
+		let active = views::row_highlight_style(false, false, true, false, true);
+		assert_eq!(active.fill, Some(crate::theme::ACCENT_SOFT));
+		assert!(active.accent_bar);
+		assert!(!active.outline);
+
+		let active_focused = views::row_highlight_style(false, true, true, true, true);
+		assert_eq!(active_focused.fill, Some(crate::theme::ACCENT_SOFT));
+		assert!(active_focused.accent_bar);
+		assert!(active_focused.outline);
+	}
+
+	#[test]
 	fn list_navigation_is_shared_by_sidebar_sources_explorer_and_queue() {
 		assert_eq!(list_navigation(None, 6, &KeyInput::Down, 3), Some(0));
 		assert_eq!(list_navigation(None, 6, &KeyInput::Up, 3), Some(5));

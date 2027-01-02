@@ -18,7 +18,7 @@ use crate::ui::{
 	clear_queue_prompt,
 };
 
-use super::{KEEP_AWAKE_HEADER_RESERVE, QUEUE_ROW_HEIGHT};
+use super::{KEEP_AWAKE_HEADER_RESERVE, QUEUE_ROW_HEIGHT, row_highlight_style};
 
 const QUEUE_ROW_STRETCH: f32 = 6.5;
 
@@ -139,20 +139,16 @@ impl Ui {
 				self.pointer.0,
 				self.pointer.1,
 			);
-			if current {
-				self.painter.rounded_rect(row, 11.0, theme::ACCENT_SOFT);
-				self.painter.rounded_rect(
-					Rect::new(row.x, row.y + 12.0, 3.0, row.h - 24.0),
-					1.5,
-					theme::ACCENT,
-				);
-			} else if selected {
-				self.painter.rounded_rect(row, 11.0, theme::HOVER_STRONG);
-			} else if row_hovered {
-				self.painter.rounded_rect(row, 11.0, theme::HOVER);
-			}
-			if selected && self.focus_zone == FocusZone::Main {
-				self.draw_rounded_border(row, 11.0, theme::ACCENT);
+			let keyboard_focused = selected && self.focus_zone == FocusZone::Main;
+			let highlight = row_highlight_style(
+				row_hovered,
+				selected,
+				current,
+				keyboard_focused,
+				true,
+			);
+			self.draw_row_highlight(row, 11.0, highlight);
+			if keyboard_focused {
 				self.hint_geometry.queue_row = Some(row);
 			}
 

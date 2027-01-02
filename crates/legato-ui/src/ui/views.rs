@@ -70,6 +70,36 @@ const CONTEXT_MENU_HEADER_HEIGHT: f32 = 36.0;
 const CONTEXT_MENU_ITEM_HEIGHT: f32 = 36.0;
 const OVERLAY_OCCLUDER_MARGIN: f32 = 7.0;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowHighlightStyle {
+	pub fill: Option<Color>,
+	pub accent_bar: bool,
+	pub outline: bool,
+}
+
+pub(super) fn row_highlight_style(
+	hovered: bool,
+	selected: bool,
+	active: bool,
+	focused: bool,
+	active_accent_bar: bool,
+) -> RowHighlightStyle {
+	let fill = if active {
+		Some(theme::ACCENT_SOFT)
+	} else if selected || focused {
+		Some(theme::HOVER_STRONG)
+	} else if hovered {
+		Some(theme::HOVER)
+	} else {
+		None
+	};
+	RowHighlightStyle {
+		fill,
+		accent_bar: active && active_accent_bar,
+		outline: focused,
+	}
+}
+
 #[derive(Clone, Debug)]
 struct ViewTransition {
 	progress: f32,
@@ -892,6 +922,32 @@ impl Ui {
 		self.painter.polyline(&points, 1.0, color, true);
 	}
 
+	pub(super) fn draw_row_highlight(
+		&mut self,
+		rect: Rect,
+		radius: f32,
+		style: RowHighlightStyle,
+	) {
+		if let Some(fill) = style.fill {
+			self.painter.rounded_rect(rect, radius, fill);
+		}
+		if style.accent_bar {
+			self.painter.rounded_rect(
+				Rect::new(
+					rect.x,
+					rect.y + 11.0,
+					3.0,
+					(rect.h - 22.0).max(8.0),
+				),
+				1.5,
+				theme::ACCENT,
+			);
+		}
+		if style.outline {
+			self.draw_rounded_border(rect, radius, theme::ACCENT);
+		}
+	}
+
 	pub(super) fn draw_secondary_button(
 		&mut self,
 		rect: Rect,
@@ -1003,21 +1059,8 @@ impl Ui {
 			);
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id);
-			if selected {
-				self.painter.rounded_rect(rect, 10.0, theme::ACCENT_SOFT);
-				self.painter.rounded_rect(
-					Rect::new(rect.x, rect.y + 11.0, 3.0, 20.0),
-					1.5,
-					theme::ACCENT,
-				);
-			} else if focused {
-				self.painter.rounded_rect(rect, 10.0, theme::HOVER_STRONG);
-			} else if hovered {
-				self.painter.rounded_rect(rect, 10.0, theme::HOVER);
-			}
-			if focused {
-				self.draw_rounded_border(rect, 10.0, theme::ACCENT);
-			}
+			let highlight = row_highlight_style(hovered, selected, selected, focused, true);
+			self.draw_row_highlight(rect, 10.0, highlight);
 			let color = if selected { theme::TEXT } else { theme::TEXT_SECONDARY };
 			icons::draw(
 				&mut self.painter,
@@ -1220,16 +1263,8 @@ impl Ui {
 				let rect = Rect::new(12.0, y, row_w, 34.0);
 				let id = self.reserve_id();
 				let hovered = self.is_hovered(id);
-				if selected {
-					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
-				} else if focused {
-					self.painter.rounded_rect(rect, 9.0, theme::HOVER_STRONG);
-				} else if hovered {
-					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
-				}
-				if focused {
-					self.draw_rounded_border(rect, 9.0, theme::ACCENT);
-				}
+				let highlight = row_highlight_style(hovered, selected, selected, focused, false);
+				self.draw_row_highlight(rect, 9.0, highlight);
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
 				icons::draw(
 					&mut self.painter,
@@ -1268,16 +1303,8 @@ impl Ui {
 				let rect = Rect::new(12.0, y, row_w, 34.0);
 				let id = self.reserve_id();
 				let hovered = self.is_hovered(id);
-				if selected {
-					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
-				} else if focused {
-					self.painter.rounded_rect(rect, 9.0, theme::HOVER_STRONG);
-				} else if hovered {
-					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
-				}
-				if focused {
-					self.draw_rounded_border(rect, 9.0, theme::ACCENT);
-				}
+				let highlight = row_highlight_style(hovered, selected, selected, focused, false);
+				self.draw_row_highlight(rect, 9.0, highlight);
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
 				icons::draw(
 					&mut self.painter,
@@ -1352,16 +1379,8 @@ impl Ui {
 				let rect = Rect::new(12.0, y, row_w, 34.0);
 				let id = self.reserve_id();
 				let hovered = self.is_hovered(id);
-				if selected {
-					self.painter.rounded_rect(rect, 9.0, theme::ACCENT_SOFT);
-				} else if focused {
-					self.painter.rounded_rect(rect, 9.0, theme::HOVER_STRONG);
-				} else if hovered {
-					self.painter.rounded_rect(rect, 9.0, theme::HOVER);
-				}
-				if focused {
-					self.draw_rounded_border(rect, 9.0, theme::ACCENT);
-				}
+				let highlight = row_highlight_style(hovered, selected, selected, focused, false);
+				self.draw_row_highlight(rect, 9.0, highlight);
 				let icon_color = if selected { theme::ACCENT } else { theme::TEXT_MUTED };
 				icons::draw(
 					&mut self.painter,
@@ -1420,16 +1439,8 @@ impl Ui {
 			);
 			let id = self.reserve_id();
 			let hovered = self.is_hovered(id);
-			if selected {
-				self.painter.rounded_rect(rect, 10.0, theme::ACCENT_SOFT);
-			} else if focused {
-				self.painter.rounded_rect(rect, 10.0, theme::HOVER_STRONG);
-			} else if hovered {
-				self.painter.rounded_rect(rect, 10.0, theme::HOVER);
-			}
-			if focused {
-				self.draw_rounded_border(rect, 10.0, theme::ACCENT);
-			}
+			let highlight = row_highlight_style(hovered, selected, selected, focused, false);
+			self.draw_row_highlight(rect, 10.0, highlight);
 			let color = if selected { theme::TEXT } else { theme::TEXT_SECONDARY };
 			icons::draw(
 				&mut self.painter,

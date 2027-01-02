@@ -6,9 +6,9 @@ use legato_engine::model::{AppSnapshot, ExplorerEntryKind};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Color, Rect};
 use crate::theme::{self, style, w400, w500, w600, w700};
-use crate::ui::{Action, CursorKind, Layout, ScrollTarget, TrackMenuAction, Ui};
+use crate::ui::{Action, CursorKind, FocusZone, Layout, ScrollTarget, TrackMenuAction, Ui};
 
-use super::{EXPLORER_ROW_HEIGHT, KEEP_AWAKE_HEADER_RESERVE};
+use super::{EXPLORER_ROW_HEIGHT, KEEP_AWAKE_HEADER_RESERVE, row_highlight_style};
 
 const EXPLORER_ROW_STRETCH: f32 = 5.0;
 
@@ -239,16 +239,19 @@ impl Ui {
 				self.pointer.0,
 				self.pointer.1,
 			);
-			if selected {
-				self.painter.rounded_rect(row, 10.0, theme::ACCENT_SOFT);
-				self.painter.rounded_rect(
-					Rect::new(row.x, row.y + 12.0, 3.0, row.h - 24.0),
-					1.5,
-					theme::ACCENT,
-				);
-			} else if hovered {
-				self.painter.rounded_rect(row, 10.0, theme::HOVER);
-			}
+			let keyboard_focused = (
+				selected
+				&& !self.layout.mobile
+				&& self.focus_zone == FocusZone::Main
+			);
+			let highlight = row_highlight_style(
+				hovered,
+				selected,
+				selected && self.layout.mobile,
+				keyboard_focused,
+				self.layout.mobile,
+			);
+			self.draw_row_highlight(row, 10.0, highlight);
 			if let Some(feedback) = track_feedback {
 				let glow = 0.14 * feedback.glow;
 				if glow > 0.001 {
